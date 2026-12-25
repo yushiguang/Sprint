@@ -1,11 +1,32 @@
 ---
-title: 从一句话到一个可验证的分类系统
-description: 一份面向研发人员的阅读路线。用同一组业务约束串起表示、归纳、优化、蒸馏与线上反馈。
+title: 导读
+description: 从一句话到一个可验证的分类系统
 ---
 
-> 能不能退款？可以的话帮我退了。
+import { Activity, BrainCircuit, GitFork, Workflow } from 'lucide-react';
 
-第一个分句在问资格，第二个分句在请求操作。若标注员选了「咨询」，而模型选了「退款」，现在就把它当错例送去训练，会发生什么？模型可能学会了「问号优先」，但真正的分歧是流程负责查资格，还是用户必须先自己确认资格。**一条分类错误有时暴露的是两种业务约定。**
+<Callout title="能不能退款？可以的话帮我退了。">
+  前半句在问资格，后半句在请求操作。如果系统只能选一个标签，该把工单送往咨询还是退款办理？
+</Callout>
+
+标注员选了「咨询」，模型选了「退款」。如果直接把它当错例送去训练，模型可能学会「问号优先」。真正的分歧却是：谁来查资格，用户还是办理系统？
+
+这本手册用同一条工单串起分类系统的四个环节。可以顺序阅读，也可以从你正在解决的问题开始。
+
+<Cards>
+  <Card icon={<BrainCircuit />} title="模型与优化基础" href="/docs/foundations/search">
+    提示词能改什么？从梯度与解码理解模型，再比较蒸馏和 BERT 分类。
+  </Card>
+  <Card icon={<GitFork />} title="语义与业务规则" href="/docs/semantics/slices">
+    识别语义子群与多意图，用正反例归纳可检验的分类边界。
+  </Card>
+  <Card icon={<Workflow />} title="GEPA 与提示词优化" href="/docs/optimization/methods">
+    手算帕累托选择，设计反思反馈，用对照实验判断改写是否有效。
+  </Card>
+  <Card icon={<Activity />} title="评测、灰度与反馈" href="/docs/operations/metrics">
+    从混淆矩阵到线上灰度，区分模型退化、数据漂移和业务变化。
+  </Card>
+</Cards>
 
 ## 先约定输出契约
 

@@ -61,6 +61,8 @@ export function Provider({ children }: { children: ReactNode }) {
         'Skip to Content(skip link)': '跳至正文',
         'Previous Page(pagination)': '上一篇',
         'Next Page(pagination)': '下一篇',
+        'Options(aria-label)': '选项',
+        'Theme(site menu)': '主题',
         'Toggle Theme(theme switcher)(aria-label)': '切换主题',
         'Light(theme switcher)(aria-label)': '浅色',
         'Dark(theme switcher)(aria-label)': '深色',

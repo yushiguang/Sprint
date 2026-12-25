@@ -11,7 +11,9 @@
 - [评测、灰度与反馈](content/docs/operations)
 - [术语与文献](content/docs/reference.mdx)
 
-使用 Fumadocs、Next.js 静态导出和 KaTeX。文章放在 `content/docs/`，在对应的 `meta.json` 指定顺序。站内链接使用 `/docs/...`，不要手工添加 `/Sprint`。首页从文档树生成；`search.json` 在编译时从文章标题与正文段落生成，浏览器本地匹配，无需搜索服务。公开内容的源文件与搜索索引都可被读取，禁止提交原始标注数据、凭据或非公开聊天链接。
+使用 [Fumadocs Spacious](https://www.fumadocs.dev/docs/ui/layouts/spacious)、Next.js 静态导出、Geist 本地字体和 KaTeX。根路径和 `/docs/` 共享 `content/docs/index.mdx`，直接显示导读。文章放在 `content/docs/`，在对应的 `meta.json` 指定顺序。站内链接使用 `/docs/...`，不要手工添加 `/Sprint`。
+
+`search.json` 在编译时从文章标题与正文段落生成，浏览器本地匹配，无需搜索服务。公开内容的源文件与搜索索引都可被读取，禁止提交原始标注数据、凭据或非公开聊天链接。
 
 ## 本地运行
 
@@ -31,7 +33,7 @@ npm run build
 npm run check
 ```
 
-`check` 检查所有 MDX 页面在封面和索引中均可到达、站内链接与资源路径、片段锚点和公式渲染。产物目录为 `out/`。可将该目录映射到静态服务器的 `/Sprint/` 预览；直接以 `/` 托管这次构建会缺少子路径。
+`check` 检查导读双入口、目录与搜索索引的文章覆盖、站内链接与资源路径、片段锚点和公式渲染。产物目录为 `out/`。可将该目录映射到静态服务器的 `/Sprint/` 预览；直接以 `/` 托管这次构建会缺少子路径。
 
 ## GitHub Pages
 

@@ -1,41 +1,17 @@
 @import 'tailwindcss';
 @import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/generated/spacious.css';
 @import 'fumadocs-ui/css/preset.css';
 
-:root {
-  --color-fd-primary: #087568;
-  --color-fd-background: #fcfcf9;
+@theme inline {
+  --default-font-family: var(--font-geist-sans), "PingFang SC", "Microsoft YaHei", sans-serif;
+  --default-mono-font-family: var(--font-geist-mono), monospace;
 }
-.dark {
-  --color-fd-primary: #69daca;
-  --color-fd-background: #141918;
-}
-body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; }
-article .prose { line-height: 1.9; overflow-wrap: anywhere; }
-article .prose h2 { margin-top: 2.3em; }
-article .prose :is(th,td) { min-width: 6em; }
+
+html { scrollbar-gutter: stable; }
+article .prose { overflow-wrap: anywhere; }
+article :is(h1, h2, h3) { text-wrap: balance; }
+/* Keep labels such as COMPLAINT intact; Fumadocs scrolls wide tables locally. */
+article .prose table { overflow-wrap: normal; }
+article .prose :is(th, td) { min-width: 5em; }
 article .katex-display { overflow-x: auto; overflow-y: hidden; padding: .4rem; }
-article .katex { font-size: 1.04em; }
-.book { width: min(1080px, 90%); margin: auto; padding-bottom: 6rem; }
-.book header, .book header span, .start, .chapters a { display: flex; align-items: center; gap: 10px; }
-.book header, .chapters a { justify-content: space-between; }
-.book header { padding-block: 1.35rem; border-bottom: 1px solid var(--color-fd-border); font-size: .92rem; }
-.book header span { font-size: 1.3rem; font-weight: 750; letter-spacing: -.03em; }
-.book svg:not(.plot), .book a:not(.start):hover, .book h3, .book small { color: var(--color-fd-primary); }
-.cover { display: grid; grid-template-columns: 1.3fr 1fr; gap: 5%; align-items: center; padding-block: clamp(3rem, 7vw, 6.7rem); }
-.book small { font: 600 .77rem ui-monospace, monospace; letter-spacing: .09em; }
-.book h1 { font-size: clamp(2rem, 5.2vw, 4rem); font-weight: 800; letter-spacing: -.04em; margin-block: .8rem 1rem; }
-.book p { font-size: 1.06rem; color: var(--color-fd-muted-foreground); line-height: 1.9; max-width: 31rem; }
-.book .start { margin-top: 1.8rem; width: fit-content; background: var(--color-fd-primary); color: var(--color-fd-primary-foreground); padding: .75rem 1.2rem; border-radius: .5rem; font-weight: 600; }
-.book .start svg { color: inherit; }
-.book .start:hover { filter: brightness(1.12); }
-.book h2 { font-size: 1.5rem; font-weight: 700; margin-bottom: 1rem; }
-.chapters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2.5rem 6%; }
-.chapters h3 { font-weight: 650; border-top: 2px solid; padding-block: 1.1rem .65rem; }
-.chapters a { padding-block: .75rem; border-bottom: 1px solid var(--color-fd-border); }
-.chapters a svg { flex-shrink: 0; opacity: .6; }
-@media (max-width: 760px) {
-  .cover, .chapters { grid-template-columns: 1fr; }
-  .plot { display: none; }
-  .book h1 { font-size: min(10.6vw, 3.6rem); }
-}
