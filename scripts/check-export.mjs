@@ -32,11 +32,20 @@ for (const file of globSync('**/index.html', { cwd: 'out' })) {
 const index = JSON.parse(readFileSync('out/search.json', 'utf8'));
 for (const section of index) links.push({ page: 'search.json', url: base + section.url });
 const articles = globSync('**/*.mdx', { cwd: 'content/docs' });
+const home = `${base}/`;
+const homeLinks = new Set(links.filter((l) => l.page === home && l.tag === 'a').map((l) => l.url));
+for (const path of [home, `${base}/docs/`]) {
+  assert(pages.get(path)?.has('nd-page-panel'), `Missing Spacious introduction: ${path}`);
+  assert(pages.get(path).has('nd-page'), `Missing article: ${path}`);
+}
+for (const section of index.filter((s) => s.url.startsWith('/docs/#'))) {
+  assert(pages.get(home).has(section.url.split('#')[1]), `Missing introduction section: ${section.url}`);
+}
 for (const article of articles) {
   const url = `/docs/${article.replace(/(^|\/)index\.mdx$/, '$1').replace(/\.mdx$/, '/')}`;
   assert(pages.has(base + url), `Not exported: ${article}`);
   assert(index.some((s) => s.url === url), `Not searchable: ${article}`);
-  assert(links.some((l) => l.page === `${base}/` && l.url === base + url), `Not on cover: ${article}`);
+  assert(homeLinks.has(article === 'index.mdx' ? home : base + url), `Not in navigation: ${article}`);
 }
 
 for (const { page, url, tag, rel } of links) {
