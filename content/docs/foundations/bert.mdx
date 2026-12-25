@@ -1,0 +1,78 @@
+---
+title: 用双向编码器做分类
+description: 比较生成式模型与双向编码器，搭建中文四分类训练闭环，处理模板填空、跨架构蒸馏和上线验证。
+---
+
+“退款一直没到，我只想查进度，不是要投诉。”如果接口只需要返回 `CONSULT`，模型不一定要学会拼出这串英文。可以让它读完整段话，直接比较退款申请 `REFUND`、咨询 `CONSULT`、投诉 `COMPLAINT` 和其他 `OTHER` 的四个分数。把生成式学生换成 BERT，首先改变的是输出和训练目标，教师未必需要更换。
+
+## 从预测下一个词元到判断整段文本
+
+常见的自回归解码器用因果注意力，每个位置只能利用当前位置及之前的信息。生成标签时，模型已读到完整输入，再按词表逐步预测答案。指令遵循能力还依赖训练方式，不能仅凭“解码器”三个字推断。编码器与解码器组合的模型则可以先双向读取输入，再自回归地生成输出。
+
+原始 BERT 是双向 Transformer 编码器，预训练包括掩码语言建模（MLM）和下一句预测。前者让模型根据左右文恢复被选中的词元。后续变体不一定保留下一句预测。原始预训练目标并不要求模型执行自然语言指令，因此把一段生成式分类提示直接拼到输入前，无法保证它会按指定格式回答。
+
+做句级分类时，常用开头 `[CLS]` 的最终表示或其池化结果，经过 dropout 得到向量 $h$。假设隐藏宽度为 $d$，线性头的权重矩阵 $W$ 有四行、$d$ 列，第 $i$ 行是类别权重 $w_i$ 的转置。各类分数为：
+
+$$
+z=Wh+b,\qquad z_i=w_i^\top h+b_i
+$$
+
+分类头只增加 $4d+4$ 个参数。预测时一次前向得到四个分数，取最大值的位置，再查标签表。没有生成标签拼写错误，也不需要 `top_p`。自回归模型也能在末个有效位置接分类头，使用相同损失；双向注意力和分类头是两项独立的设计选择。
+
+## 搭建可检查的训练批次
+
+先固定标签顺序和单标签约定。明确提出立即退款的请求优先；若只问进度则归咨询。按会话分组切分训练、开发和测试数据，构造“我要投诉”和“不是要投诉”的最小对照。下面用虚构样本展示 Hugging Face Transformers 的一次前向与反向检查，不代表完成训练。
+
+```python
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
+import torch
+
+name = "google-bert/bert-base-chinese"
+tags = ["REFUND", "CONSULT", "COMPLAINT", "OTHER"]
+id2label = dict(enumerate(tags))
+label2id = dict(zip(tags, range(len(tags))))
+tokenizer = AutoTokenizer.from_pretrained(name)
+model = AutoModelForSequenceClassification.from_pretrained(
+    name, num_labels=len(tags), id2label=id2label, label2id=label2id
+)
+texts = ["请立即退款", "只想查退款进度，不是要投诉"]
+batch = tokenizer(texts, padding=True, truncation=True,
+                  max_length=128, return_tensors="pt")
+target = torch.tensor([label2id["REFUND"], label2id["CONSULT"]])
+model.train()
+out = model(**batch, labels=target)
+assert tuple(out.logits.shape) == (2, 4)
+out.loss.backward()
+```
+
+从基础检查点加载时，分类头通常是新初始化的，不能用初始输出评判模型。这里两行 logits 分别对应两条输入，目标是一维整型张量。模型内部用交叉熵计算损失；`backward()` 只累积梯度，还没有更新参数。正式训练可交给 `Trainer` 管理优化器、梯度累积、验证和检查点，或在自定义循环里显式更新并清零梯度。
+
+批量处理时用动态填充和注意力掩码，最大长度要根据文本长度分布确定。检查截断后是否丢失末尾的“不需要退款”。先冻结编码器只训练分类头作为基线，再比较解冻部分层和全量微调。若改成退款与投诉可同时命中，目标就变为四维多热浮点向量，应改用 `BCEWithLogitsLoss` 和逐类阈值，不再强制四项概率之和为一。
+
+## 少样本时也能做提示搜索
+
+若希望复用预训练的掩码预测头，可把输入改为“消息：只想查退款进度。主要诉求是 `[MASK]`。”再用标签词映射把“退、问、诉、杂”分别对应四类。这些字只是候选，要先确认它们在目标词表中各占一个有效词元，并检查模板是否天然偏好某个字。单个掩码不能直接给多个词元组成的标签串打完整序列分。
+
+这种方法需要 `AutoModelForMaskedLM`，读取掩码位置的词表分数；不能把四分类头的输出当作词表。模板和标签词可以离散搜索，也可学习连续虚拟词元。少样本时值得与标准微调对照，尤其要测换一种模板后结果是否翻转。已有可靠标注时，直接训练四分类头能省去标签词设计。
+
+## 哪些教师信号值得迁移
+
+保留生成式教师时，可以继续优化其标注提示，把通过复核的答案映射为类别索引。若能给四个完整标签打分，则可蒸馏归一化类别分布。师生分词器不同没有关系，只要类别含义与顺序一致；直接比较两个词表中相同编号的分数则没有意义。
+
+若教师也是较大的编码器，可先微调教师，再让轻量学生同时匹配人工标签、教师分布和中间表示。设学生与教师在对应位置的隐藏向量为 $h_s,h_t$，维度不同可学习投影 $P$，添加损失 $\|Ph_s-h_t\|^2$。还要指定层的对应关系、屏蔽填充位置，并在分词不同的情况下先对齐文本片段。注意力矩阵也能作为目标，但要求位置和注意力头可比。
+
+训练时让教师处于评估模式并停用教师梯度，用自定义损失或训练循环合并各项。DistilBERT 和 TinyBERT 展示了不同的蒸馏设计；ALBERT 主要依靠嵌入分解与跨层共享减少参数，并不天然是蒸馏学生。没有独立教师时也能直接微调编码器。
+
+## 上线前验证端到端行为
+
+一起保存分词器、分类权重、标签映射、截断策略和校准参数。推理时调用 `eval()` 关闭 dropout，并用 `inference_mode()` 避免构建梯度图。用固定用例核对导出或量化前后的标签、分数间隔和复核决策，重点检查否定句与多诉求输入。
+
+在相同硬件、并发和长度分布下比较宏平均 F1、退款召回率、吞吐量与端到端尾延迟，计入分词和排队。编码器省去了逐词生成，但长输入的全注意力仍有开销。若学生只能可靠处理部分请求，可把低间隔样本转给教师或人工，再按整体质量与成本决定是否保留这条路径。
+
+## 一手参考
+
+- [BERT：双向预训练与下游任务微调](https://aclanthology.org/N19-1423/)
+- [Transformers：文本分类训练与推理](https://huggingface.co/docs/transformers/tasks/sequence_classification)
+- [PET：用模板和标签词构造少样本分类器](https://aclanthology.org/2021.eacl-main.20/)
+- [TinyBERT：分层迁移 Transformer 表示](https://aclanthology.org/2020.findings-emnlp.372/)
+- [ALBERT：嵌入分解与跨层参数共享](https://arxiv.org/abs/1909.11942)

@@ -1,0 +1,56 @@
+---
+title: 术语与文献
+description: 按工程问题查找中英术语、原始论文与实现入口，区分论文算法、库接口和工程扩展。
+---
+
+查资料前先辨认自己要改的是知识、提示词、模型权重，还是生产决策。它们可以改善同一个错例，但需要的证据不同。
+
+## 模型与信号
+
+| 英文 | 中文与用途 | 常见误解 |
+| --- | --- | --- |
+| Token / embedding | 词元与连续表示 | 离散编号相邻不表示语义相近 |
+| Hard / soft prompt | 文本指令与可学习虚拟向量 | 软提示不是直接生成可读提示词 |
+| Logits / logprobs | 未归一化分数与对数概率 | 词表分数不天然就是类别概率 |
+| Margin / entropy | 前两名间隔与分布熵 | 低间隔不等于真实多意图 |
+| SFT / KD | 监督微调与知识蒸馏 | 训练学生可以用硬伪标签，也可以对齐软分布 |
+| Verbalizer | 把标签映射到词表表达的规则 | 标签名称、分类头下标和词元编号是不同概念 |
+
+参见 [Transformer](https://arxiv.org/abs/1706.03762)、[BERT](https://aclanthology.org/N19-1423/)、[Prompt Tuning](https://aclanthology.org/2021.emnlp-main.243/)、[知识蒸馏](https://arxiv.org/abs/1503.02531)。
+
+## 规则与数据
+
+| 英文 | 含义 |
+| --- | --- |
+| Taxonomy / semantic slice | 业务类别体系与数据切片。切片可以交叉，不必成为输出标签 |
+| Predicate / decision policy | 判别条件描述事实，决策策略决定哪一种处置优先 |
+| Minimal pair | 只改变一个决定性语义因素的对比样本 |
+| Rule induction | 从标注、理由、反例归纳候选规则，不授予模型修改业务标准的权限 |
+| Query by committee | 依据多个候选的预测分歧选择值得标注的样本 |
+| Concept bottleneck | 显式预测概念并用其作决策；只在提示词中列出概念不能保证严格执行 |
+
+参见 [Concept Bottleneck Models](https://proceedings.mlr.press/v119/koh20a.html)、[Domino：发现模型薄弱切片](https://arxiv.org/abs/2203.14960)、[主动学习综述](https://burrsettles.com/pub/settles.activelearning.pdf)。
+
+## 搜索与验证
+
+| 英文 | 含义 |
+| --- | --- |
+| Candidate / population | 一份候选配置与候选集合，候选可能包含多个可编辑模块 |
+| Rollout / trace | 执行一次任务与其可记录的输入、输出、模块结果、工具反馈 |
+| Metric / feedback | 评价分数负责筛选，文字反馈提供修改线索 |
+| Reflection / mutation | 基于执行证据总结失败模式并生成子候选 |
+| Pareto frontier | 非支配前沿。GEPA 原始选择还使用逐实例胜场和加权抽样 |
+| Merge | 复用互补候选中有价值的组件，不能保证合并后更好 |
+| Exploration / exploitation | 保留潜在方向与继续利用当前强候选 |
+| Budget / ablation | 限制评测或费用；逐项移除机制验证增量贡献 |
+| Calibration / coverage | 分数与观察正确率是否相符；有多少输入被自动接收 |
+| Drift / selective labels | 数据或条件关系变化；系统行为影响哪些结果能被观察 |
+
+按研究问题选读：
+
+- 如何提案：[APE](https://arxiv.org/abs/2211.01910)、[OPRO](https://arxiv.org/abs/2309.03409)、[ProTeGi](https://arxiv.org/abs/2305.03495)。
+- 如何联合调指令与示例：[MIPRO 论文](https://arxiv.org/abs/2406.11695)与 [MIPROv2 接口](https://dspy.ai/api/optimizers/MIPROv2/)。
+- 如何复现反思进化：[GEPA 原始算法 1、2](https://arxiv.org/html/2507.19457v1)、[原生实现](https://github.com/gepa-ai/gepa)、[DSPy GEPA](https://dspy.ai/api/optimizers/GEPA/)。固定具体依赖版本再复现实验；库默认配置可能已不同于论文。
+- 如何解释上线分数：[置信度校准](https://proceedings.mlr.press/v70/guo17a.html)、[标签偏移](https://proceedings.mlr.press/v80/lipton18a.html)、[分类评测接口与指标定义](https://scikit-learn.org/stable/modules/model_evaluation.html)。
+
+回到[阅读路线](/docs)选择一条工程路径。
