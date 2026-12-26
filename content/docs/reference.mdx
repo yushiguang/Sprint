@@ -36,8 +36,12 @@ description: 按工程问题查找中英术语、原始论文与实现入口，�
 | 英文 | 含义 |
 | --- | --- |
 | Candidate / population | 一份候选配置与候选集合，候选可能包含多个可编辑模块 |
+| Signature / Predictor | DSPy 的任务字段与指令 / 调用模型完成该任务的预测器。指令不等于最终渲染请求 |
+| Example / Prediction | 带有输入、标注和证据的样本 / 程序的实测输出。`with_inputs` 标记允许作为输入的字段 |
 | Rollout / trace | 执行一次任务与其可记录的输入、输出、模块结果、工具反馈 |
 | Metric / feedback | 评价分数负责筛选，文字反馈提供修改线索 |
+| Objective / constraint | 引导选父代的独立优化目标 / 交付必须通过的数学条件。两者都可以用精确率，但作用阶段不同 |
+| Acceptance / selection | 反思提案能否通过小批比较 / 哪些通过的提案值得花预算做完整评价 |
 | Reflection / mutation | 基于执行证据总结失败模式并生成子候选 |
 | Pareto frontier | 非支配前沿。GEPA 原始选择还使用逐实例胜场和加权抽样 |
 | Merge | 复用互补候选中有价值的组件，不能保证合并后更好 |
@@ -52,5 +56,19 @@ description: 按工程问题查找中英术语、原始论文与实现入口，�
 - 如何联合调指令与示例：[MIPRO 论文](https://arxiv.org/abs/2406.11695)与 [MIPROv2 接口](https://dspy.ai/api/optimizers/MIPROv2/)。
 - 如何复现反思进化：[GEPA 原始算法 1、2](https://arxiv.org/html/2507.19457v1)、[原生实现](https://github.com/gepa-ai/gepa)、[DSPy GEPA](https://dspy.ai/api/optimizers/GEPA/)。固定具体依赖版本再复现实验；库默认配置可能已不同于论文。
 - 如何解释上线分数：[置信度校准](https://proceedings.mlr.press/v70/guo17a.html)、[标签偏移](https://proceedings.mlr.press/v80/lipton18a.html)、[分类评测接口与指标定义](https://scikit-learn.org/stable/modules/model_evaluation.html)。
+
+## 对照发布包读 GEPA 源码
+
+第 3 章以 [DSPy 3.5.1](https://pypi.org/project/dspy/3.5.1/#files) 和 [GEPA 0.1.4](https://pypi.org/project/gepa/0.1.4/#files) 为版本基线。下载对应 wheel 解压，或按[离线实验](/docs/optimization/experiment)安装后在 Python 环境的 `site-packages` 中查找：
+
+| 问题 | 在哪里查 |
+| --- | --- |
+| `compile` 如何产生候选、封装反馈、还原程序？ | `dspy/teleprompt/gepa/gepa.py` 中的 `GEPA.compile` 与 `DspyAdapter` 所在的 `gepa_utils.py` |
+| 反思指令和输入由谁定义？ | `dspy/teleprompt/gepa/instruction_proposal.py` 中的 `ProposeInstruction` 与 `InstructionProposer` |
+| 选项怎样变成策略，循环在哪里停止？ | `gepa/api.py`、`gepa/core/engine.py`；再追 `gepa/strategies/` 下的具体策略 |
+| 目标如何聚合，谁会被抽到？ | `gepa/core/state.py` 的 `_aggregate_objective_scores` 和 `gepa/gepa_utils.py` 的 `select_program_candidate_from_pareto_front` |
+| 回调与结果字段相同吗？ | 对照 `gepa/core/callbacks.py`、`gepa/core/result.py` 和 DSPy 的 `detailed_results`，参见[结果与恢复](/docs/optimization/artifacts) |
+
+升级时先重跑[接受准则](/docs/optimization/acceptance)、[前沿票数](/docs/optimization/frontiers)和离线编译，再核对行为差异。版本内的私有方法适合解释现象，不宜当作长期稳定接口。尚未验证的业务收益单列在[未来功能与对照实验](/docs/optimization/research)。
 
 回到[阅读路线](/docs)选择一条工程路径。
