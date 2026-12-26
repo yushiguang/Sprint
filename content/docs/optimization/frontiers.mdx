@@ -1,0 +1,71 @@
+---
+title: 同一批预测，四种前沿
+description: 直接调用 GEPA 0.1.4 的父代选择函数，复算 Instance、Objective、Hybrid 与 Cartesian 的票数。
+---
+
+沿用[八条工单](/docs/optimization/pareto)。A 的精确率与召回率分别是 100%、25%；B 为 50%、100%；C 为 75%、75%。若只优化 P 和 R，三者在经典二维意义下都非支配，但 C 两项都没拿第一。
+
+## 列是什么，决定谁拿票
+
+在 `dspy.GEPA` 中指定 `candidate_selection_strategy="pareto"` 和 `gepa_kwargs={"frontier_type": "objective"}`，把后者换成下表的名字即可切换前沿。后三种需要提供独立目标。
+
+| 模式 | 每一列比较什么 | A / B / C 票数 |
+| --- | --- | --- |
+| `instance`（默认） | 每条验证样本的标量分 | 5 / 4 / 0 |
+| `objective` | 每个聚合目标的值 | 1 / 1 / 0 |
+| `hybrid` | 把以上两组列放到同一张表，再过滤 | 6 / 5 / 0 |
+| `cartesian` | 每个实际出现的（样本，目标）组合 | 0 / 12 / 0 |
+
+为什么不是各模式都选 C？只在前沿里加入 P、R 时，A、B 分别独占一个目标。再加入 Accuracy 后，C 才能独占第三个目标，`objective` 下各得一票。若另加的指标与已有指标完全同义，相当于给同一个方向多一票，不一定值得。
+
+`hybrid` 没有先用一半概率选目标、另一半选样本。假设 1000 条样本、5 个目标，过滤后每列恰好一位胜者，目标直接贡献仅 $5/1005$。但一项独占目标可能保护一条本会被共同覆盖的分支，间接改变许多样本票数。判断影响时应一起记录过滤前后名单与票数。
+
+## 离线复算：不用蒙特卡洛估概率
+
+使用 `gepa==0.1.4`。构造前沿映射，直接调用库的选择函数。把最后的随机选择替换成一次计票，检查抽样列表而不是猜测短序列的频率。此处依赖版本内的工具函数，不是通用优化器接口。
+
+```python
+from collections import Counter
+from statistics import mean
+from gepa.gepa_utils import select_program_candidate_from_pareto_front
+
+truth = "11110000"
+predictions = ["10000000", "11111111", "11100010"]
+rows, objectives, cells = [], [], []
+for pred in predictions:
+    row = {i: int(y == p) for i, (y, p) in enumerate(zip(truth, pred, strict=True))}
+    cell = {(i, key): row[i] for i in row
+            for key, bit in [("P", pred[i]), ("R", truth[i])] if bit == "1"}
+    rows.append(row)
+    cells.append(cell)
+    objectives.append({k: mean(v for (_, j), v in cell.items() if j == k)
+                       for k in ("P", "R")})
+
+def front(table):
+    winners = {}
+    for key in set().union(*table):
+        best = max(row[key] for row in table if key in row)
+        winners[key] = {i for i, row in enumerate(table) if row.get(key) == best}
+    return winners
+
+class CountVotes:
+    def choice(self, seq):
+        return Counter("ABC"[i] for i in seq)
+
+instances, goals = front(rows), front(objectives)
+scores = [mean(row.values()) for row in rows]
+for mapping, expected in [
+    (instances, {"A": 5, "B": 4}),
+    (goals, {"A": 1, "B": 1}),
+    (instances | goals, {"A": 6, "B": 5}),
+    (front(cells), {"B": 12}),
+]:
+    votes = select_program_candidate_from_pareto_front(mapping, scores, CountVotes())
+    assert votes == expected, votes
+```
+
+## 为什么全判正类的 B 得了 12 票？
+
+[条件平均](/docs/optimization/objectives)只在预测正类时写 P，真实正类时写 R。前四条有 P 和 R 共八个键；后四条只有 P，且只由误报者报告零。第 5 条上只有 B 报了 P，**零也是该列唯一的最高分**。B 覆盖全部 12 个键，A、C 都被过滤。
+
+这是稀疏编码与逐格比较的冲突，不能据此推断 B 最优。若各样本都有完整的“场景正确性、风险正确性”，`cartesian` 才有直接可比的逐格含义。四组数字验证的是选择机制，不是业务收益。怎样公平比较搜索效果，见[对照实验](/docs/optimization/research)。

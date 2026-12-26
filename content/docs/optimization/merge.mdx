@@ -1,0 +1,49 @@
+---
+title: Merge 能合并两份规则吗
+description: 追踪交叉进化的触发条件、共同祖先、组件冲突与五条验证样本上的接受判断。
+---
+
+左支修好了退款时效，右支识别出了历史投诉。若两个改进都写进同一个预测器的完整指令，官方 Merge 不会自动提取两个段落。它继承组件，不调用反思模型写第三份文本。
+
+## 两条分支怎样配对
+
+DSPy 3.5.1 的 `use_merge` 默认开启，原生 `gepa.optimize` 默认关闭。普通反思提案入池后，若有待合并额度，下一轮优先尝试合并。没有合适组合就继续反思；若已形成合并提案，无论接受或拒绝，本轮都不再反思。0.1.4 的 `total_merges_tested` 在接受后才增加，拒绝仍消耗评价预算。不要把 `max_merge_invocations=5` 当成最多发出五次请求的保证。
+
+1. 取[共同覆盖过滤](/docs/optimization/pareto)后的候选，随机抽两个不同编号，不按胜场票数抽取。有直接或间接祖先关系则跳过。
+2. 找到共同祖先，排除重复组合。祖先标量均分不得超过任一父代；多个可用祖先按聚合分数加权选择，不一定选最近的。至少有一个组件仅一方相对祖先改变。
+3. 检查共同完成的验证样本数，默认至少 5 条。合并后还要在共同比较基础上复测。
+
+## 逐个组件继承
+
+| 模块 | 祖先 | 左支 0.80 | 右支 0.85 | 子代 |
+| --- | --- | --- | --- | --- |
+| 场景 | A0 | A1 | A0 | A1，只左边改过 |
+| 路由 | B0 | B0 | B2 | B2，只右边改过 |
+| 复核 | C0 | C1 | C2 | C2，双方都改，右支整体得分更高 |
+| 其他 | D0 | D0 | D0 | D0 |
+
+冲突时比较的是**父代整体标量**，不查该模块独立目标；平分随机。下面直接调用 0.1.4 的继承函数，只测试文本组合，不含引擎调度和验证。三个元组依次为祖先、左支、右支。
+
+```python
+from random import Random
+from gepa.proposer.merge import sample_and_attempt_merge_programs_by_common_predictors as merge
+
+def combine(*versions):
+    programs = [dict(zip("ABC", version)) for version in versions]
+    result = merge([.7, .8, .85], Random(42), [1, 2], ([], []),
+                   programs, [[None], [0], [0]])
+    return result[0] if result else None
+
+assert combine(("a",), ("a1",), ("a2",)) is None
+assert combine(("a",), ("a",), ("a2",)) == {"A": "a2"}
+assert combine(("a", "b"), ("a1", "b"), ("a", "b2")) == {"A": "a1", "B": "b2"}
+assert combine(("a", "b", "c"), ("a1", "b", "c1"), ("a", "b2", "c2")) == {
+    "A": "a1", "B": "b2", "C": "c2"
+}
+```
+
+## 合并不是普通反思
+
+`MergeProposer` 将共同验证 ID 分成左强、右强、同分三桶。默认共抽 5 条，三桶充足时依次取 2、2、1，不够时再补。重用父代历史分数，仅重跑子代。若左支为 `11001`、右支为 `00111`、子代为 `10101`，三者各得 3。子代没保住所有优势，仍满足 $S_{新}\geq\max(S_{左},S_{右})$，进入全验。
+
+这个判断在 `GEPAEngine` 单独执行，不复用普通反思的自定义 `acceptance_criterion`。选择集因此参与搜索，不能再作盲测。单预测器示例显式关闭合并；只有真实多模块流水线才值得做[合并开关实验](/docs/optimization/research)，同时检查上游新格式是否破坏旧下游。
