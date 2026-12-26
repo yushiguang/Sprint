@@ -1,0 +1,60 @@
+---
+title: 从运行进度到可恢复候选
+description: 对照 GEPA 事件和 detailed_results，辨认缺失的预测明细，并在新程序实例上恢复候选。
+---
+
+一次搜索结束后，只留“最高分 0.92”和一份 Prompt，既解释不了为什么拒绝另一个版本，也无法保证把它装回去还能运行。分别考虑正在发生什么、每个候选测到了什么、以后怎样恢复。
+
+## 正在发生什么
+
+通过 `gepa_kwargs={"callbacks": [observer]}` 传入观察者，只需实现感兴趣的方法。以下是 GEPA 0.1.4 的事件，不必解析进度条文字。
+
+| 事件 | 能回答的问题 |
+| --- | --- |
+| `on_iteration_start`、`on_candidate_selected`、`on_minibatch_sampled` | 哪一轮、从哪个版本出发、抽到了哪些 Loader ID？ |
+| `on_evaluation_start`、`on_evaluation_end`、`on_evaluation_skipped` | 该批输出与逐条分数是什么，是否因已满分跳过？ |
+| `on_reflective_dataset_built`、`on_proposal_end` | 哪些证据进入了改写，提议的新指令是什么？ |
+| `on_candidate_rejected`、`on_candidate_accepted`、`on_merge_rejected` | 是没通过、重复、没被选中，还是入池并获得编号？ |
+| `on_valset_evaluated`、`on_pareto_front_updated` | 选择集得分、逐维领先者怎样变了？后者不等于过滤后的抽样概率 |
+| `on_budget_updated`、`on_error`、`on_optimization_end` | 已用和剩余样本预算、异常、搜索结束状态 |
+
+把事件当作有顺序的记录，把临时进度当作最新快照。例如“验证中，已用 4250/10000，候选 18”表示用掉 42.5% **搜索预算**，并非整个任务完成 42.5%。种子全验先于预算钩子注册；大批全验中途若要看到逐条完成量，需要执行层另计。搜索结束后可能还有独立验收。
+
+同步回调中取必要字段，不修改 `state` 或长期保留整个可变对象。库可能只警告并继续处理回调异常，不能把这种通知当作可靠交付。批量写出时要能发现丢失，至少核对候选数和样本覆盖；不要默认将私有原文、图像、完整请求写进可见日志。
+
+## 结果里有哪些，哪些要另记
+
+开启 `track_stats=True`，读取返回程序的 `detailed_results`：
+
+- `candidates`、`parents` 和 `discovery_eval_counts`：入池程序、谱系、发现时的预算位置。种子没有父代，反思一个，合并两个，因此是有向无环图。未入池提案需要另记事件。
+- `val_aggregate_scores`、`val_subscores`、`val_aggregate_subscores`：验证标量均分、逐样本分数、各独立目标的聚合值。`best_idx` 只按第一项取最大。
+- `per_val_instance_best_candidates`、`per_objective_best_candidates`、`objective_pareto_front`：逐题和逐目标的胜者及目标峰值。`track_best_outputs=True` 也只保留最佳输出，不能代替全预测矩阵。
+- `total_metric_calls`、`num_full_val_evals`、`seed`：用来核对实验运行，不能据此反推出供应商账单。
+
+种子 `on_valset_evaluated` 的 `outputs_by_val_id` 在该版本为 `None`。DSPy 自行提案时，`on_proposal_end` 的 `prompts`、`raw_lm_outputs` 也可能为空。需要逐样本证据时，用独立评价记录候选 ID、样本 ID、分区、真值、预测、失败状态和分数，分批导出；记录反思原始调用则需另接 LM 层。不要把缺失预测猜成 `OTHER`。
+
+## 重新构建程序，而不是只复制文案
+
+```python
+import dspy
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
+def make_program():
+    return dspy.Predict("text -> label")
+
+candidate = make_program()
+candidate.signature = candidate.signature.with_instructions("按当前请求分流。")
+candidate.demos = [dspy.Example(text="退款多久到？", label="CONSULT").with_inputs("text")]
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "candidate.json"
+    candidate.save(str(path))
+    restored = make_program()
+    restored.load(str(path))
+    assert restored.signature.instructions == candidate.signature.instructions
+    assert restored.demos[0]["label"] == "CONSULT"
+```
+
+`dump_state()` / `load_state()` 可在内存传递状态。JSON 保存参数状态，不能重建任意 `forward`。记录原程序代码版本、签名、依赖、模型及预处理版本，在兼容结构上加载并重新绑定外部依赖。检查状态里的演示、训练记录、LM 设置是否允许保存，避免保留凭据。完整程序的 pickle 路径需要可信来源及兼容环境，不作为通用交换格式。
+
+最后用固定输入重放，先比字段、演示和渲染，再比输出。成功反序列化不等于远端推理逐字一致；恢复候选也不等于恢复整场进化搜索。继续做[一次完整的离线实验](/docs/optimization/experiment)。
