@@ -1,0 +1,65 @@
+---
+title: 用 DSPy 表达分类程序
+description: 区分 Signature、Predict、Module、Example 和 Prediction，用一条工单检查标签是否泄漏。
+---
+
+“退款早已办完，我要投诉处理太慢。”任务模型只能看原文，评价器还应知道标签和为什么。先把这两个视角分开，再谈优化。
+
+## 五个对象，一次预测
+
+下面的 `DummyLM` 返回预先写好的错误答案，无需密钥。它用来检查接线，不能测量模型能力。
+
+```python
+from typing import Literal
+import dspy
+from dspy.utils import DummyLM
+
+class Route(dspy.Signature):
+    """按当前有效诉求分流工单。"""
+    text: str = dspy.InputField(desc="本次用户消息")
+    label: Literal["REFUND", "CONSULT", "COMPLAINT", "OTHER"] = dspy.OutputField()
+
+case = dspy.Example(
+    text="退款早已办完，我要投诉处理太慢。",
+    label="COMPLAINT",
+    reason="退款是历史事件，当前请求是投诉。",
+    sample_id="T7",
+).with_inputs("text")
+
+student = dspy.Predict(Route)
+assert set(case.inputs().keys()) == {"text"}
+with dspy.context(lm=DummyLM([{"label": "REFUND"}])):
+    pred = student(**case.inputs())
+assert pred.label != case.label
+print(student.signature.instructions, case.reason)
+```
+
+`Signature` 定义任务和字段，类的文档字符串是初始指令；`Predict` 是可调用的预测器。`Example` 存输入、答案和附加证据，`Prediction` 是本次调用的结果。`with_inputs` 决定 `inputs()` 选哪些键，不会自动清除上游已拼进正文的答案。`sample_id` 也不应无意成为分类线索。
+
+`compile(student=...)` 里的 student 是待改写的程序。可以优化离线教师的指令，再让它生成训练数据给低延迟学生做 [SFT](/docs/foundations/distillation)。本次搜索不修改教师或学生的权重。
+
+## 两个分类任务能否串联？
+
+可以。继续使用刚才的 `Route`，先判断是否涉及已完成事件，再把该判断作为路由特征。`Module.forward` 定义真实推理顺序：
+
+```python
+class RouteWithContext(Route):
+    completed: bool = dspy.InputField(desc="是否提到已完成事件")
+
+class Pipeline(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.context = dspy.Predict("text -> completed: bool")
+        self.route = dspy.Predict(RouteWithContext)
+
+    def forward(self, text):
+        first = self.context(text=text)
+        second = self.route(text=text, completed=first.completed)
+        return dspy.Prediction(completed=first.completed, label=second.label)
+
+print([name for name, _ in Pipeline().named_predictors()])
+```
+
+一个候选包含两份指令；一次样本执行通常有两次模型调用。返回两个预测方便分别评价，但第二步必须接收第一步的**预测**。给它人工真值只能作为定位误差的替换实验。若两个任务不需要串联，强行增加模块会同时增加成本和出错路径。
+
+两份标注表也不会自动变成两套训练入口。如何按工单关联、处理缺标及完全不重叠的样本，见[数据分区](/docs/optimization/splits)。下一步看[哪部分真正进入模型请求](/docs/optimization/prompt)。

@@ -1,0 +1,38 @@
+---
+title: 哪个子代值得全验
+description: 在同一训练小批上比较父子版本，解释为什么 F1 提升也可能被拒绝。
+---
+
+把“退款办理”当正类。8 条工单中有 2 条办理、6 条非办理。父代只识别出 1 条办理，没有误报。子代补回漏判，却把 1 条咨询也转成了办理。其余 6 条预测不变。
+
+| 候选 | TP / FP / FN / TN | Precision | Recall | F1 | 答对 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 父代 | 1 / 0 / 1 / 6 | 100% | 50% | 66.7% | 7 |
+| 子代 | 2 / 1 / 0 / 5 | 66.7% | 100% | 80% | 7 |
+
+## 为什么会拒绝 F1 更高的版本？
+
+`StrictImprovementAcceptance` 只比较同批标量之和。子代要先过这一关，才有资格在完整选择集上竞争目标前沿。用[效用矩阵](/docs/optimization/utility)把误报得分改为 0.7，预测不变，搜索路径就会变化：
+
+```python
+from types import SimpleNamespace
+from gepa.strategies.acceptance import StrictImprovementAcceptance, ImprovementOrEqualAcceptance
+
+p = SimpleNamespace(subsample_scores_before=[0, 1, 1, 1, 1, 1, 1, 1],
+                    subsample_scores_after=[1, 1, 0, 1, 1, 1, 1, 1])
+assert not StrictImprovementAcceptance().should_accept(p, None)
+assert ImprovementOrEqualAcceptance().should_accept(p, None)
+p.subsample_scores_after[2] = 0.7
+assert StrictImprovementAcceptance().should_accept(p, None)
+```
+
+前两个断言比较 7 和 7，最后比较 7 和 7.7。允许持平通过 `gepa_kwargs={"acceptance_criterion": "improvement_or_equal"}` 设置，允许横向探索，也可能反复花费全验预算。两条正例上召回率只有 0、50%、100% 三个取值，不宜把正式的 95% 召回门槛直接搬过来。
+
+## 一轮里有四次不同的选择
+
+1. `candidate_selection_strategy` 从已评估的候选选父代。
+2. `component_selector` 决定改哪个预测器。默认 `skip_perfect_score=True` 时，若父代小批全部达到 `perfect_score`，本次反思会跳过。若把得分改为 50 或 100 却保留满分 1，连错题都可能被当成满分。
+3. `acceptance_criterion` 判断单个反思提案。自定义 `should_accept(proposal, state)` 可检查 `eval_before`、`eval_after` 的输出、目标、轨迹和分数。例如要求平均增量至少为 $\delta$，或最坏逐条变化不低于 $-\tau$；若是二值分且 $\tau=0.5$，就相当于禁止任何旧题退步。
+4. `selection_strategy` 决定本轮哪些提案送全验。默认 `AllImprovements` 保留所有通过者；多提案时可比较 `BestImprovement` 和 `TopKImprovements(k)`。同轮相同候选去重。默认单提案时差异不明显。
+
+父子用同批能控制题目难度，不能消除“刚看过答案”的偏差。默认全验后，即便验证均分从 91% 降到 86%，子代仍可入池；它可能独占一条重要投诉题。反之，未过小批的提案不会因为潜在全局优势被自动找回。要测量这种漏选，见[拒绝提案抽检](/docs/optimization/research)。[合并](/docs/optimization/merge)另有独立的接受判断。

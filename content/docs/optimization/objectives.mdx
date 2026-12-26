@@ -1,0 +1,53 @@
+---
+title: 让精确率和召回率参与搜索
+description: 利用 GEPA 的逐键平均还原 P/R，区分标量接受、前沿目标与数据集级准出指标。
+---
+
+`Metric` 一次只拿到一条工单，怎么知道本轮有多少条误报？不要在 Metric 里累加一个全局混淆矩阵：并行、二次反馈和多个候选都会污染计数。GEPA 0.1.4 的 `GEPAState._aggregate_objective_scores` 对**实际出现该键的记录**分别求平均，可以让不同目标拥有不同的分母。
+
+## 键缺失不等于零分
+
+以 `REFUND` 为正类。Precision 只看预测办理的工单，Recall 只看应该办理的工单。Specificity（特异度）只看真实负类，等于 $TN/(TN+FP)=1-FPR$。
+
+| 结果 | precision | recall | specificity |
+| --- | --- | --- | --- |
+| TP | 1 | 1 | 省略 |
+| FP | 0 | 省略 | 0 |
+| FN | 省略 | 0 | 省略 |
+| TN | 省略 | 省略 | 1 |
+
+下面仅选择前两个目标。假定标签合法、每条都返回、样本等权。若记录为 TP、FP、FN、TN、TN，两个平均值都是 1/2；把省略项补零会错误地得到 1/5。
+
+```python
+import dspy
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    truth = gold.label == "REFUND"
+    guess = pred.label == "REFUND"
+    score = float(gold.label == pred.label)
+    goals = {"accuracy": score}
+    if guess:
+        goals["precision_REFUND"] = float(truth)
+    if truth:
+        goals["recall_REFUND"] = float(guess)
+    return dspy.Prediction(score=score, objective_scores=goals,
+                           feedback=gold.reason if pred_name is not None else None)
+```
+
+这个例子中 `accuracy` 是完整四类正确率，不是把其他三类合并后的二分类准确率。若需所有类的 P/R，每条合法预测只需再写 `precision_{预测类}` 和 `recall_{真实类}`，值都是类别是否相等。所有候选都不预测某类时，那个精度键可能根本不存在。解析失败也可能没有目标字典。**缺失目标不能算通过**，验收时要从对齐的完整预测独立重算，报告非法输出、分母与缺失政策。
+
+## 为什么只回传目标还不够
+
+| 问题 | 使用的信号 |
+| --- | --- |
+| 新版能否获得全验资格？ | [接受准则](/docs/optimization/acceptance)默认比较小批 `score` 之和 |
+| 哪些已入池版本继续产生子代？ | `candidate_selection_strategy="pareto"` 配合 `gepa_kwargs={"frontier_type": "objective"}` 按聚合目标选父代 |
+| 哪些版本交付用户？ | 锁定候选后在独立数据上计算数学约束，全部满足才交付，允许零个 |
+
+默认 `instance` 看逐样本标量，`objective` 不会自动给 `score` 另开一个目标；想保留综合效用领先者，应显式加入该键。稀疏 P/R 编码不适合直接换成 [cartesian](/docs/optimization/frontiers)。也不要把诊断指标全部加入前沿，每加一项都可能改变父代概率。
+
+## 结果报告可以比搜索目标丰富
+
+常用报告保留平均分、准确率、各类 P/R/F1 与样本数、Macro-F1、混淆矩阵、非法预测数。F1 应从汇总 TP、FP、FN 得到，Macro-F1 按约定标签集合平均每类 F1，不能逐样本求 F1 再平均。详见[指标计算](/docs/operations/metrics)。
+
+对少用指标，导出样本与候选编号、真值、预测、状态、分数和必要切片即可离线复算。没有类别概率就不能事后恢复概率校准曲线。若某指标参与准出，则提前冻结公式、单位、最小支持数和零分母处理，不等看到排名再选口径。

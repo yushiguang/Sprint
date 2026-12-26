@@ -1,0 +1,55 @@
+---
+title: 反思模型如何改写整份指令
+description: 从带反馈的执行记录到子代，区分内置提案器、软约束与待验证的局部编辑方案。
+---
+
+训练小批里一条是“退款多久能到账”，一条是“能帮我退款吗”。两条都是问句。要是反思模型只看第一条的零分，它很容易提出错误的捷径。把第二条的成功记录也交给它，才有证据要求保留委婉的执行请求。
+
+## 提案器得到的三个参数
+
+以下是 `DspyAdapter.propose_new_texts` 转交给 `InstructionProposer` 的输入示意：
+
+```python
+candidate = {"extract": "保留当前诉求。", "route": "提到退款归办理。"}
+components_to_update = ["route"]
+reflective_dataset = {"route": [
+    {"Inputs": {"text": "退款多久能到账？"},
+     "Generated Outputs": {"label": "REFUND"},
+     "Feedback": "应为 CONSULT，询问已有退款进度。"},
+    {"Inputs": {"text": "能帮我退款吗？"},
+     "Generated Outputs": {"label": "REFUND"},
+     "Feedback": "正确；疑问语气下仍要求执行。"},
+]}
+```
+
+按默认 `round_robin`，每个候选轮转选择预测器，并非先诊断哪个模块最该负责。`all` 会选所有组件；内置提案器对有记录的目标逐个生成，不等于给模型一次联合编辑全程序的请求。
+
+`ProposeInstruction` 的任务意译：阅读现有指令、各次输入、回答及反馈，推断任务与输入格式，提取未来推理时可能拿不到的领域事实和可泛化策略，写出一份新指令。实际输入是目标的 `current_instruction` 和 `examples_with_feedback`。分数矩阵、所有模块的上下文和业务知识库不会自动出现。
+
+```python
+new_texts = {"route": "按当前请求分类。仅问进度归咨询；要求执行归办理，问句也可能要求执行。"}
+child = candidate.copy()
+child.update(new_texts)
+assert child["extract"] == candidate["extract"]
+assert "提到退款归办理" not in child["route"]
+```
+
+**整段替换，非追加。** 若上例原指令还含投诉优先级，新指令可能把它删掉，即使小批成绩更高。下一步要[复测并独立验收](/docs/optimization/acceptance)。
+
+## 不写新优化器也能干预改写
+
+```python
+from dspy.teleprompt.gepa import InstructionProposer
+
+proposer = InstructionProposer(
+    additional_instructions=(
+        "保留标签语义、冲突优先级和有效旧规则。用对照样本检验新增条件，"
+        "不要记忆工单编号。合并重复要求，返回完整指令。"
+    ),
+    max_chars=1600,
+)
+```
+
+把它传给 `dspy.GEPA(instruction_proposer=proposer, ...)`。`additional_instructions` 追加要求，`base_instructions` 替换反思任务定义，`skills` 可附可信参考材料。`max_chars` 按去除首尾空白后的字符计，超限再尝试一次压缩，仍超限则校验失败，不直接截断。历史输出压缩选项只针对特定 History 对象，不会替你裁掉所有长样本。
+
+“不要动角色段”是软要求。若必须程序保证，可在固定模板中保留不可写区域，但要权衡额外复杂度和搜索自由度。[后续研究](/docs/optimization/research)将完整改写、带约束改写和规则补丁分开对比；本教程不改变 DSPy 默认优化粒度。
