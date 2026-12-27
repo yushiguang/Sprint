@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -11,6 +13,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import dspy
 
 from ._contracts import ClassificationTarget, EvaluationDataset
+from ._persistence import Codec
 from .results import PredictionRecord, PredictionStatus, RuntimeStatistics
 from .scoring import ScoringResult
 
@@ -34,6 +37,7 @@ __all__ = [
     "TargetMetrics",
     "ValidOutputRate",
     "compare_reports",
+    "records_digest",
 ]
 
 
@@ -83,7 +87,7 @@ def _extract_gold_label(
         )
     value = context.example[field]
     if not isinstance(value, str):
-        raise ValueError(
+        raise TypeError(
             f"ObjectiveContext.example gold field {field!r} must be a string, got {value!r}"
         )
     return value
@@ -165,6 +169,7 @@ class EvaluationReport:
     custom_metrics: Mapping[str, float | None]
     runtime_statistics: RuntimeStatistics
     records: tuple[PredictionRecord, ...] | None
+    records_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -228,6 +233,47 @@ class ObjectiveMetric(EvaluationMetric, Protocol):
     def contribution(self, context: ObjectiveContext) -> float | None: ...
 
 
+def _record_entry_digest(record: PredictionRecord, codec: Codec) -> str:
+    encoded = codec.encode(record)
+    payload = json.dumps(
+        encoded,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _combine_record_digests(entries: Mapping[str, str]) -> str:
+    ordered = [[sid, entries[sid]] for sid in sorted(entries)]
+    payload = json.dumps(
+        ordered,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def records_digest(records: Iterable[PredictionRecord]) -> str:
+    """Compute a deterministic, order-independent SHA-256 digest over ``PredictionRecord``s."""
+    codec = Codec()
+    entries: dict[str, str] = {}
+    for record in records:
+        if not isinstance(record, PredictionRecord):
+            raise TypeError(
+                f"records_digest expects PredictionRecord instances, got {type(record).__name__}"
+            )
+        if not _is_nonblank_str(record.sample_id):
+            raise ValueError("PredictionRecord.sample_id must be a nonblank string")
+        if record.sample_id in entries:
+            raise ValueError(f"duplicate sample_id in records_digest: {record.sample_id!r}")
+        entries[record.sample_id] = _record_entry_digest(record, codec)
+    return _combine_record_digests(entries)
+
+
 class EvaluationAccumulator:
     """Incremental accumulator building ``EvaluationStatistics`` across batches."""
 
@@ -261,6 +307,8 @@ class EvaluationAccumulator:
             t.name: {g: 0 for g in t.labels}
             for t in target_tuple
         }
+        self._codec = Codec()
+        self._record_digests: dict[str, str] = {}
 
     def add(self, record: PredictionRecord) -> None:
         if not isinstance(record, PredictionRecord):
@@ -281,7 +329,7 @@ class EvaluationAccumulator:
                 f"targets {sorted(self._target_names)}"
             )
         if not isinstance(record.status, PredictionStatus):
-            raise ValueError(f"invalid record status: {record.status!r}")
+            raise TypeError(f"invalid record status: {record.status!r}")
 
         for target in self._targets:
             gold_label = record.gold[target.name]
@@ -289,6 +337,13 @@ class EvaluationAccumulator:
                 raise ValueError(
                     f"unknown gold label {gold_label!r} for target {target.name!r}"
                 )
+
+        if _is_nonblank_str(record.sample_id):
+            if record.sample_id in self._record_digests:
+                raise ValueError(
+                    f"duplicate sample_id in EvaluationAccumulator: {record.sample_id!r}"
+                )
+            self._record_digests[record.sample_id] = _record_entry_digest(record, self._codec)
 
         self.total_count += 1
         self._score_sum += record.score
@@ -320,6 +375,13 @@ class EvaluationAccumulator:
     def update(self, records: Iterable[PredictionRecord]) -> None:
         for record in records:
             self.add(record)
+
+    def records_digest(self) -> str:
+        if self.total_count <= 0 or len(self._record_digests) != self.total_count:
+            raise ValueError(
+                "cannot compute records_digest without unique nonblank sample_id on every record"
+            )
+        return _combine_record_digests(self._record_digests)
 
     def finalize(
         self,
@@ -710,7 +772,7 @@ def _validate_and_align_report_records(
                 f"{role} records contain unexpected sample_id not in dataset: {rec.sample_id!r}"
             )
         if not isinstance(rec.status, PredictionStatus):
-            raise ValueError(
+            raise TypeError(
                 f"{role} record {rec.sample_id!r} has invalid status: {rec.status!r}"
             )
         if set(rec.gold.keys()) != target_names:
@@ -749,18 +811,25 @@ def _validate_and_align_report_records(
                         f"{t_name!r} does not match dataset field {gold_field!r}"
                     )
             else:
+                resolved_field: str | None = None
                 if t_name in example and isinstance(example[t_name], str):
-                    if example[t_name] != gold_val:
-                        raise ValueError(
-                            f"{role} record {rec.sample_id!r} gold {gold_val!r} does not "
-                            f"match dataset field {t_name!r}={example[t_name]!r}"
-                        )
-                elif len(target_names) == 1 and "label" in example and isinstance(example["label"], str):
-                    if example["label"] != gold_val:
-                        raise ValueError(
-                            f"{role} record {rec.sample_id!r} gold {gold_val!r} does not "
-                            f"match dataset label={example['label']!r}"
-                        )
+                    resolved_field = t_name
+                elif (
+                    len(target_names) == 1
+                    and "label" in example
+                    and isinstance(example["label"], str)
+                ):
+                    resolved_field = "label"
+                if resolved_field is None:
+                    raise ValueError(
+                        f"cannot resolve dataset gold field for target {t_name!r} on sample "
+                        f"{rec.sample_id!r}; pass explicit targets= to compare_reports"
+                    )
+                if example[resolved_field] != gold_val:
+                    raise ValueError(
+                        f"{role} record {rec.sample_id!r} gold {gold_val!r} does not "
+                        f"match dataset field {resolved_field!r}={example[resolved_field]!r}"
+                    )
 
         all_valid_preds = all(rec.predicted[t_name] is not None for t_name in target_names)
         if (rec.status == PredictionStatus.VALID) != all_valid_preds:
@@ -768,12 +837,14 @@ def _validate_and_align_report_records(
                 f"{role} record {rec.sample_id!r} status {rec.status!r} is inconsistent "
                 f"with predicted labels {dict(rec.predicted)!r}"
             )
-        if rec.status != PredictionStatus.VALID:
-            if rec.score != 0.0 or any(rec.target_scores[t_name] != 0.0 for t_name in target_names):
-                raise ValueError(
-                    f"{role} invalid record {rec.sample_id!r} must have zero score and "
-                    f"zero target_scores"
-                )
+        if rec.status != PredictionStatus.VALID and (
+            rec.score != 0.0
+            or any(rec.target_scores[t_name] != 0.0 for t_name in target_names)
+        ):
+            raise ValueError(
+                f"{role} invalid record {rec.sample_id!r} must have zero score and "
+                f"zero target_scores"
+            )
 
         aligned[rec.sample_id] = rec
         accumulator.add(rec)
@@ -787,6 +858,18 @@ def _validate_and_align_report_records(
             f"{role} records do not match dataset sample_id coverage "
             f"(missing={missing[:5]}, extra={extra[:5]})"
         )
+
+    if report.records_digest is not None:
+        if not _is_nonblank_str(report.records_digest):
+            raise ValueError(
+                f"{role} report has invalid records_digest: {report.records_digest!r}"
+            )
+        actual_digest = accumulator.records_digest()
+        if actual_digest != report.records_digest:
+            raise ValueError(
+                f"{role} records_digest mismatch: report={report.records_digest!r}, "
+                f"records={actual_digest!r}"
+            )
 
     recomputed = accumulator.finalize()
     _verify_summary_matches(role=role, report=report, recomputed=recomputed)

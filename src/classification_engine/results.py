@@ -31,6 +31,13 @@ class PredictionInput:
     status: PredictionStatus
     signals: Mapping[str, TargetSignal] | None = None
 
+    @classmethod
+    def from_record(cls, record: "PredictionRecord", targets) -> "PredictionInput":
+        """Reconstruct replay fields using the target-to-prediction mapping."""
+        from ._evaluation import prediction_input_from_record
+
+        return prediction_input_from_record(record, targets)
+
 
 @dataclass(frozen=True)
 class PredictionRecord:

@@ -35,7 +35,7 @@ def _is_nonblank_str(value: Any) -> bool:
 def validate_unit_score(value: Any, *, source: str = "score") -> float:
     """Validate that a score is a finite real number in ``[0.0, 1.0]``."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{source} must be a real number in [0, 1], got {value!r}")
+        raise TypeError(f"{source} must be a real number in [0, 1], got {value!r}")
     score = float(value)
     if not math.isfinite(score) or score < 0.0 or score > 1.0:
         raise ValueError(f"{source} must be finite and within [0, 1], got {value!r}")
@@ -108,7 +108,7 @@ class MatrixScorer:
         frozen_rows: dict[str, Mapping[str, float]] = {}
         for gold_label, row in self.matrix.items():
             if not isinstance(row, Mapping):
-                raise ValueError(
+                raise TypeError(
                     f"MatrixScorer.matrix row for {gold_label!r} must be a mapping"
                 )
             if set(row.keys()) != expected_keys:
@@ -214,7 +214,7 @@ class WeightedAverageAggregator:
             if not _is_nonblank_str(name):
                 raise ValueError("WeightedAverageAggregator weight keys must be nonblank strings")
             if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
-                raise ValueError(
+                raise TypeError(
                     f"Weight for target {name!r} must be a real number, got {raw_weight!r}"
                 )
             weight = float(raw_weight)
@@ -276,7 +276,7 @@ class ScoringResult:
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, PredictionStatus):
-            raise ValueError(f"Invalid prediction status: {self.status!r}")
+            raise TypeError(f"Invalid prediction status: {self.status!r}")
         score = validate_unit_score(self.score, source="ScoringResult.score")
         frozen_scores = MappingProxyType(
             {

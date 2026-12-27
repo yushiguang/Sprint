@@ -10,6 +10,9 @@ from typing import Any
 
 import dspy
 import pytest
+from dspy.clients.base_lm import BaseLM
+from dspy.lm15 import Message, Response, TextPart, Usage
+from dspy.utils import DummyLM
 
 from classification_engine._contracts import (
     ClassificationTarget,
@@ -22,12 +25,20 @@ from classification_engine._evaluation import (
     PredictionBatch,
     prediction_input_from_record,
 )
+from classification_engine._runtime import ExecutionFailed
 from classification_engine.metrics import (
     Accuracy,
     MacroF1,
     Precision,
     Recall,
     compare_reports,
+    records_digest,
+)
+from classification_engine.program import (
+    ClassificationJSONAdapter,
+    ClassificationProgramBuilder,
+    ClassificationProgramSpec,
+    InputSpec,
 )
 from classification_engine.results import (
     PredictionInput,
@@ -607,7 +618,7 @@ def test_dataset_evaluator_constructor_and_custom_metric_validation() -> None:
 
     for bad_val in (float("nan"), float("inf"), True, "0.5"):
         ev = DatasetEvaluator((target,), EvaluationPolicy(additional_metrics=(BadMetric(bad_val),)))
-        with pytest.raises(ValueError, match="bad_metric"):
+        with pytest.raises((ValueError, TypeError), match="bad_metric"):
             ev._evaluate(ds, predictions=preds, context=ctx)
 
     ev_ok = DatasetEvaluator((target,))
@@ -615,3 +626,136 @@ def test_dataset_evaluator_constructor_and_custom_metric_validation() -> None:
         ev_ok._evaluate(ds, predictions=preds, candidate_ref=("", "0"), context=ctx)
     with pytest.raises(ValueError, match="exactly one"):
         ev_ok._evaluate(ds, program=lambda **kw: kw, predictions=preds, context=ctx)
+
+
+def test_standalone_real_module_uses_classification_adapter_and_propagates_confidence() -> None:
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    spec = ClassificationProgramSpec(
+        instructions="Classify completeness.",
+        inputs=(InputSpec("review", str),),
+        target=target,
+        enable_confidence_output=True,
+    )
+    program = ClassificationProgramBuilder.build(spec)
+    dataset = EvaluationDataset(
+        examples=(
+            dspy.Example(sample_id="s1", review="good", label="A").with_inputs("review"),
+            dspy.Example(sample_id="s2", review="bad", label="B").with_inputs("review"),
+            dspy.Example(sample_id="s3", review="broken", label="C").with_inputs("review"),
+        ),
+        split="test",
+        version="real-v1",
+    )
+    class RawTextEngine:
+        def __init__(self, texts: list[str]) -> None:
+            self._iter = iter(texts)
+
+        def complete(self, request: Any) -> Response:
+            del request
+            text = next(self._iter)
+            return Response(
+                id="resp-1",
+                model="raw-test",
+                message=Message(role="assistant", parts=(TextPart(text=text),)),
+                finish_reason="stop",
+                usage=Usage(input_tokens=1, output_tokens=1),
+            )
+
+    lm = BaseLM(
+        model="raw-test",
+        engine=RawTextEngine([
+            '{"label": "A", "confidence": 0.42}',
+            '{"label": "Z", "confidence": 0.9}',
+            "not json at all",
+        ]),
+    )
+    sink = IdempotentSink()
+    evaluator = DatasetEvaluator(
+        targets=(target,),
+        task_lm=lm,
+        prediction_sink=sink,
+        batch_size=2,
+        profile_id="review-v1",
+    )
+    report = evaluator.evaluate(program=program, dataset=dataset)
+
+    assert report.records is None
+    assert report.records_digest is not None
+    stored = sink.ordered_records(report.run_id, "0")
+    assert report.records_digest == records_digest(stored)
+    assert [r.status for r in stored] == [
+        PredictionStatus.VALID,
+        PredictionStatus.INVALID_LABEL,
+        PredictionStatus.FORMAT_ERROR,
+    ]
+    assert stored[0].signals is not None
+    sig = stored[0].signals["completeness"]
+    assert sig.profile_id == "review-v1"
+    assert sig.confidence == 0.42
+    assert sig.probabilities is None
+
+
+def test_standalone_evaluate_defaults_to_classification_adapter_and_rejects_bound_lm_and_bad_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    spec = ClassificationProgramSpec(
+        instructions="Classify completeness.",
+        inputs=(InputSpec("review", str),),
+        target=target,
+    )
+    dataset = EvaluationDataset(
+        examples=(dspy.Example(sample_id="s1", review="text", label="A").with_inputs("review"),),
+        split="test",
+        version="v1",
+    )
+
+    # Verify ClassificationJSONAdapter.for_program attached when task_adapter is None
+    created: list[FakeExecutionContext] = []
+    _install_fake_runtime(
+        monkeypatch, created, predict_fn=lambda _p, _r: dspy.Prediction(label="A")
+    )
+    clean_program = ClassificationProgramBuilder.build(spec)
+    DatasetEvaluator((target,), task_lm=DummyLM([])).evaluate(program=clean_program, dataset=dataset)
+    assert isinstance(created[0].task_adapter, ClassificationJSONAdapter)
+
+    # Reject explicitly LM-bound predictor BEFORE any model call
+    bound_program = ClassificationProgramBuilder.build(spec)
+    bound_program.lm = DummyLM([{"label": "A"}])
+    with pytest.raises(WrappedFailure, match="explicitly bound LM"):
+        DatasetEvaluator((target,), task_lm=DummyLM([])).evaluate(
+            program=bound_program, dataset=dataset
+        )
+    assert created[-1].predict_calls == []
+
+    # Reject missing/bad program inputs BEFORE any model call (real ExecutionContext)
+    monkeypatch.undo()
+    calls = 0
+
+    class CountingLM(DummyLM):
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return super().__call__(*args, **kwargs)
+
+    bad_inputs_ds = EvaluationDataset(
+        examples=(dspy.Example(sample_id="s1", wrong_field="x", label="A").with_inputs("wrong_field"),),
+        split="test",
+        version="v1",
+    )
+    with pytest.raises(ExecutionFailed):
+        DatasetEvaluator((target,), task_lm=CountingLM([])).evaluate(
+            program=clean_program, dataset=bad_inputs_ds
+        )
+    assert calls == 0
+
+    no_inputs_ds = EvaluationDataset(
+        examples=(dspy.Example(sample_id="s1", review="x", label="A"),),
+        split="test",
+        version="v1",
+    )
+    with pytest.raises(ExecutionFailed):
+        DatasetEvaluator((target,), task_lm=CountingLM([])).evaluate(
+            program=clean_program, dataset=no_inputs_ds
+        )
+    assert calls == 0

@@ -20,6 +20,7 @@ from .metrics import (
     PredictionBatch,
     PredictionSink,
 )
+from .program import ClassificationJSONAdapter, validate_program_inputs
 from .results import (
     PredictionInput,
     PredictionRecord,
@@ -71,7 +72,7 @@ def _validate_custom_metric_value(value: Any, *, name: str) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
+        raise TypeError(
             f"additional metric {name!r} must return float or None, got {value!r}"
         )
     result = float(value)
@@ -84,13 +85,13 @@ def _validate_entity_ids(raw: Any, *, context_label: str) -> Mapping[str, str]:
     if raw is None:
         return MappingProxyType({})
     if not isinstance(raw, Mapping):
-        raise ValueError(f"{context_label} entity_ids must be a mapping or None")
+        raise TypeError(f"{context_label} entity_ids must be a mapping or None")
     frozen: dict[str, str] = {}
     for key, val in raw.items():
         if not _is_nonblank_str(key):
             raise ValueError(f"{context_label} entity_ids keys must be nonblank strings")
         if not isinstance(val, str):
-            raise ValueError(
+            raise TypeError(
                 f"{context_label} entity_ids[{key!r}] must be a string, got {val!r}"
             )
         frozen[key] = val
@@ -104,7 +105,7 @@ def _validate_signals(
     if signals is None:
         return None
     if not isinstance(signals, Mapping):
-        raise ValueError("signals must be a mapping of target name to TargetSignal or None")
+        raise TypeError("signals must be a mapping of target name to TargetSignal or None")
 
     normalized: dict[str, TargetSignal] = {}
     for target_name, signal in signals.items():
@@ -424,6 +425,69 @@ class SampleEvaluator:
             return PredictionStatus.INVALID_LABEL, pred_map
         return PredictionStatus.VALID, pred_map
 
+    def _merge_confidence_signals(
+        self,
+        pred: dspy.Prediction | None,
+        signals: Mapping[str, TargetSignal] | None,
+        profile_id: str | None,
+    ) -> Mapping[str, TargetSignal] | None:
+        if pred is None or not isinstance(pred, dspy.Prediction):
+            return signals
+
+        pred_profile = pred.get("profile_id", None)
+        resolved_profile = (
+            profile_id
+            if _is_nonblank_str(profile_id)
+            else pred_profile
+            if _is_nonblank_str(pred_profile)
+            else "self_reported"
+        )
+        assert isinstance(resolved_profile, str)
+
+        merged: dict[str, TargetSignal] | None = None
+        single_target = len(self.targets) == 1
+        for target in self.targets:
+            if single_target:
+                candidates = (f"{target.name}_confidence", "confidence")
+            else:
+                candidates = (f"{target.name}_confidence", f"{target.prediction_field}_confidence")
+
+            raw_conf: Any = None
+            found = False
+            for field_name in candidates:
+                if field_name in pred:
+                    val = pred[field_name]
+                    if val is not None:
+                        raw_conf = val
+                        found = True
+                    break
+            if not found:
+                continue
+
+            if merged is None:
+                if signals is not None and not isinstance(signals, Mapping):
+                    return signals
+                merged = dict(signals) if signals is not None else {}
+
+            existing = merged.get(target.name)
+            if existing is not None:
+                if isinstance(existing, TargetSignal) and existing.confidence is None:
+                    merged[target.name] = TargetSignal(
+                        profile_id=existing.profile_id,
+                        probabilities=existing.probabilities,
+                        confidence=raw_conf,
+                        unavailable_reason=existing.unavailable_reason,
+                    )
+            else:
+                merged[target.name] = TargetSignal(
+                    profile_id=resolved_profile,
+                    probabilities=None,
+                    confidence=raw_conf,
+                    unavailable_reason=None,
+                )
+
+        return merged if merged is not None else signals
+
     def evaluate(
         self,
         gold: dspy.Example,
@@ -432,6 +496,7 @@ class SampleEvaluator:
         status: PredictionStatus | None = None,
         candidate_id: str = "0",
         signals: Mapping[str, TargetSignal] | None = None,
+        profile_id: str | None = None,
     ) -> PredictionRecord:
         """Validate, score, and aggregate one sample prediction into a ``PredictionRecord``."""
         if not isinstance(gold, dspy.Example):
@@ -447,7 +512,7 @@ class SampleEvaluator:
         else:
             sample_id = ""
 
-        raw_entity_ids = gold["entity_ids"] if "entity_ids" in gold else None
+        raw_entity_ids = gold.get("entity_ids", None)
         entity_ids = _validate_entity_ids(
             raw_entity_ids, context_label=f"sample {sample_id!r}"
         )
@@ -474,7 +539,8 @@ class SampleEvaluator:
             gold_map[target.name] = gold_val
 
         resolved_status, pred_map = self._resolve_status_and_predictions(pred, status)
-        frozen_signals = _validate_signals(signals, self._targets_by_name)
+        combined_signals = self._merge_confidence_signals(pred, signals, profile_id)
+        frozen_signals = _validate_signals(combined_signals, self._targets_by_name)
 
         if resolved_status != PredictionStatus.VALID:
             target_scores = {t.name: 0.0 for t in self.targets}
@@ -608,6 +674,7 @@ class DatasetEvaluator:
         event_handler: Any = None,
         prediction_sink: PredictionSink | None = None,
         batch_size: int = 100,
+        profile_id: str | None = None,
     ) -> None:
         self.sample_evaluator = SampleEvaluator(targets, evaluation)
         self.targets: tuple[ClassificationTarget, ...] = self.sample_evaluator.targets
@@ -626,6 +693,9 @@ class DatasetEvaluator:
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         self.batch_size = batch_size
+        if profile_id is not None and not _is_nonblank_str(profile_id):
+            raise ValueError("profile_id must be a nonblank string or None")
+        self.profile_id = profile_id
 
     def _resolve_candidate_ref(
         self,
@@ -672,7 +742,7 @@ class DatasetEvaluator:
             if sample_id in by_id:
                 raise ValueError(f"duplicate sample_id in dataset: {sample_id!r}")
 
-            raw_entity_ids = example["entity_ids"] if "entity_ids" in example else None
+            raw_entity_ids = example.get("entity_ids", None)
             entity_ids = _validate_entity_ids(
                 raw_entity_ids, context_label=f"dataset sample {sample_id!r}"
             )
@@ -741,6 +811,28 @@ class DatasetEvaluator:
             )
         return by_id
 
+    def _validate_program(
+        self,
+        program: dspy.Module,
+        examples: tuple[dspy.Example, ...],
+    ) -> None:
+        if not isinstance(program, dspy.Module):
+            return
+        if getattr(program, "lm", None) is not None:
+            raise ValueError("program must not have an explicitly bound LM")
+        for name, predictor in program.named_predictors():
+            if getattr(predictor, "lm", None) is not None:
+                raise ValueError(
+                    f"predictor {name!r} must not have an explicitly bound LM"
+                )
+        for example in examples:
+            if getattr(example, "_input_keys", None) is None:
+                raise ValueError(
+                    f"sample {example['sample_id']!r} must set inputs via .with_inputs(...) "
+                    "before program evaluation"
+                )
+            validate_program_inputs(program, dict(example.inputs()))
+
     def _run_program_batch(
         self,
         batch_examples: tuple[dspy.Example, ...],
@@ -749,17 +841,20 @@ class DatasetEvaluator:
         candidate_id: str,
         context: Any,
         max_workers: int,
+        profile_id: str | None,
     ) -> list[PredictionRecord]:
         def eval_one(row: dspy.Example) -> PredictionRecord:
             context.check()
             pred = context.predict(program, row)
-            return self.sample_evaluator.evaluate(row, pred, candidate_id=candidate_id)
+            return self.sample_evaluator.evaluate(
+                row, pred, candidate_id=candidate_id, profile_id=profile_id
+            )
 
         if max_workers <= 1 or len(batch_examples) <= 1:
             return [eval_one(row) for row in batch_examples]
 
         ordered: list[PredictionRecord | None] = [None] * len(batch_examples)
-        first_error: Exception | None = None
+        first_error: BaseException | None = None
         worker_count = min(max_workers, len(batch_examples))
 
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
@@ -768,14 +863,17 @@ class DatasetEvaluator:
                 for idx, row in enumerate(batch_examples)
             }
             for future in as_completed(futures):
+                if future.cancelled():
+                    continue
                 idx = futures[future]
-                try:
-                    ordered[idx] = future.result()
-                except Exception as exc:
+                exc = future.exception()
+                if exc is not None:
                     if first_error is None:
                         first_error = exc
                         for pending in futures:
                             pending.cancel()
+                else:
+                    ordered[idx] = future.result()
 
         if first_error is not None:
             raise first_error
@@ -814,10 +912,18 @@ class DatasetEvaluator:
         )
         search_run_id, candidate_id = self._resolve_candidate_ref(candidate_ref)
         examples, by_id = self._validate_dataset(dataset)
+        if program is not None:
+            self._validate_program(program, examples)
 
         replay_by_id: dict[str, PredictionInput] | None = None
         if predictions is not None:
             replay_by_id = self._validate_replay_predictions(predictions, by_id)
+
+        effective_profile_id = self.profile_id
+        if effective_profile_id is None:
+            ctx_profile = getattr(context, "profile_id", None)
+            if _is_nonblank_str(ctx_profile):
+                effective_profile_id = ctx_profile
 
         max_workers = self.runtime.evaluation_num_threads or self.runtime.num_threads
         accumulator = EvaluationAccumulator(self.targets)
@@ -837,6 +943,7 @@ class DatasetEvaluator:
                     candidate_id=candidate_id,
                     context=context,
                     max_workers=max_workers,
+                    profile_id=effective_profile_id,
                 )
             else:
                 assert replay_by_id is not None
@@ -849,6 +956,7 @@ class DatasetEvaluator:
                         status=item.status,
                         candidate_id=candidate_id,
                         signals=item.signals,
+                        profile_id=effective_profile_id,
                     )
                     batch_records.append(rec)
 
@@ -921,6 +1029,7 @@ class DatasetEvaluator:
             custom_metrics=MappingProxyType(custom_metrics),
             runtime_statistics=runtime_stats,
             records=final_records,
+            records_digest=accumulator.records_digest(),
         )
 
     def evaluate(
@@ -942,6 +1051,10 @@ class DatasetEvaluator:
         try:
             if program is None:
                 raise ValueError("program is required for evaluate()")
+            if context.task_adapter is None and isinstance(program, dspy.Module):
+                context.task_adapter = ClassificationJSONAdapter.for_program(
+                    program, self.targets
+                )
             report = self._evaluate(
                 dataset,
                 program=program,

@@ -33,8 +33,14 @@ from classification_engine.metrics import (
     Recall,
     ValidOutputRate,
     compare_reports,
+    records_digest,
 )
-from classification_engine.results import PredictionRecord, PredictionStatus, RuntimeStatistics
+from classification_engine.results import (
+    PredictionRecord,
+    PredictionStatus,
+    RuntimeStatistics,
+    TargetSignal,
+)
 from classification_engine.scoring import MatrixScorer, PrimaryTargetAggregator
 
 REVIEW_MATRIX = {
@@ -556,5 +562,146 @@ def test_policy_validation_and_bad_objective_contributions() -> None:
     for bad_val in (float("nan"), float("inf"), -0.1, 1.1, True):
         ev = SampleEvaluator((target,), EvaluationPolicy(objectives=(BadObjective(bad_val),)))
         rec = ev.evaluate(dspy.Example(sample_id="s1", label="A"), dspy.Prediction(label="A"))
-        with pytest.raises(ValueError, match="bad_obj"):
+        with pytest.raises((ValueError, TypeError), match="bad_obj"):
             ev.objectives(rec)
+
+
+def test_compare_reports_requires_explicit_targets_when_gold_unresolved() -> None:
+    custom = ClassificationTarget("completeness", ("A", "B"), gold_field="truth_code", prediction_field="pred_code")
+    evaluator = SampleEvaluator((custom,))
+    examples = (
+        dspy.Example(sample_id="s1", truth_code="A"),
+        dspy.Example(sample_id="s2", truth_code="B"),
+    )
+    ds = EvaluationDataset(examples=examples, split="test", version="v1")
+
+    def build(run_id: str, cid: str, preds: tuple[str, str]) -> EvaluationReport:
+        acc = EvaluationAccumulator((custom,))
+        recs = tuple(
+            evaluator.evaluate(ex, dspy.Prediction(pred_code=p), candidate_id=cid)
+            for ex, p in zip(examples, preds, strict=True)
+        )
+        acc.update(recs)
+        stats = acc.finalize(records=recs)
+        return EvaluationReport(
+            run_id=run_id,
+            search_run_id=None,
+            candidate_id=cid,
+            prediction_source="replay",
+            dataset_version="v1",
+            split="test",
+            total_count=stats.total_count,
+            valid_count=stats.valid_count,
+            invalid_count=stats.invalid_count,
+            valid_output_rate=stats.valid_output_rate,
+            mean_score=stats.mean_score,
+            exact_match_accuracy=stats.exact_match_accuracy,
+            targets=stats.targets,
+            custom_metrics={},
+            runtime_statistics=RuntimeStatistics(),
+            records=recs,
+            records_digest=acc.records_digest(),
+        )
+
+    base = build("r1", "0", ("A", "A"))
+    cand = build("r2", "1", ("A", "B"))
+
+    with pytest.raises(ValueError, match="pass explicit targets"):
+        compare_reports(base, cand, dataset=ds)
+
+    cmp = compare_reports(base, cand, dataset=ds, targets=(custom,))
+    assert (cmp.both_correct, cmp.fixed, cmp.regressed, cmp.both_wrong) == (1, 1, 0, 0)
+
+    # Multi-target with custom gold_fields also refuses to skip
+    lang = ClassificationTarget("language", ("zh", "en"), "lang_gt", "lang")
+    comp = ClassificationTarget("completeness", ("A", "B"), "comp_gt", "comp")
+    mt_ev = SampleEvaluator((lang, comp), EvaluationPolicy(aggregator=PrimaryTargetAggregator("completeness")))
+    mt_ex = (dspy.Example(sample_id="s1", lang_gt="zh", comp_gt="A"),)
+    mt_ds = EvaluationDataset(examples=mt_ex, split="test", version="v1")
+    mt_rec = mt_ev.evaluate(mt_ex[0], dspy.Prediction(lang="zh", comp="A"))
+    mt_acc = EvaluationAccumulator((lang, comp))
+    mt_acc.add(mt_rec)
+    mt_stats = mt_acc.finalize(records=(mt_rec,))
+    mt_rep = EvaluationReport(
+        run_id="mt1",
+        search_run_id=None,
+        candidate_id="0",
+        prediction_source="replay",
+        dataset_version="v1",
+        split="test",
+        total_count=mt_stats.total_count,
+        valid_count=mt_stats.valid_count,
+        invalid_count=mt_stats.invalid_count,
+        valid_output_rate=mt_stats.valid_output_rate,
+        mean_score=mt_stats.mean_score,
+        exact_match_accuracy=mt_stats.exact_match_accuracy,
+        targets=mt_stats.targets,
+        custom_metrics={},
+        runtime_statistics=RuntimeStatistics(),
+        records=(mt_rec,),
+        records_digest=mt_acc.records_digest(),
+    )
+    with pytest.raises(ValueError, match="pass explicit targets"):
+        compare_reports(mt_rep, mt_rep, dataset=mt_ds)
+    assert compare_reports(mt_rep, mt_rep, dataset=mt_ds, targets=(lang, comp)).both_correct == 1
+
+
+def test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports() -> None:
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    evaluator = SampleEvaluator((target,))
+    e1 = dspy.Example(sample_id="s1", label="A")
+    e2 = dspy.Example(sample_id="s2", label="B")
+    ds = EvaluationDataset(examples=(e1, e2), split="test", version="v1")
+
+    sig1 = {"completeness": TargetSignal(profile_id="p1", probabilities={"A": 0.7, "B": 0.2, "C": 0.1}, confidence=0.7)}
+    sig1_alt = {"completeness": TargetSignal(profile_id="p1", probabilities={"A": 0.6, "B": 0.3, "C": 0.1}, confidence=0.7)}
+    r1 = evaluator.evaluate(e1, dspy.Prediction(label="A", rationale="ok"), signals=sig1)
+    r1_alt = evaluator.evaluate(e1, dspy.Prediction(label="A", rationale="ok"), signals=sig1_alt)
+    r2 = evaluator.evaluate(e2, dspy.Prediction(label="B"))
+
+    d_forward = records_digest((r1, r2))
+    d_reverse = records_digest((r2, r1))
+    d_altered_signal = records_digest((r1_alt, r2))
+
+    assert len(d_forward) == 64
+    assert d_forward == d_reverse
+    assert d_forward != d_altered_signal
+
+    with pytest.raises(ValueError, match="duplicate sample_id"):
+        records_digest((r1, r1))
+
+    acc = EvaluationAccumulator((target,))
+    acc.update((r1, r2))
+    stats = acc.finalize(records=None)
+    assert acc.records_digest() == d_forward
+
+    report = EvaluationReport(
+        run_id="r1",
+        search_run_id=None,
+        candidate_id="0",
+        prediction_source="replay",
+        dataset_version="v1",
+        split="test",
+        total_count=stats.total_count,
+        valid_count=stats.valid_count,
+        invalid_count=stats.invalid_count,
+        valid_output_rate=stats.valid_output_rate,
+        mean_score=stats.mean_score,
+        exact_match_accuracy=stats.exact_match_accuracy,
+        targets=stats.targets,
+        custom_metrics={},
+        runtime_statistics=RuntimeStatistics(),
+        records=None,
+        records_digest=d_forward,
+    )
+
+    # Matching records (even reversed) pass digest check
+    assert compare_reports(
+        report, report, dataset=ds, baseline_records=(r2, r1), candidate_records=(r1, r2)
+    ).both_correct == 2
+
+    # Tampered signal (same gold/pred/scores!) rejected via records_digest
+    with pytest.raises(ValueError, match="records_digest mismatch"):
+        compare_reports(
+            report, report, dataset=ds, baseline_records=(r1, r2), candidate_records=(r1_alt, r2)
+        )

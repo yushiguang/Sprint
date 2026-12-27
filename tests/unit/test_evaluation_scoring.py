@@ -92,7 +92,7 @@ def test_matrix_scorer_validation_and_immutability() -> None:
         MatrixScorer({"A": {"A": 1.0, "B": 1.0}, "B": {"A": 0.0, "B": 1.0}})
 
     for bad_val in (-0.1, 1.1, float("nan"), float("inf"), True):
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, TypeError)):
             MatrixScorer({"A": {"A": 1.0, "B": bad_val}, "B": {"A": 0.0, "B": 1.0}})
 
 
@@ -124,7 +124,7 @@ def test_custom_scorer_uses_example_features_and_enforces_contract() -> None:
             (target,),
             EvaluationPolicy(scorers={target.name: lambda _ctx, v=bad_return: v}),
         )
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, TypeError)):
             bad_eval.evaluate(dspy.Example(sample_id="r1", label="A"), dspy.Prediction(label="B"))
 
     bad_diag = SampleEvaluator(
@@ -179,7 +179,7 @@ def test_aggregators_reference_table_and_validation() -> None:
         {"language": float("nan"), "completeness": 1},
         {"language": True, "completeness": 1},
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, TypeError)):
             WeightedAverageAggregator(bad_weights)
 
     bad_agg_eval = SampleEvaluator(
@@ -401,3 +401,56 @@ def test_scoring_result_validation() -> None:
     assert bad.valid is False
     with pytest.raises(ValueError):
         ScoringResult(score=1.5, target_scores={"t": 0.0}, status=PredictionStatus.VALID)
+
+
+def test_optional_confidence_propagated_to_normalized_signals_without_guessed_margin() -> None:
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    evaluator = SampleEvaluator((target,))
+    gold = dspy.Example(sample_id="s1", label="A")
+
+    rec = evaluator.evaluate(
+        gold,
+        dspy.Prediction(label="A", confidence=0.45),
+        profile_id="review-v1",
+    )
+    assert rec.status == PredictionStatus.VALID
+    assert rec.score == 1.0
+    assert rec.signals is not None
+    sig = rec.signals["completeness"]
+    assert sig.profile_id == "review-v1"
+    assert sig.probabilities is None
+    assert sig.confidence == 0.45
+    assert sig.unavailable_reason is None
+
+    rec_bad = evaluator.evaluate(
+        gold,
+        dspy.Prediction(label="A", confidence=1.5),
+        profile_id="review-v1",
+    )
+    assert rec_bad.status == PredictionStatus.VALID
+    assert rec_bad.score == 1.0
+    assert rec_bad.signals is not None
+    bad_sig = rec_bad.signals["completeness"]
+    assert bad_sig.probabilities is None
+    assert bad_sig.confidence is None
+    assert bad_sig.unavailable_reason == "invalid_confidence"
+
+    # Multi-target: un-namespaced confidence is NOT broadcast ambiguously; namespaced IS propagated
+    lang = ClassificationTarget("language", ("zh", "en"), "lang", "lang")
+    comp = ClassificationTarget("completeness", ("A", "B"), "comp", "comp")
+    mt_eval = SampleEvaluator(
+        (lang, comp), EvaluationPolicy(aggregator=PrimaryTargetAggregator("completeness"))
+    )
+    mt_gold = dspy.Example(sample_id="s2", lang="zh", comp="A")
+    mt_ambig = mt_eval.evaluate(mt_gold, dspy.Prediction(lang="zh", comp="A", confidence=0.5))
+    assert mt_ambig.signals is None
+
+    mt_named = mt_eval.evaluate(
+        mt_gold,
+        dspy.Prediction(lang="zh", comp="A", completeness_confidence=0.6),
+        profile_id="mt-v1",
+    )
+    assert mt_named.signals is not None
+    assert set(mt_named.signals.keys()) == {"completeness"}
+    assert mt_named.signals["completeness"].probabilities is None
+    assert mt_named.signals["completeness"].confidence == 0.6
