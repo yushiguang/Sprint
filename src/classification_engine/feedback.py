@@ -5,48 +5,13 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import dspy
 
 from ._contracts import ClassificationTarget
+from .data import ContrastGroup, ContrastLibrary
 from .results import PredictionRecord, PredictionStatus
-
-try:
-    from .data import ContrastGroup, ContrastLibrary
-except ImportError:  # pragma: no cover - decoupled fallback while sibling modules evolve
-
-    @dataclass(frozen=True)
-    class ContrastGroup:  # type: ignore[no-redef]
-        """Group of contrasting examples illustrating a label boundary for one target."""
-
-        group_id: str
-        target: str
-        examples: list[dspy.Example] | tuple[dspy.Example, ...]
-        source: Literal["train", "derived", "synthetic"] = "train"
-        explanation: str | None = None
-        tags: tuple[str, ...] = ()
-
-        def __post_init__(self) -> None:
-            if not isinstance(self.group_id, str) or not self.group_id.strip():
-                raise ValueError("ContrastGroup.group_id must be a nonblank string")
-            if not isinstance(self.target, str) or not self.target.strip():
-                raise ValueError("ContrastGroup.target must be a nonblank string")
-            if self.source not in ("train", "derived", "synthetic"):
-                raise ValueError(f"Invalid ContrastGroup.source: {self.source!r}")
-            if not isinstance(self.examples, (list, tuple)) or not self.examples:
-                raise ValueError("ContrastGroup.examples must be nonempty")
-
-    @dataclass(frozen=True)
-    class ContrastLibrary:  # type: ignore[no-redef]
-        """Independent contrast library consulted only during reflection feedback."""
-
-        groups: list[ContrastGroup] | tuple[ContrastGroup, ...]
-        version: str | None = None
-
-        def __post_init__(self) -> None:
-            if not isinstance(self.groups, (list, tuple)):
-                raise TypeError("ContrastLibrary.groups must be a list or tuple")
 
 __all__ = [
     "AnnotationFeedback",
@@ -363,7 +328,7 @@ class ContrastFeedback:
                     lines.append(
                         _render_contrast_example(ex, target.gold_field, self.max_text_chars)
                     )
-                if group.explanation and group.explanation.strip():
+                if isinstance(group.explanation, str) and group.explanation.strip():
                     lines.append(f"Boundary: {group.explanation.strip()}")
                 sections.append("\n".join(lines))
 

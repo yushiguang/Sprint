@@ -228,6 +228,23 @@ def _normalize_status(raw_status: Any) -> str:
     raise ValueError(f"invalid output_status type: {type(raw_status).__name__}")
 
 
+def _filter_nested(value: Any) -> Any:
+    """Recursively strip forbidden diagnostic keys while preserving dspy.Type values."""
+    if isinstance(value, dspy.Type):
+        return value
+    if isinstance(value, Mapping):
+        return {
+            k: _filter_nested(v)
+            for k, v in value.items()
+            if not (isinstance(k, str) and k in _FORBIDDEN_OUTPUT_FIELDS)
+        }
+    if isinstance(value, list):
+        return [_filter_nested(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_filter_nested(item) for item in value)
+    return value
+
+
 def _project_generated_outputs(spec: ComponentSpec, outputs: Any) -> dict[str, Any]:
     if not isinstance(outputs, Mapping):
         raise ValueError("expected normalized predictor output mapping")  # noqa: TRY004
@@ -261,15 +278,7 @@ def _project_generated_outputs(spec: ComponentSpec, outputs: Any) -> dict[str, A
     projected: dict[str, Any] = {}
     for field_name in spec.allowed_output_fields:
         if field_name in outputs:
-            value = outputs[field_name]
-            if isinstance(value, Mapping):
-                if any(k in _FORBIDDEN_OUTPUT_FIELDS for k in value):
-                    raise ValueError(
-                        f"forbidden diagnostic key nested inside output field {field_name!r}"
-                    )
-                projected[field_name] = dict(value)
-            else:
-                projected[field_name] = value
+            projected[field_name] = _filter_nested(outputs[field_name])
     return projected
 
 
@@ -298,7 +307,9 @@ def filter_reflective_records(
         if not isinstance(raw_feedback, str) or not raw_feedback.strip():
             raise ValueError("reflective record Feedback must be a nonblank string")
 
-        projected_inputs = {k: raw_inputs[k] for k in allowed_inputs if k in raw_inputs}
+        projected_inputs = {
+            k: _filter_nested(raw_inputs[k]) for k in allowed_inputs if k in raw_inputs
+        }
         projected_outputs = _project_generated_outputs(spec, raw_outputs)
         filtered.append(
             {

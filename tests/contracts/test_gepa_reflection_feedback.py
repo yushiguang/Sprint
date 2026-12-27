@@ -236,17 +236,117 @@ def test_reflection_rejects_inconsistent_and_unnormalized_outputs() -> None:
     assert normalized[0]["Generated Outputs"] == {"status": "INVALID_LABEL"}
 
 
+def test_reflection_recursively_filters_nested_diagnostics_preserving_images() -> None:
+    """Nested diagnostic keys (e.g. extra.wrapper.reasoning) must be stripped while preserving dspy.Image."""
+    target = ClassificationTarget("completeness", ("A", "B"))
+
+    class _NestedSig(dspy.Signature):
+        extra: dict[str, Any] = dspy.InputField()
+        label: str = dspy.OutputField()
+        details: dict[str, Any] = dspy.OutputField()
+
+    prog = dspy.Predict(_NestedSig)
+    spec = build_component_specs(prog, (target,), ReflectionConfig())["self"]
+    img = dspy.Image(url="data:image/png;base64,iVBORw0KGgo=")
+
+    raw_rows: list[dict[str, Any]] = [
+        {
+            "Inputs": {
+                "extra": {
+                    "wrapper": {
+                        "reasoning": "SECRET_INPUT_REASONING",
+                        "thinking": "SECRET_THINKING",
+                        "image": img,
+                        "items": [{"logprobs": [0.1, 0.2], "keep": "ok"}],
+                    }
+                }
+            },
+            "Generated Outputs": {
+                "label": "A",
+                "details": {
+                    "wrapper": {
+                        "reasoning": "SECRET_OUTPUT_REASONING",
+                        "confidence": 0.99,
+                        "evidence": "book title present",
+                        "media": (img, {"thought": "HIDDEN_THOUGHT", "note": "visible"}),
+                    }
+                },
+            },
+            "Feedback": "Result: Incorrect\nExpected: B; predicted: A.",
+        }
+    ]
+
+    filtered = filter_reflective_records(spec, raw_rows)
+    assert len(filtered) == 1
+
+    filt_in = filtered[0]["Inputs"]["extra"]["wrapper"]
+    assert "reasoning" not in filt_in
+    assert "thinking" not in filt_in
+    assert filt_in["image"] is img
+    assert filt_in["items"] == [{"keep": "ok"}]
+
+    filt_out = filtered[0]["Generated Outputs"]["details"]["wrapper"]
+    assert "reasoning" not in filt_out
+    assert "confidence" not in filt_out
+    assert filt_out["evidence"] == "book title present"
+    assert filt_out["media"][0] is img
+    assert filt_out["media"][1] == {"note": "visible"}
+
+    # Originals must remain unmutated
+    assert raw_rows[0]["Inputs"]["extra"]["wrapper"]["reasoning"] == "SECRET_INPUT_REASONING"
+    assert raw_rows[0]["Generated Outputs"]["details"]["wrapper"]["reasoning"] == "SECRET_OUTPUT_REASONING"
+
+
 # ---------------------------------------------------------------------------
 # 2. Feedback providers (L1, L2, ErrorCost, L4 Contrast, Composite)
 # ---------------------------------------------------------------------------
 
 
-def test_feedback_contrast_library_construction() -> None:
-    ex = dspy.Example(sample_id="c1", review="r", label="A").with_inputs("review")
-    grp = ContrastGroup(group_id="g1", target="completeness", examples=[ex], source="synthetic")
-    lib = ContrastLibrary(groups=[grp], version="v1")
-    assert lib.version == "v1"
-    assert len(lib.groups) == 1
+def test_feedback_reexports_data_contrast_types_and_guards_explanation() -> None:
+    from classification_engine.data import (
+        ContrastGroup as DataContrastGroup,
+    )
+    from classification_engine.data import (
+        ContrastLibrary as DataContrastLibrary,
+    )
+
+    assert ContrastGroup is DataContrastGroup
+    assert ContrastLibrary is DataContrastLibrary
+
+    target = ClassificationTarget("completeness", ("A", "B"))
+    ex_a = dspy.Example(sample_id="c1", review="r1", label="A").with_inputs("review")
+    ex_b = dspy.Example(sample_id="c2", review="r2", label="B").with_inputs("review")
+    grp_blank = ContrastGroup(
+        group_id="g-blank",
+        target="completeness",
+        examples=[ex_a, ex_b],
+        source="synthetic",
+        explanation="   ",
+    )
+    lib = ContrastLibrary(groups=[grp_blank], version="v1")
+    rec = PredictionRecord(
+        candidate_id="0",
+        sample_id="s1",
+        entity_ids={},
+        gold={"completeness": "B"},
+        predicted={"completeness": "A"},
+        status=PredictionStatus.VALID,
+        score=0.0,
+        target_scores={"completeness": 0.0},
+    )
+    fb = ContrastFeedback()(
+        FeedbackContext(
+            example=ex_b,
+            prediction=dspy.Prediction(label="A"),
+            targets=(target,),
+            record=rec,
+            predictor_name="classify",
+            contrast_library=lib,
+        )
+    )
+    assert fb is not None
+    assert "Contrast (g-blank):" in fb
+    assert "Boundary:" not in fb
 
 
 def test_classification_feedback_distinguishes_nonzero_utility_from_correct() -> None:

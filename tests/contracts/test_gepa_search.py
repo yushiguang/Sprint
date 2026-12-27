@@ -1274,3 +1274,131 @@ def test_search_integrates_with_real_sample_evaluator_and_metrics() -> None:
             FakeContext(run_id="run-zero-recall", task_lm=bad_lm, reflection_lm=RecordingDummyLM([])),
         )
     assert len(bad_lm.recorded_messages) == 0
+
+
+def test_search_isolates_dspy_settings_trace() -> None:
+    """search() must bind trace=[] in dspy.context so outer shared trace lists stay untouched."""
+    targets = _single_target(("A", "C"))
+    train = [_make_example("tr-1", "review-tr", "C")]
+    val = [_make_example("val-1", "review-val", "A")]
+
+    task_lm = RecordingDummyLM([{"label": p} for p in ("A", "A", "C", "A")])
+    refl_lm = RecordingDummyLM([{"new_instruction": "Updated rule."}])
+    task = ClassificationTask(
+        program=_SinglePredictModule(),
+        targets=targets,
+        dataset=Dataset(train=train, validation=val),
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
+    )
+    ctx = FakeContext(
+        run_id="run-trace-isolation",
+        task_lm=task_lm,
+        reflection_lm=refl_lm,
+        sample_evaluator=FakeSampleEvaluator(targets, task.evaluation),
+    )
+
+    outer_trace: list[Any] = []
+    with dspy.context(trace=outer_trace):
+        result = search(task, ctx)
+
+    assert len(result.candidates) == 2
+    assert outer_trace == []
+
+
+def test_search_rejects_custom_module_overriding_call() -> None:
+    """Reject Modules overriding __call__ so exceptions cannot bypass DSPy callback guards."""
+
+    class _BadRootModule(_SinglePredictModule):
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("boom before super")
+
+    class _BadChildModule(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pred = dspy.Predict("review, synopsis -> label")
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("child boom before super")
+
+        def forward(self, review: str, synopsis: str = "") -> Any:
+            return self.pred(review=review, synopsis=synopsis)
+
+    class _WrapperWithBadChild(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.child = _BadChildModule()
+
+        def forward(self, review: str, synopsis: str = "") -> Any:
+            return self.child(review=review, synopsis=synopsis)
+
+    targets = _single_target(("A", "B"))
+    train = [_make_example("tr-1", "r1", "A")]
+    val = [_make_example("v1", "r2", "A")]
+
+    for prog in (_BadRootModule(), _WrapperWithBadChild()):
+        task_lm = RecordingDummyLM([{"label": "A"}])
+        refl_lm = RecordingDummyLM([])
+        task = ClassificationTask(
+            program=prog,
+            targets=targets,
+            dataset=Dataset(train=train, validation=val),
+            evaluation=EvaluationPolicy(),
+            optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
+        )
+        ctx = FakeContext(
+            run_id="run-bad-call",
+            task_lm=task_lm,
+            reflection_lm=refl_lm,
+            sample_evaluator=FakeSampleEvaluator(targets, task.evaluation),
+        )
+        with pytest.raises(ValueError, match="Custom __call__ override"):
+            search(task, ctx)
+        assert len(task_lm.recorded_messages) == 0
+
+
+def test_search_default_adapter_normalizes_empty_json_without_aborting() -> None:
+    """When context.task_adapter is None, default ClassificationJSONAdapter handles {} cleanly."""
+    targets = _single_target(("A", "B"))
+    train = [_make_example("tr-1", "r-tr", "B")]
+    val = [_make_example("v1", "r-v1", "A"), _make_example("v2", "r-v2", "A")]
+
+    eval_policy = EvaluationPolicy(
+        objectives=(
+            FakeValidObjective("valid"),
+            FakeRecallObjective("recall_A", "completeness", "A"),
+        )
+    )
+    # Seed val: {} (MISSING_LABEL -> score 0.0, valid=0, recall_A=0), {"label": "A"} (1.0)
+    # Parent train: {"label": "A"} (0.0); Child train: {"label": "B"} (1.0)
+    # Child val: {"label": "A"}, {"label": "A"} -> score 1.0, valid=1.0, recall_A=1.0
+    task_lm = RecordingDummyLM([{}, {"label": "A"}, {"label": "A"}, {"label": "B"}, {"label": "A"}, {"label": "A"}])
+    refl_lm = RecordingDummyLM([{"new_instruction": "Always emit A or B."}])
+
+    task = ClassificationTask(
+        program=_StrictLiteralModule(),
+        targets=targets,
+        dataset=Dataset(train=train, validation=val),
+        evaluation=eval_policy,
+        optimizer=GEPAConfig(
+            max_metric_calls=6,
+            reflection_minibatch_size=1,
+            frontier_type="objective",
+            seed=42,
+        ),
+    )
+    ctx = FakeContext(
+        run_id="run-default-adapter-empty-json",
+        task_lm=task_lm,
+        reflection_lm=refl_lm,
+        task_adapter=None,
+        sample_evaluator=FakeSampleEvaluator(targets, eval_policy),
+    )
+
+    result = search(task, ctx)
+
+    assert len(result.candidates) == 2
+    assert result.candidates[0].validation_score == pytest.approx(0.5)
+    assert result.candidates[0].objective_scores == {"valid": 0.5, "recall_A": 0.5}
+    assert result.candidates[1].validation_score == pytest.approx(1.0)
+    assert result.candidates[1].objective_scores == {"valid": 1.0, "recall_A": 1.0}

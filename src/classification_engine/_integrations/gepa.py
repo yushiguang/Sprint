@@ -13,6 +13,7 @@ from dspy.teleprompt.gepa.gepa_flex_utils import enumerate_flex_submodules
 
 from .._contracts import ClassificationTarget, ClassificationTask, GEPAConfig
 from ..feedback import ClassificationFeedback, FeedbackContext, FeedbackProvider
+from ..program import ClassificationJSONAdapter
 from ..results import PredictionRecord, RuntimeStatistics, SearchCandidate, SearchResult
 from .callbacks import (
     ExecutionErrorTracker,
@@ -115,9 +116,24 @@ def _check_recall_validation_support(
             )
 
 
+_ALLOWED_MODULE_CALLS = (dspy.Module.__call__, dspy.Predict.__call__)
+
+
 def _checked_program(program: dspy.Module) -> list[tuple[str, Any]]:
     if not isinstance(program, dspy.Module):
         raise TypeError(f"task.program must be a dspy.Module, got {type(program).__name__}")
+
+    if type(program).__call__ not in _ALLOWED_MODULE_CALLS:
+        raise ValueError(
+            f"Custom __call__ override on {type(program).__name__} is not supported; "
+            "implement forward() so DSPy callbacks and failure guards remain active"
+        )
+    for sub_name, sub_module in program.named_sub_modules():
+        if isinstance(sub_module, dspy.Module) and type(sub_module).__call__ not in _ALLOWED_MODULE_CALLS:
+            raise ValueError(
+                f"Custom __call__ override on submodule {sub_name!r} "
+                f"({type(sub_module).__name__}) is not supported; implement forward() instead"
+            )
 
     flex_submodules = enumerate_flex_submodules(program)
     if flex_submodules:
@@ -278,7 +294,11 @@ def validate_gepa_task(
         raise ValueError("parallel search disabled until slow-task isolation is verified")
 
     raw_adapter = getattr(context, "task_adapter", None)
-    task_adapter = raw_adapter if raw_adapter is not None else dspy.JSONAdapter()
+    task_adapter = (
+        raw_adapter
+        if raw_adapter is not None
+        else ClassificationJSONAdapter.for_program(task.program, task.targets)
+    )
     if not isinstance(task_adapter, dspy.Adapter):
         raise TypeError(
             f"context.task_adapter must be a dspy.Adapter or None, got {type(task_adapter).__name__}"
@@ -716,6 +736,7 @@ def search(
         lm=context.task_lm,
         adapter=task_adapter,
         callbacks=dspy_callbacks,
+        trace=[],
         disable_history=True,
     ):
         try:
