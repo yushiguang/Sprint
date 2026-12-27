@@ -363,7 +363,7 @@ class ContrastFeedback:
                     lines.append(
                         _render_contrast_example(ex, target.gold_field, self.max_text_chars)
                     )
-                if _is_nonblank_str(group.explanation):
+                if group.explanation and group.explanation.strip():
                     lines.append(f"Boundary: {group.explanation.strip()}")
                 sections.append("\n".join(lines))
 

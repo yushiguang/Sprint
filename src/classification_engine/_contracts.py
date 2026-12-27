@@ -1,6 +1,8 @@
 """Values shared by evaluation, search and task persistence."""
+
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
 import dspy
 
@@ -15,8 +17,10 @@ class ClassificationTarget:
     def __post_init__(self):
         if not self.labels or len(set(self.labels)) != len(self.labels):
             raise ValueError("labels must be nonempty and unique")
-        if not all(isinstance(k, str) and k.strip() for k in
-                   (self.name, self.gold_field, self.prediction_field, *self.labels)):
+        if not all(
+            isinstance(k, str) and k.strip()
+            for k in (self.name, self.gold_field, self.prediction_field, *self.labels)
+        ):
             raise ValueError("target names, fields and labels must be nonblank strings")
 
 

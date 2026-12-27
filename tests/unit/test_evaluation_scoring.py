@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from itertools import product
 import math
+from itertools import product
 
 import dspy
 import pytest
@@ -20,7 +20,6 @@ from classification_engine.scoring import (
     ScoringResult,
     WeightedAverageAggregator,
 )
-
 
 REVIEW_MATRIX = {
     "A": {"A": 1, "B": 0.6, "C": 0.4},

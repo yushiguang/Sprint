@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import replace
 from itertools import product
-import math
 from statistics import mean
 
 import dspy
-from gepa.core.state import GEPAState
 import pytest
+from gepa.core.state import GEPAState
 
 from classification_engine._contracts import (
     ClassificationTarget,
@@ -19,13 +19,13 @@ from classification_engine._contracts import (
 )
 from classification_engine._evaluation import SampleEvaluator
 from classification_engine.metrics import (
+    F1,
     Accuracy,
     BusinessUtility,
     EvaluationAccumulator,
     EvaluationMetric,
     EvaluationReport,
     EvaluationStatistics,
-    F1,
     MacroF1,
     ObjectiveContext,
     ObjectiveMetric,
@@ -36,7 +36,6 @@ from classification_engine.metrics import (
 )
 from classification_engine.results import PredictionRecord, PredictionStatus, RuntimeStatistics
 from classification_engine.scoring import MatrixScorer, PrimaryTargetAggregator
-
 
 REVIEW_MATRIX = {
     "A": {"A": 1, "B": 0.6, "C": 0.4},

@@ -37,7 +37,6 @@ from classification_engine.results import (
 )
 from classification_engine.scoring import MatrixScorer
 
-
 REVIEW_MATRIX = {
     "A": {"A": 1, "B": 0.6, "C": 0.4},
     "B": {"A": 0, "B": 1, "C": 0.5},

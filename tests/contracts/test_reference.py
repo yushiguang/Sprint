@@ -376,7 +376,8 @@ def test_multitarget_overall_failure_priority() -> None:
         scorers={
             "language": _spy_scorer("language"),
             "completeness": _spy_scorer("completeness"),
-        }
+        },
+        aggregator=lambda _: pytest.fail("invalid output must skip aggregation"),
     )
     evaluator = DatasetEvaluator(targets=(lang_target, comp_target), evaluation=policy)
     example = dspy.Example(
