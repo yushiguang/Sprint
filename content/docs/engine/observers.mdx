@@ -92,11 +92,13 @@ assert trace("AACA") == child + [
 | `on_evaluation_skipped` | `SKIPPED`，识别 `all_scores_perfect`、`no_trajectories` 等已知原因，其他记未知 |
 | `on_proposal_start/end` | 分别记录已尝试、返回草稿；不能据此增加入池数 |
 | `on_candidate_rejected` | `REJECTED`，保留父子小批总分。拒绝没有对应的新候选 ID |
-| `on_valset_evaluated` | 以候选 ID 登记一次全验，记录验证均分和覆盖数；发 `CANDIDATE_VALIDATED`，种子也算 |
+| `on_valset_evaluated` | 先核对当前批次无致命错误、无实际取消拦截且评分覆盖完整，再按候选 ID 登记一次并发 `CANDIDATE_VALIDATED`，种子也算 |
 | `on_candidate_accepted` | `ACCEPTED`，以 `new_candidate_idx` 关联前一条全验。`new_score` 是小批总分，不覆盖验证均分 |
 | `on_merge_accepted/rejected` | 区分合并分支，保留两个父代。合并接受还会触发通用接受，按同一个新 ID 只计一次 |
-| `on_error` 后仍收到 `on_iteration_end` | 有确凿中断证据记 `INTERRUPTED`，不按拒绝处理；任务终态由主控裁决 |
+| `on_error` 或独立错误、拦截记录 | 有确凿中断证据记 `INTERRUPTED`，不按拒绝处理；任务终态由主控裁决 |
 | 只有 `proposal_accepted=False`，缺少更具体证据 | `UNKNOWN`，不把缺失信息填成拒绝或满分 |
+
+上游可能在中断后补零再发全验回调。受影响批次不登记为成功，随后的接受通知也不补计，`PROGRESS` 只取已核实的候选数。记录[受控抽样轨迹](/docs/engine/compatibility)时保留轮内每批，不将 ID 写入公共摘要。提案错误可能没有 `on_error`，见[中断探针](/docs/engine/adapter-tests)。
 
 合并和异常路径依据 GEPA 0.1.4 的 `gepa/core/engine.py`，上面的三个实验不覆盖它们。该版本在 `finally` 中通知已开始轮次的结束。若连轮末通知也没有，保留已开始但未闭合的事实，不伪造一轮正常结束。`on_state_saved` 在 `run_dir=None` 时也可能出现，不能据此宣称可断点恢复。
 

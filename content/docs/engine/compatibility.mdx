@@ -34,7 +34,7 @@ class GEPARunner:
             warn_on_score_mismatch=True, track_stats=True, track_best_outputs=False,
             max_metric_calls=config.max_metric_calls,
             reflection_lm=context.reflection_lm,
-            instruction_proposer=build_instruction_proposer(task, config.reflection),
+            instruction_proposer=build_guarded_proposer(task, config.reflection, context),
             reflection_minibatch_size=config.reflection_minibatch_size,
             skip_perfect_score=True, add_format_failure_as_feedback=False,
             candidate_selection_strategy=config.candidate_selection_strategy,
@@ -52,16 +52,23 @@ class GEPARunner:
         context.check_not_cancelled()
         with dspy.context(lm=context.task_lm, adapter=context.task_adapter,
                           callbacks=context.dspy_callbacks, disable_history=True):
-            optimized = optimizer.compile(
-                student=task.program, trainset=task.dataset.train,
-                valset=task.dataset.validation,
-            )
-        context.errors.raise_if_failed()
-        context.check_not_cancelled()
+            try:
+                optimized = optimizer.compile(
+                    student=context.checked_program(task.program),
+                    trainset=task.dataset.train, valset=task.dataset.validation,
+                )
+            except Exception as exc:
+                context.check_search_exit(cause=exc)  # 优先抛出已登记的根因或确认的取消
+                raise
+        context.check_search_exit()
         return extract_gepa_result(optimized.detailed_results, context)
 ```
 
-`GEPAStopAdapter` 检查错误、取消与搜索停止请求，并把[状态快照](/docs/engine/budget)交给可选业务函数。预算停止器由官方追加，不要重复创建。若 `compile` 自身抛错，保留异常及原始原因，不以部分统计替代成功结果。`test` 不传入 `compile`。提案器继承与材料过滤见[6.3](/docs/engine/reflection)。
+`GEPAStopAdapter` 检查错误、取消与搜索停止请求，并把[状态快照](/docs/engine/budget)交给可选业务函数。预算停止器由官方追加，不要重复创建。`check_search_exit` 同时处理正常返回和异常出口，按[已确认的中断证据](/docs/engine/retries)、致命错误和实际覆盖裁决。`test` 不传入 `compile`。
+
+`checked_program` 校验[任务解析与轨迹契约](/docs/engine/program)，保留原预测器名称和复制语义。`build_guarded_proposer` 返回 [InstructionProposer 子类](/docs/engine/reflection)，在每次进入及每个组件请求前检查错误和取消。首个非取消异常（包括过滤、解析和空白指令）先登记再抛；GEPA 再次进入时直接抛出已登记原因，不再请求模型。返回前校验应更新组件与非空指令。没有执行的分支不强求改写。
+
+保护不能只包住提案器：上游构建反思材料时也可能吞错。按轮记录抽样、实际执行的组件、材料构建、提案开始与结束。只有明确的满分或未执行目标组件等才算正常跳过。应有材料却无轨迹、提案开始却无结果也无跳过证据时，登记 `INTEGRATION`，停止下一轮并拒绝封存；不靠 `on_error` 一项判断。[11.5](/docs/engine/adapter-tests)给出可重复的反例。
 
 ## 把候选变为可复用的结果
 
@@ -81,11 +88,22 @@ class SearchCandidate:
     discovery_metric_calls: int | None
 
 @dataclass(frozen=True)
+class SearchIterationRecord:
+    iteration: int
+    branch: str
+    parent_ids: tuple[str, ...]
+    minibatches: tuple[tuple[str, ...], ...]
+    outcome: str
+    candidate_id: str | None
+
+@dataclass(frozen=True)
 class SearchResult:
     run_id: str
     candidates: tuple[SearchCandidate, ...]
     baseline_id: str
     optimizer_best_id: str | None
+    seed: int
+    iterations: tuple[SearchIterationRecord, ...]
     statistics: SearchStatistics
     runtime_statistics: RuntimeStatistics
 
@@ -115,6 +133,8 @@ def extract_candidates(details, validation):
 
 转换前校验非空候选、各数组长度、种子标记、父代引用和验证集样本 ID 唯一性。`baseline_id="0"`，`optimizer_best_id=str(details.best_idx)`。跨运行存储时加上[本次搜索的 `run_id`](/docs/engine/lifecycle)。按启动时冻结的验证集将列表位置映射回样本 ID，不依赖并发返回顺序。目标缺键保留缺失，不补零。
 
+`iterations` 属于受控结果，不是公共事件副本。按每次 `on_minibatch_sampled` 的顺序把位置转换成训练 `sample_id`，保留批次边界、顺序和重复，不从 `seed` 反推。跳过、拒绝也保留，未入池的 `candidate_id=None`；没有反思抽样的合并轮用空元组。将合并比较用的验证样本与训练批次区分开。公共事件仍然只发计数。
+
 | 官方字段 | 使用注意 |
 | --- | --- |
 | `val_subscores` | 默认保留逐题标量，不能还原完整标签、依据或置信度 |
@@ -142,7 +162,7 @@ def extract_candidates(details, validation):
 
 ## 离线实验：评分函数抛错，为什么仍有结果？
 
-`DspyAdapter` 的普通验证走 `Evaluate`，轨迹采集走允许部分失败的路径。即使外层配置为遇到异常就抛出，内层也可能先把失败转换成零分。以下实验故意使第二条的评分函数失败；控制台出现异常日志是预期现象。这里直接使用官方接口，只跑种子，不走引擎预算校验。
+种子全验走 `Evaluate`，普通变异子代全验走默认采集轨迹的 `batch_evaluate`。两条路径都可能把失败转换成零分。以下实验故意使第二条的评分函数失败；控制台出现异常日志是预期现象。这里直接使用官方接口，只跑种子，不走引擎预算校验。
 
 ```python
 from threading import Lock

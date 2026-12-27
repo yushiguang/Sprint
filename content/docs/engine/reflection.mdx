@@ -61,13 +61,18 @@ class ReviewProposer(InstructionProposer):
             rows = []
             for row in reflective_dataset.get("classify", []):
                 outputs = row["Generated Outputs"]
-                if not isinstance(outputs, dict) or "label" not in outputs:
-                    continue  # 不转发解析失败时的原始响应字符串
+                if not isinstance(outputs, dict):
+                    raise ValueError("expected normalized classifier output")
+                status = outputs.get("output_status", "VALID")
+                if status in ("FORMAT_ERROR", "MISSING_LABEL", "INVALID_LABEL"):
+                    projected = {"status": status}
+                elif status == "VALID" and outputs.get("label") in ("A", "B", "C"):
+                    projected = {k: outputs[k] for k in ("rationale", "label") if k in outputs}
+                else:
+                    raise ValueError("inconsistent classifier output")
                 rows.append({
                     "Inputs": {k: row["Inputs"][k] for k in ("review", "synopsis")},
-                    "Generated Outputs": {
-                        k: outputs[k] for k in ("rationale", "label") if k in outputs
-                    },
+                    "Generated Outputs": projected,
                     "Feedback": row["Feedback"],  # 本例只使用可信模板
                 })
             if rows:
@@ -79,6 +84,11 @@ records = {"classify": [{
     "Generated Outputs": {"label": "A", "rationale": "摘要给出书名。",
                           "confidence": 0.98765, "logprobs": ["DIAGNOSTIC_ONLY"]},
     "Feedback": "Expected B; predicted A.",
+}, {
+    "Inputs": {"review": "这本不错。", "synopsis": ""},
+    "Generated Outputs": {"label": None, "output_status": "FORMAT_ERROR",
+                          "rationale": "RAW_RESPONSE_ONLY"},
+    "Feedback": "No readable object.",
 }]}
 proposer = ReviewProposer(additional_instructions=(
     "Preserve label meanings. Output contract: rationale, then label (A/B/C)."
@@ -93,6 +103,7 @@ sent = str(lm.history[0]["messages"])
 assert "Classify review completeness." in sent and "Expected B" in sent
 assert "Output contract" in sent
 assert "DIAGNOSTIC_ONLY" not in sent and "0.98765" not in sent
+assert "FORMAT_ERROR" in sent and "RAW_RESPONSE_ONLY" not in sent
 assert "confidence" in records["classify"][0]["Generated Outputs"]
 ```
 

@@ -45,6 +45,7 @@
     "dependencies",
     "contract-tests",
     "release-tests",
+    "adapter-tests",
     "---12　版本规划与实施路线---",
     "roadmap",
     "replay",

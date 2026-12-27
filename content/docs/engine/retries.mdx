@@ -62,7 +62,7 @@ assert out is AdapterParseError and len(calls) == 1
 
 限流重试时，两次使用同一份 `Request`。`ChatAdapter` 默认在本例的 `AdapterParseError` 后调用 `JSONAdapter`，请求已经不同。这是一次重新生成，不能只记成同一请求的传输重试。`JSONAdapter` 可能在发请求前选择较宽松的响应格式，也可能在本地修复文本，这些操作本身不等于再次调用模型。
 
-标准程序先用 `JSONAdapter`，不启用自动换格式重问。若选 `ChatAdapter`，需显式 `use_json_adapter_fallback=False` 并在教师复用时保持一致。分类输出可识别的格式失败交给[整体零分规则](/docs/engine/aggregation)；反思提案没有合法新指令则按[提案失败](/docs/engine/failures)处理。不要为了把失败率做低反复调用到答对为止。
+标准程序用[分类专用 JSONAdapter](/docs/engine/program)，不启用自动换格式重问。若选 `ChatAdapter`，需显式 `use_json_adapter_fallback=False`、通过等价的状态与轨迹测试，并在教师复用时保持一致。分类输出可识别的格式失败交给[整体零分规则](/docs/engine/aggregation)；反思提案没有合法新指令则按[提案失败](/docs/engine/failures)处理。GEPA 的批量提案失败还会触发逐项重调，即使单提案也须在[提案器入口](/docs/engine/compatibility)阻止第二次请求。
 
 ## 网关怎样决定能否重发
 
@@ -85,7 +85,13 @@ assert out is AdapterParseError and len(calls) == 1
 
 每次发送都登记[用量与结果](/docs/engine/usage)，仅最后无法完成时向运行上下文登记致命错误并继续抛出。不要把首次可恢复的限流写入 `ExecutionErrorTracker`，否则第二次已成功，主控仍会判整个任务失败。进度回调出错也不得触发模型重试。
 
-若网关因整次任务取消而放弃等待，不调用致命错误接收函数。用可识别的内部中断信号退出，在 DSPy 可能包装异常的边界保留原始原因。只有本次运行确已登记取消、且异常链确认源自该信号时，才按预期中断处理。不能因为取消标记为真就一并掩盖并发发生的真实故障。
+### 取消请求不等于已经截断样本
+
+1. 网关在排队、发送与退避边界检查 `cancelled()`。确实放弃本次请求时，先调[绑定的 `on_cancel(request_id)`](/docs/engine/models)，再抛包公开的 `ModelRequestCancelled(request_id)`，不调 `on_failure`。发出过的尝试仍记账。只有主控能抛带部分结果的 `ExecutionCancelled`。
+2. 运行层按执行、阶段、批次与调用身份登记拦截，记录当时的原因。模块回调遇到包装异常时，沿异常链核对信号与本次拦截记录。不能把来自其他执行的信号或普通超时认作取消。已封闭阶段的迟到请求另行对账。
+3. [上游可能吃掉信号](/docs/engine/adapter-tests)。在受影响批次禁止发布新的全验成功事件或增加候选数。若已登记用户取消、同批确有拦截，且已核实该批没有产出有效评价，后续缺目标等**已知派生错误**可按取消收口，即使外层异常链为空。只凭取消标记、异常文案或 `ValueError` 类型均不足以归因；无法证明的独立异常照常登记，真实致命错误优先。
+
+正常取消若没有触发网关拦截，仍按[阶段与终态规则](/docs/engine/cancellation)处理，不要求额外制造一次失败请求。
 
 ## 接入验收
 

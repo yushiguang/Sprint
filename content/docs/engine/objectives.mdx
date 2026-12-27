@@ -73,11 +73,13 @@ class ObjectiveMetric(EvaluationMetric, Protocol):
 
 | 内置目标 | 贡献规则 |
 | --- | --- |
-| `Accuracy(target)` | 该目标合法且正确为 1，否则 0 |
+| `Accuracy(target)` | 程序整体合法且该目标正确为 1，否则 0 |
 | `Precision(target, label)` | 有效且预测为该类时返回是否正确，其余省略 |
 | `Recall(target, label)` | 真实为该类时返回是否有效且正确，其余省略 |
 | `BusinessUtility()` | 复用整体 Score，不重复聚合 |
 | `ValidOutputRate()` | 整体合法为 1，否则 0 |
+
+表中“有效”均指程序整体合法。例如语言缺失而完整性答对 A，完整性 Accuracy 和 R(A) 仍贡献 0，P(A) 不贡献，不能用局部正确值替代正式结果。
 
 自定义目标必须满足相同的逐键平均语义。Specificity 可按真实负类的条件平均实现，首版不预置。F1 和 Macro-F1 只提供 `compute`。例如 `TP=2, FP=1, FN=1`，只对这四条取正确率会得到 Jaccard `2/4`，不是 F1 `4/6`。单类的 $F_1=2J/(1+J)$ 可以研究等价排序，但分别对各类做非线性变换再平均不保证同序。
 
@@ -86,6 +88,8 @@ class ObjectiveMetric(EvaluationMetric, Protocol):
 - Objectives 可空。默认 `instance` 依据逐样本标量。显式提供目标时不自动切换模式，也不补 `BusinessUtility()`，因为多一维会改变父代票数。
 - `pareto` 配合 `objective` 才按聚合指标取胜者，`hybrid` 同时加入样本列，并不是两种模式各占一半。两者要求有目标。`current_best` 或纯 `instance` 配置了目标时应提示其不直接参与父代抽样。
 - 首版不为稀疏 P/R 开放 `cartesian`：某负例只有误报者写 P=0，它反而可能成为该列唯一胜者。
-- 仅配置 P(A) 且无人预测 A 时，该键完全不存在。[11.3 的真实搜索实验](/docs/engine/contract-tests)验证了 `objective` 前沿在种子全验没有任何目标贡献时直接报错。提前提示风险，运行时检查并明确失败，不静默加目标或改分数。
+- 在 `objective` / `hybrid` 下，种子、变异或合并候选全验时**部分目标缺键允许，全部缺键则失败**。记录候选、阶段和目标名，不静默补零、加目标或切换前沿。只有 P(A) 而无人预测 A 就会全空。若配置 R(A) 但验证集没有真 A，启动前拒绝搜索；独立评价仍按无定义报告。
+
+稀疏键的风险不限于 `cartesian`。真值 AB，原版预测 BB，子代预测 BA。只按 P(A)、R(A) 竞争时，两者 R 都是 0，只有子代写了 P=0。它因此独占 P 列，去冗余后甚至是唯一可抽取的父代，虽然准确率从 50% 跌到 0%。[实测与断言](/docs/engine/adapter-tests)。`hybrid` 还会有逐题票，不能照搬此概率。首版对参与投票的稀疏目标显式提示这一风险，报告预测数与支持数；没有业务理由时保留默认 `instance`，不擅改已经选择的策略。
 
 30 条真 A 中只找到 2 条且零误报，P=100%、R=6.67%。引擎报告分母，业务可显式选择同时追踪 R 和效用，再另设准出规则。不要把低支持度的 100% 当成稳定结论。

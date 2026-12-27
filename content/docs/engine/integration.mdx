@@ -27,7 +27,7 @@ class EvaluationPolicy:
 
 构建时验证唯一名称、Target 引用、标签空间、数学范围、目标能力与前沿兼容性。缺失的 Scorer 补精确匹配；只有一个 Target 时直接取分，多 Target 没有聚合策略则拒绝。无 Objective 就不凭空增加一个；不传额外指标也计算全部核心指标。
 
-`SampleEvaluator.evaluate(gold, pred)` 先验证所有必需输出，失败构造整体零分记录；否则逐目标构造 `ScoringContext`，再用 `AggregationContext` 汇总。`DatasetEvaluator` 调用程序后复用该方法汇总，各样本只写一条正式记录。GEPA 适配器则按下列方式复用它：
+`SampleEvaluator.evaluate(gold, pred, *, status=None)` 对[程序边界产生的预测](/docs/engine/program)读取受控状态，对[回放](/docs/engine/replay)读取显式 `status`，校验二者与字段一致。没有状态时按所有必需输出推导。失败构造整体零分记录；否则逐目标构造 `ScoringContext`，再用 `AggregationContext` 汇总。`DatasetEvaluator` 复用该方法，各样本只写一条正式记录。GEPA 适配器则按下列方式复用它：
 
 ```python
 class GEPAMetricAdapter:
@@ -137,9 +137,9 @@ assert calls == {"score": 6, "feedback": 1}
 | --- | --- |
 | 输入合法、分类错误 | 正常矩阵分；直接调用评分与反馈路径的总分一致 |
 | 未知枚举、部分 Target 缺失、辅助字段缺省 | 前两者整体失败，后者不扣分；验证 Adapter 在何处报错 |
-| 训练时解析失败、无匹配轨迹、Adapter 回退 | 确认是否仍有可反思记录，检查原始响应是否意外流入材料 |
+| 训练时解析失败、无匹配轨迹、Adapter 回退 | 当前失败组件有脱敏记录；没执行过的组件不编造轨迹；不发送原始响应或换格式重问 |
 | 候选全批无目标、稀疏 P/R | 分开验证缺键与零分；不允许静默改变前沿或把未定义当成功 |
 | 网关失败、策略代码异常、评价中断 | 明确执行失败，不能出具完整成功报告 |
 | 并行评价、重复反馈、缓存命中 | 样本 ID 与结果一一对齐，调用量和输出明细不重复累计 |
 
-优先验证标准程序捕获可识别格式异常的路径。若保留官方失败处理，需要公开标记搜索目标可能缺少贡献，并在独立报告中校验完整分母。上面的适配器只演示评分分支；生产接入时还要在外层[记录并检查策略异常](/docs/engine/compatibility)。下一节进入[优化器配置边界](/docs/engine/optimizer)。
+这里在 `forward` 捕获异常只证明分母可以保住，无法补回已经丢失的预测器轨迹。首版禁止依赖官方填零后事后告警。种子和子代都须经过上述统一评分；生产接入还要[记录并检查策略异常](/docs/engine/compatibility)，并通过[解析与反思回归](/docs/engine/adapter-tests)。下一节进入[优化器配置边界](/docs/engine/optimizer)。

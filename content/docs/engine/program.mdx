@@ -66,7 +66,15 @@ parsed = adapter.parse(signature, '{"label":"C"}')
 assert parsed == {"rationale": "", "label": "C", "confidence": None}
 ```
 
-字段描述不随普通指令变异直接改变。缺少辅助字段不判整条失败；非法辅助值需要在解析与应用层验证，不能仅依赖字段声明。JSONAdapter 可能修复原始 JSON，解析通过不证明原始排版严格正确。若要求容忍畸形辅助字段，需单测其是否在标签可读前就引发整体解析异常。
+这个实验只验证原生字段声明和缺省值，**裸 `Predict` 加原生解析器不是生产执行路径**。在锁定版本中，缺少 `label`、`label="D"`、`confidence="high"` 都可能先抛 `AdapterParseError`，而 `confidence=1.5` 能通过上面的解析。不能从异常类型推断是哪一项不合法，也不能靠字段声明校验范围。
+
+### 任务输出在写入轨迹前归一化
+
+标准构建器保留上面的枚举和描述用于渲染。引擎绑定分类专用的 `JSONAdapter` 子类，在任务回答进入 `Predict` 的后处理前按下列顺序解析。提案模型使用独立解析器，不把提案失败当成分类结果。
+
+1. 只对**已获得回答**的分类调用解释结构。按固定版本的解析策略取得原始字段映射，再校验字段，不让 `Literal` 的首次转换异常决定整行状态。无法取得对象或空回答为 `FORMAT_ERROR`；DSPy 对空回答可能不调用 `parse`，在任务 Adapter 调用边界也要处理。网关异常、程序异常不走这条路径。
+2. 必需标签缺键或为 `None` 记 `MISSING_LABEL`，类型错误或不在枚举内记 `INVALID_LABEL`。多项同时失败按格式、缺失、越界的顺序取首个状态。可选依据不是文本、置信度不是有限的 0 到 1 数值时，丢弃该辅助值并计诊断，不影响合法标签。
+3. 返回含正常字段和引擎生成的状态的结构化结果，非法位置用 `None`。状态键由接入层保留，拒绝与程序字段重名，忽略模型自报的状态。让 `Predict` 正常记录脱敏后的结构化轨迹，再交给[统一评分](/docs/engine/integration)；不能等 `forward` 退出后才捕获异常。见[真实子代实验](/docs/engine/adapter-tests)。
 
 ## 一段提示写了两步，是否需要两次请求
 
@@ -81,10 +89,14 @@ class TwoStep(dspy.Module):
 
     def forward(self, review, synopsis):
         first = self.standalone(review=review)
+        if first.output_status != "VALID":
+            return dspy.Prediction(label=None, output_status=first.output_status)
         if first.is_complete:
-            return dspy.Prediction(label="A")
+            return dspy.Prediction(label="A", output_status="VALID")
         return self.repair(review=review, synopsis=synopsis)  # 只允许 B 或 C
 ```
+
+此例给两个组件分别注册布尔字段与 B/C 枚举的输出契约，第一步失败不得当作 `False` 进入第二步。自定义模块可自行实现等价处理，普通成功预测也可由外层按目标字段校验。接入前用合成缺字段、非法值和坏格式逐分支验证：失败能沿程序传播、真实执行的组件有安全轨迹、最终样本经过 Metric。不能满足就拒绝该程序或 Adapter 组合；运行中若仍有解析异常逃逸，登记接入故障，不能签发少算分母的结果。
 
 两个预测器要能被 `named_predictors()` 发现、复制、按稳定名称恢复。`forward` 传递的是预测而非人工标签，不执行不可逆业务动作。上游金标替换只用于诊断。比较单步和两步时同时看 A 的 P/R、Macro-F1、第二步调用比例、上游错误传播和每千条费用。
 
