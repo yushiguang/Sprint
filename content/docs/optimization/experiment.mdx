@@ -19,9 +19,89 @@ description: 从数据隔离和帕累托抽样单测出发，设计公平对照�
 
 选择集即使从未展示题面，也通过分数影响了后续提案。若测试失败后查看错例并据此修改系统，这批题就转成回归材料，下一次验收需要新的独立样本。
 
+## 离线跑完一次官方 compile
+
+在 Python 3.12 的独立环境中安装 `python -m pip install dspy==3.5.1 gepa==0.1.4`。下面用 `DummyLM` 脚本化任务与反思的**输出**，真实执行 DSPy 的指令替换、评价、GEPA 接受与父子记录，不需要密钥。为了看清调用顺序，把线程设为 1、关闭 Merge。这个实验验证流程，不能证明模型学会了规则。
+
+```python
+import dspy
+from dspy.utils import DummyLM
+from collections import Counter
+
+class Route(dspy.Signature):
+    """提到退款就归 REFUND。"""
+    text: str = dspy.InputField()
+    label: str = dspy.OutputField()
+
+def case(text, label, reason):
+    return dspy.Example(text=text, label=label, reason=reason).with_inputs("text")
+
+train = [case("退款早已结束，我要投诉客服。", "COMPLAINT", "投诉才是当前诉求")]
+val = [case("退款要哪些凭证？", "CONSULT", "只问条件"),
+       case("请退回多收的钱。", "REFUND", "明确要求执行")]
+release = [case("先别退，只问到账时间。", "CONSULT", "否定办理"),
+           case("能退的话替我办吧。", "REFUND", "条件成立就执行")]
+
+calls = Counter()
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    calls["score" if pred_name is None else "feedback"] += 1
+    score = float(gold.label == pred.label)
+    return dspy.Prediction(score=score, feedback=f"应为 {gold.label}：{gold.reason}",
+                           objective_scores={"accuracy": score})
+
+class Observer:
+    def on_valset_evaluated(self, event):
+        print("验证", event["candidate_idx"], event["average_score"])
+
+    def on_budget_updated(self, event):
+        print("搜索已用", event["metric_calls_used"])
+
+answers = ["REFUND", "REFUND",       # 种子全验
+           "REFUND", "COMPLAINT",    # 同一训练题：父代、子代
+           "CONSULT", "REFUND"]      # 子代全验
+reflection = DummyLM([{"new_instruction": "按当前要求分类，排除历史事件与否定请求。"}])
+optimizer = dspy.GEPA(
+    metric=metric, reflection_lm=reflection,
+    reflection_minibatch_size=1, max_metric_calls=6,
+    track_stats=True, seed=42, num_threads=1, use_merge=False,
+    gepa_kwargs={"frontier_type": "objective", "callbacks": [Observer()]},
+)
+with dspy.context(lm=DummyLM([{"label": x} for x in answers])):
+    result = optimizer.compile(student=dspy.Predict(Route), trainset=train, valset=val)
+
+details = result.detailed_results
+assert details.val_aggregate_scores == [0.5, 1.0]
+assert details.parents[1] == [0]
+assert details.discovery_eval_counts == [0, 4]
+assert details.val_aggregate_subscores == [{"accuracy": 0.5}, {"accuracy": 1.0}]
+assert details.total_metric_calls == 6
+assert calls == {"score": 6, "feedback": 1}
+assert details.candidates[0].signature.instructions != details.candidates[1].signature.instructions
+
+# 另用两条独立样本演示准出。上线前应扩大支持数并锁定规则。
+qualified = []
+with dspy.context(lm=DummyLM([{"label": x} for x in
+                              ["REFUND", "REFUND", "CONSULT", "REFUND"]])):
+    for i, program in enumerate(details.candidates):
+        matrix = Counter((x.label, program(**x.inputs()).label) for x in release)
+        tp = matrix["REFUND", "REFUND"]
+        guesses = sum(n for (_, p), n in matrix.items() if p == "REFUND")
+        positives = sum(n for (y, _), n in matrix.items() if y == "REFUND")
+        if guesses and positives and tp / guesses >= 0.9 and tp / positives >= 0.9:
+            qualified.append(i)
+        print(i, matrix)
+assert qualified == [1]
+```
+
+为什么六次样本评估有七次 Metric 调用？父代轨迹又用于一次反馈。反思模型的请求与最后四次准出预测不扣这六个单位。把两份准出答案都改成通过或都改成失败，再同步修改最后的断言，检查返回集合可以是 `[0, 1]` 或 `[]`。这里不通过 `best_idx` 限制交付名单。
+
+还有一处时间差：`discovery_eval_counts` 是 `[0, 4]`，不是 `[2, 6]`。它在计入各自全验用量**之前**取值。第四个单位用完只知道子代小批变好，到第六个单位才知道它的验证均分。比较不同方法的首次达标预算时，不能漏算最后一次全验。
+
+换真实 LM 时分别替换任务与反思对象，移除依赖固定答案的断言。固定训练、选择、准出分区和程序，记录失败项、分母和每个候选的指标。不把脚本答案、准出标注或合格名单送进反思。
+
 ## 先单测父代抽样
 
-以下 Python 3 示例只依赖标准库。行是候选，列是同一顺序的五条样本：直接退款、时效咨询、致谢、投诉和隐式退款。它实现[论文算法 2](https://arxiv.org/html/2507.19457v1)的二值计分版本，不调用模型。验证重点是并列胜者是否都计票，以及被支配的候选是否还能被抽中。
+以下 Python 3 示例只依赖标准库。行是候选，列是同一顺序的五条样本：直接退款、时效咨询、致谢、投诉和隐式退款。它按[论文算法 2](https://arxiv.org/html/2507.19457v1)做二值计分的逐对支配推演，不调用模型。**这不是 0.1.4 的共同覆盖实现**，对照程序见[四种前沿](/docs/optimization/frontiers)。
 
 ```python
 from fractions import Fraction
@@ -67,7 +147,7 @@ print(Random(42).choices("ABCD", weights=w, k=8))
 
 第一行输出为 `['3/7', '2/7', '2/7', '0']`。第二行是有放回抽样，八次抽取不必接近理论比例。用精确权重做断言比检查短序列的频率可靠。
 
-全体答错时每列最高分仍是零，所有候选并列，结果退化为均匀抽样。若只有部分列全错，这些列也会给每个幸存者各加一票。忽略全错列会改变概率，应作为独立消融项记录。相同向量互不严格支配，因此重复候选可能放大某条分支的总权重。若按提示文本去重，应在所有对照组采用同一策略。
+在上面这段教学代码中，全体答错时每列最高分仍是零，所有候选并列，结果退化为均匀抽样。若只有部分列全错，这些列也会给每个幸存者各加一票。忽略全错列会改变概率，应作为独立消融项记录。相同向量互不严格支配，因此重复候选可能放大某条分支的总权重。若按提示文本去重，应在所有对照组采用同一策略。
 
 空矩阵、缺列和缺失分数不能当成全错处理。代码会拒绝这些输入，但无法发现等长行里的列顺序错误，组装矩阵前还须按样本编号对齐。设候选数为 $K$，样本数为 $N$，朴素两两比较最坏耗时 $O(K^2 N)$，可用这段小实现校验后续加速版本。
 
@@ -85,6 +165,8 @@ print(Random(42).choices("ABCD", weights=w, k=8))
 
 预先约定多组随机种子，让各方法使用相同的种子列表和数据分组。记录每个预算检查点的最佳分数，报告跨运行均值和波动，不只展示最高的一次。消融结论先依据开发数据得出，最终验收只比较事先锁定的方案。
 
+DSPy GEPA 默认 `seed=0`。该种子影响小批打乱、父代抽取、同签名多次调用的轨迹选择及合并抽样，不直接控制远端生成。排错固定一个整数；不同方法用相同的种子组，例如 42、73、105；独立探索可以先随机生成整数，记录实际值后再传入。还需固定数据顺序、模型与解码版本、自定义采样器、缓存和依赖。第一次提案不同就可能改变整棵候选谱系。
+
 ## 日志、成本与发布判据
 
 每轮记录运行编号、父代与子代编号、候选文本摘要、目标组件、小批样本编号、逐条新旧分数、是否全验和拒绝原因。另存可还原的提示词版本、模型配置、依赖版本和原始预测。固定种子不能保证远端推理逐字一致，缓存预测可以独立复算评分与选择过程。
@@ -92,3 +174,5 @@ print(Random(42).choices("ABCD", weights=w, k=8))
 费用按任务模型和反思模型分别统计输入、输出词元及对应单价，再计入重试等实际支出。把逻辑评估次数、实际请求次数、缓存命中和耗时分开，避免把缓存带来的节省误判为算法优势。
 
 例如预先要求准确率提升的配对 95% 置信区间下界高于零，投诉召回率下降不超过一个百分点，非法输出为零，且单条费用与第 95 百分位延迟均不超限。计算区间时按场景组有放回重采样，每次对新旧版本使用同一组样本，重算准确率差。若独立投诉组过少，标记为证据不足并补充验收数据。通过后保留上一版配置和回滚阈值，小范围发布时继续观察同一组指标。
+
+下一步可从[未来功能与对照实验](/docs/optimization/research)挑一项假设，先填写对照、失败判据和预算，再接真实模型。
