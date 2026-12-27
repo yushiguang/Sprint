@@ -1,0 +1,19 @@
+{
+  "title": "技术方案 · 分类提示词优化引擎",
+  "pages": [
+    "architecture",
+    "domain",
+    "program",
+    "data",
+    "---05　评价体系---",
+    "scoring",
+    "aggregation",
+    "objectives",
+    "feedback",
+    "evaluation",
+    "selection",
+    "integration",
+    "---扩展讨论---",
+    "production"
+  ]
+}

@@ -1,0 +1,110 @@
+---
+title: 03　从业务提示词到分类程序
+description: 统一使用 dspy.Module，区分可优化指令、固定字段、短依据、原生推理和模型诊断信号。
+---
+
+客户端把一个长模板整理成静态指令、动态字段和输出契约。标准构建器服务于一个单标签 Target；多步依赖、多个输出或业务特殊渲染交给自定义 `dspy.Module`。引擎只运行 `program(**example.inputs())`，统一接收 `dspy.Prediction`。
+
+## 模板在哪里拆
+
+| 原始提示内容 | 去向 |
+| --- | --- |
+| 角色、标签语义、规则、优先级、例外和自带对照 | 作为一份完整的 `Signature.instructions`，由 GEPA 整体改写 |
+| 短评、摘要、数值特征、图片占位符 | `InputField` 定义类型和说明，`Example` 提供值；图片用 `dspy.Image` 等原生类型 |
+| 短依据、引用格式、置信度 | 可选 `OutputField`，字段描述由构建器注入 |
+| 固定 JSON 排版、逗号和换行 | 若仅为解析服务，由 `JSONAdapter` 和业务序列化负责 |
+
+未来客户端 Skill 可识别模板变量、提取合法枚举、发现规则冲突、建议拆步骤。区分“用括号标出书名”与“原文未指明具体书名时不能选 A”：前者是解释格式，后者仍是判定规则。客户端不能默默重写业务标准。
+
+第一版不做 Markdown 分段冻结、通用模块编排 DSL 或自定义渲染协议。预测器指令与最终模型请求不同：反思模型默认读完整当前指令和选中的输入、输出与反馈，不会自动获得全部字段描述或供应商请求。需要明确提醒它保留输出契约时，另在提案器里给出固定要求。
+
+## 构建器的最小接口
+
+接口草案：
+
+```python
+@dataclass(frozen=True)
+class InputSpec:
+    name: str
+    dtype: type
+    description: str | None = None
+
+@dataclass(frozen=True)
+class ClassificationProgramSpec:
+    instructions: str
+    inputs: tuple[InputSpec, ...]
+    target: ClassificationTarget
+    enable_rationale_output: bool = False
+    rationale_instructions: str | None = None
+    enable_confidence_output: bool = False
+```
+
+关闭依据输出时不声明该字段；此时传入非空的 `rationale_instructions` 报配置错误。开启但未提供具体要求时，默认用一句话说明决定性证据或缺口。开启置信度时要求对所选类别报一个 0 到 1 的数。构建时拒绝同名字段和输入输出碰撞。默认顺序为 `rationale`、`label`、`confidence`，标签名取自 Target。
+
+### 离线实验：动态 Signature，不生成 Python 源码
+
+以下示例使用 [5.7 的固定版本](/docs/engine/integration)，只渲染和解析，不发网络请求。动态枚举是运行时写法；静态类型检查环境可使用具体的 `Literal` 声明。
+
+```python
+from typing import Literal
+import dspy
+
+labels = ("A", "B", "C")
+fields = {
+    "review": (str, dspy.InputField(desc="读者原文")),
+    "synopsis": (str, dspy.InputField(desc="书单摘要，可为空")),
+    "rationale": (str, dspy.OutputField(desc="用一句话指出证据或缺口。", default="")),
+    "label": (Literal[labels], dspy.OutputField()),
+    "confidence": (float | None, dspy.OutputField(default=None, ge=0, le=1)),
+}
+signature = dspy.Signature(fields, instructions="A 原文自足；B 可唯一补足；C 无法确定。")
+program = dspy.Predict(signature)
+adapter = dspy.JSONAdapter()
+prompt = adapter.format(signature, [], {"review": "这本的译文更好。", "synopsis": ""})
+assert "用一句话指出证据或缺口" in prompt.system
+parsed = adapter.parse(signature, '{"label":"C"}')
+assert parsed == {"rationale": "", "label": "C", "confidence": None}
+```
+
+字段描述不随普通指令变异直接改变。缺少辅助字段不判整条失败；非法辅助值需要在解析与应用层验证，不能仅依赖字段声明。JSONAdapter 可能修复原始 JSON，解析通过不证明原始排版严格正确。若要求容忍畸形辅助字段，需单测其是否在标签可读前就引发整体解析异常。
+
+## 一段提示写了两步，是否需要两次请求
+
+不一定。先评原文，再参考摘要，第一版仍可放在一个 Predictor。这样模型实际上看得到摘要，只能靠指令约束。若要求严格信息隔离，可在未来实验中让第一步只读原文，判定不完整才调用第二步。下列是自定义模块示意：
+
+```python
+class TwoStep(dspy.Module):
+    def __init__(self, standalone, repair):
+        super().__init__()
+        self.standalone = standalone
+        self.repair = repair
+
+    def forward(self, review, synopsis):
+        first = self.standalone(review=review)
+        if first.is_complete:
+            return dspy.Prediction(label="A")
+        return self.repair(review=review, synopsis=synopsis)  # 只允许 B 或 C
+```
+
+两个预测器要能被 `named_predictors()` 发现、复制、按稳定名称恢复。`forward` 传递的是预测而非人工标签，不执行不可逆业务动作。上游金标替换只用于诊断。比较单步和两步时同时看 A 的 P/R、Macro-F1、第二步调用比例、上游错误传播和每千条费用。
+
+## 哪些信息要采集、反思或训练
+
+| 信息 | 获取位置 | 第一版用途 |
+| --- | --- | --- |
+| 标签 | `Prediction` | 正式评分、反思、默认学生训练目标 |
+| `rationale` | 可选显式短依据 | 给反思模型的线索，不当作人工事实，不独立评分；学生是否学习另做实验 |
+| `confidence` | 可选自报值 | 样本分析，不直接加分、不训练学生 |
+| 原生 Thinking 和推理摘要正文 | 模型能力与供应商返回 | 模型可开启推理，包不主动采集、持久化或发送这些正文给反思模型 |
+| `logprobs` | 可选解码信息 | 诊断，默认不送反思。多个 Token 的标签或共享前缀不能直接比较首 Token 概率 |
+| `usage` | 调用记录 | 任务与反思分开，记录输入、缓存读写、输出及推理 Token，不保存推理正文 |
+
+不增加独立的 RationaleConfig 或 ReflectionEvidenceConfig。`dspy.ChainOfThought` 的原生推理或回退路径不能保证提供指定业务短依据；需要时用显式字段。模型返回什么、包采集什么、反思可见什么、学生学习什么是四项不同选择。必须同时检查失败轨迹、回调和日志，不能只过滤正常预测。
+
+DSPy 3.5.1 的外部模型后端可实现 `complete(Request) -> Response`，复用 `dspy.lm15` 的 `Response`、`Usage`，其他供应商字段在接入层归一化。用调用 ID 关联样本、候选、角色和多次尝试。缓存读写属于输入，推理 Token 属于输出，不重复累加，未上报不作零处理。详细限流与重试另议。
+
+## 按需诊断，不放大每轮搜索预算
+
+可比的类别概率前两名之差是 Probability Margin。拿不到概率时，可另对部分样本用非零温度和不同 `rollout_id` 重采样，检查缓存；十次中 A、B、C 分别 6、3、1 票，Vote Margin 为 `(6-3)/10=0.3`。记录采样参数、有效次数和失败率。这只说明指定生成策略下的稳定性，不是校准概率。高置信且稳定错判应触发复核，不能自动改标。
+
+保留两组待测对照：原生推理开关 × 显式短依据开关，再比较依据在标签前后；固定指令内案例、DSPy demos、仅反思召回及混合方案。统一数据、费用预算和模型版本，测分类质量、生产费用和未见边界的退化。不要把短依据必然提升标签质量当作前提。

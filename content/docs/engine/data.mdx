@@ -1,0 +1,98 @@
+---
+title: 04　数据快照、采样与独立对照库
+description: 区分训练小批、独立准出数据与只供反思的证据，给出分组隔离和初始化检查。
+---
+
+训练集与验证集合计通常约 500 条。首版全量加载到内存，直接使用 `list[dspy.Example]`。海量未标注的生产输入属于[另一条执行路径](/docs/engine/production)，无需现在为搜索设计流式 DataLoader。
+
+## 每条数据有两个视角
+
+离线实验：
+
+```python
+import dspy
+
+example = dspy.Example(
+    sample_id="review-73",
+    entity_ids={"review_id": "73", "collection_id": "list-8"},
+    review="这本的译文更好。",
+    synopsis="",
+    label="C",
+    metadata={"language": "zh", "tags": ["boundary"], "annotation_reason": None},
+).with_inputs("review", "synopsis")
+assert set(example.inputs().keys()) == {"review", "synopsis"}
+assert "sample_id" in example.labels()
+```
+
+模型只接收 `inputs()`；评价方按 `example[target.gold_field]` 取真值。`labels()` 包含所有非输入字段，因此不能把它整体当标签或反馈。`sample_id` 在本次快照中唯一，已有唯一业务编号可以直接复用。`entity_ids` 连接多个实体，例如评论与上级内容；`metadata` 可缺省。短评和摘要对应两个输入，没有人工理由也能训练。
+
+## 谁负责冻结哪些内容
+
+接口草案：
+
+```python
+@dataclass
+class Dataset:
+    train: list[dspy.Example]
+    validation: list[dspy.Example]
+    test: list[dspy.Example]
+    version: str | None = None
+    group_by: tuple[str, ...] = ()
+
+dataset = Dataset(train, validation, test, version="reviews-v3",
+                  group_by=("collection_id",))
+```
+
+业务层决定划分及采样配比，包不自动切分。一次运行固定成员、顺序、输入与特征版本、真值、分区、规则和对照库版本。运行中发现错标，裁决后发布新快照，不修改已经计入前沿的样本。对象带可变列表，单靠 `frozen=True` 不能保证深层不可变；执行前需固定副本或保证调用方不再修改。
+
+| 数据 | 搜索时做什么 | 与其他材料的关系 |
+| --- | --- | --- |
+| `train` | 小批反思、父子同批复测 | 可与对照库共享 |
+| `validation` | 全验、前沿、合并比较 | 不直接提供题面用于改写，禁止从中召回反例 |
+| `test` | 完全不进 `compile`；结束后独立评价 | 与训练、对照、验证隔离 |
+| `ContrastLibrary` | 只供反思阅读，不因召回新增任务预测或得分 | 独立、可选；不是第四个评分分区 |
+
+先按业务实体和语义组隔离，再检查各类覆盖。同一书单下的短评共享摘要，按评论随机切分会泄漏背景。配置 `group_by` 时，明确各隔离键的取值来源；若要求多个实体分别隔离，应逐键检查，不能只查复合元组。
+
+## 第一次模型调用前的检查
+
+- **拒绝启动**：分区空、样本 ID 缺失或跨三个分区重复、指定的隔离 ID 缺失或跨区、输入缺失或类型错误、人工标签进入输入、必需 Target 缺标或越界。DSPy 3.5.1 中 `valset = valset or trainset`，尤其不能用空验证集悄悄回退。
+- **允许但提示**：完全相同输入、相同输入异标、标签或语言分布偏斜、关键类支持数不足。字段不存在与值为空是两件事。允许无摘要的任务应保留合法空字符串。
+- **输出统计**：各分区的数量、类别支持数与比例、分组数、字段空值、可用的语言和长度分布。五个真 A 只能观察到 0、20%、40% 等离散召回率，提示风险但不替业务设门槛。
+
+多 Target 表按业务键和预测时刻对齐到同一行，每个正式 Target 都需要人工真值。只有上游或下游单独标注的材料应先分任务使用，不能靠空值补出端到端得分。
+
+## 反例按组保存
+
+接口草案：
+
+```python
+@dataclass
+class ContrastGroup:
+    group_id: str
+    target: str
+    examples: list[dspy.Example]
+    explanation: str | None = None
+    tags: tuple[str, ...] = ()
+
+@dataclass
+class ContrastLibrary:
+    groups: list[ContrastGroup]
+    version: str | None = None
+```
+
+| 短评 | 摘要 | 真值 |
+| --- | --- | --- |
+| 《渡口》的新版译文更好。 | 空 | A |
+| 这本的新版译文更好。 | 书单只介绍《渡口》 | B |
+| 这本的新版译文更好。 | 书单同时介绍《渡口》和《旧城》，未指明哪本 | C |
+
+三条合成一组，说明原文已指明、依赖摘要唯一补足、摘要也有歧义的区别。允许同一条训练样本出现在多组，按 ID 校验内容与标注一致。对照不得与验证或测试共享样本及受隔离实体。参与修复后不能再当盲测。
+
+首版按 Target 和真值、预测标签对筛组，用方向组织反馈。按组去重和限制长度见[5.4](/docs/engine/feedback)。标签相同不等于原因相同，未来再比较规则标签、语义检索和人工最小对照；第一版不在线调用嵌入模型。
+
+## 训练采样是另一个问题
+
+先由业务层选择稳定、边界、困难和回归样本组成训练快照。GEPA 默认按 epoch 打乱，尾批用历史抽取次数较少的 ID 补齐。传入列表时，底层 Loader ID 是位置，不等于 `sample_id`，日志和结果需保存映射。
+
+首版使用官方默认采样，预留 `next_minibatch_ids(loader, state)` 扩展。自定义采样时，GEPA 0.1.4 要求将 `reflection_minibatch_size` 设为 `None`，由采样器控制批大小。同轮可能多次取批，重放需记录实际 ID，不能只记迭代编号。任务内动态调权和按需加载重型媒体留待验证；长期样本池、复核冷却与跨任务更新始终由业务负责。
