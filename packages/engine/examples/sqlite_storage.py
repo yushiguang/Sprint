@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Self
 
-from classification_engine.storage import (
+from sprint.engine.storage import (
     CommitConflictError,
     ObjectNotFoundError,
     RevisionConflictError,
@@ -242,9 +242,9 @@ if __name__ == "__main__":
 
     import dspy
 
-    from classification_engine._contracts import ClassificationTarget, Dataset
-    from classification_engine._persistence import Repository
-    from classification_engine.tasks import RunRecord, load_task
+    from sprint.engine._contracts import ClassificationTarget, Dataset
+    from sprint.engine._persistence import Repository
+    from sprint.engine.tasks import RunRecord, load_task
 
     with TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "tasks.db"

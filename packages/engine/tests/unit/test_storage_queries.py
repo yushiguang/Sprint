@@ -11,9 +11,9 @@ from typing import Any
 import dspy
 import pytest
 
-from classification_engine._contracts import ClassificationTarget, Dataset
-from classification_engine._persistence import Repository
-from classification_engine.results import (
+from sprint.engine._contracts import ClassificationTarget, Dataset
+from sprint.engine._persistence import Repository
+from sprint.engine.results import (
     EvaluationResult,
     OptimizationResult,
     PredictionRecord,
@@ -23,7 +23,7 @@ from classification_engine.results import (
     SearchIterationRecord,
     SearchResult,
 )
-from classification_engine.storage import (
+from sprint.engine.storage import (
     AccessDeniedError,
     CursorError,
     MemoryTaskStorage,
@@ -31,7 +31,7 @@ from classification_engine.storage import (
     StorageCorruptionError,
     TaskStorage,
 )
-from classification_engine.tasks import RunRecord, load_task
+from sprint.engine.tasks import RunRecord, load_task
 
 
 def _load_sqlite_storage_cls() -> type:

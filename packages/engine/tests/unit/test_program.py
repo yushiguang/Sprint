@@ -10,8 +10,8 @@ from dspy.teleprompt.gepa import InstructionProposer
 from dspy.utils import DummyLM
 from dspy.utils.exceptions import AdapterParseError
 
-from classification_engine._contracts import ClassificationTarget
-from classification_engine.program import (
+from sprint.engine._contracts import ClassificationTarget
+from sprint.engine.program import (
     RESERVED_OUTPUT_STATUS_FIELD,
     ClassificationJSONAdapter,
     ClassificationProgramBuilder,
@@ -27,7 +27,7 @@ from classification_engine.program import (
     validate_program_inputs,
     validate_program_structure,
 )
-from classification_engine.results import PredictionStatus
+from sprint.engine.results import PredictionStatus
 
 
 def _target() -> ClassificationTarget:

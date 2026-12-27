@@ -14,19 +14,19 @@ from dspy.clients.base_lm import BaseLM
 from dspy.lm15 import Message, Response, TextPart, Usage
 from dspy.utils import DummyLM
 
-from classification_engine._contracts import (
+from sprint.engine._contracts import (
     ClassificationTarget,
     EvaluationDataset,
     EvaluationPolicy,
     RuntimeConfig,
 )
-from classification_engine._evaluation import (
+from sprint.engine._evaluation import (
     DatasetEvaluator,
     PredictionBatch,
     prediction_input_from_record,
 )
-from classification_engine._runtime import ExecutionFailed
-from classification_engine.metrics import (
+from sprint.engine._runtime import ExecutionFailed
+from sprint.engine.metrics import (
     Accuracy,
     MacroF1,
     Precision,
@@ -34,19 +34,19 @@ from classification_engine.metrics import (
     compare_reports,
     records_digest,
 )
-from classification_engine.program import (
+from sprint.engine.program import (
     ClassificationJSONAdapter,
     ClassificationProgramBuilder,
     ClassificationProgramSpec,
     InputSpec,
 )
-from classification_engine.results import (
+from sprint.engine.results import (
     PredictionInput,
     PredictionRecord,
     PredictionStatus,
     RuntimeStatistics,
 )
-from classification_engine.scoring import MatrixScorer
+from sprint.engine.scoring import MatrixScorer
 
 REVIEW_MATRIX = {
     "A": {"A": 1, "B": 0.6, "C": 0.4},
@@ -177,7 +177,7 @@ def _install_fake_runtime(
     predict_fn: Any = None,
     cancel_after_checks: int | None = None,
 ) -> None:
-    module = types.ModuleType("classification_engine._runtime")
+    module = types.ModuleType("sprint.engine._runtime")
 
     def factory(**kwargs: Any) -> FakeExecutionContext:
         ctx = FakeExecutionContext(
@@ -190,7 +190,7 @@ def _install_fake_runtime(
         return ctx
 
     module.ExecutionContext = factory  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "classification_engine._runtime", module)
+    monkeypatch.setitem(sys.modules, "sprint.engine._runtime", module)
 
 
 def _make_six_sample_dataset() -> EvaluationDataset:

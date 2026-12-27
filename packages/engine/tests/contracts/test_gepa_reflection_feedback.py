@@ -10,7 +10,7 @@ import pytest
 from dspy.teleprompt.gepa import InstructionProposer
 from dspy.utils import DummyLM
 
-from classification_engine._contracts import (
+from sprint.engine._contracts import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
@@ -18,16 +18,16 @@ from classification_engine._contracts import (
     GEPAConfig,
     RuntimeConfig,
 )
-from classification_engine._integrations.callbacks import ExecutionErrorTracker
-from classification_engine._integrations.gepa import search
-from classification_engine._integrations.reflection import (
+from sprint.engine._integrations.callbacks import ExecutionErrorTracker
+from sprint.engine._integrations.gepa import search
+from sprint.engine._integrations.reflection import (
     CLASSIFICATION_GUIDANCE,
     ClassificationInstructionProposer,
     ReflectionConfig,
     build_component_specs,
     filter_reflective_records,
 )
-from classification_engine.feedback import (
+from sprint.engine.feedback import (
     AnnotationFeedback,
     ClassificationFeedback,
     CompositeFeedback,
@@ -40,7 +40,7 @@ from classification_engine.feedback import (
     annotation_feedback,
     cost_feedback,
 )
-from classification_engine.results import (
+from sprint.engine.results import (
     PredictionRecord,
     PredictionStatus,
     RuntimeStatistics,
@@ -303,10 +303,10 @@ def test_reflection_recursively_filters_nested_diagnostics_preserving_images() -
 
 
 def test_feedback_reexports_data_contrast_types_and_guards_explanation() -> None:
-    from classification_engine.data import (
+    from sprint.engine.data import (
         ContrastGroup as DataContrastGroup,
     )
-    from classification_engine.data import (
+    from sprint.engine.data import (
         ContrastLibrary as DataContrastLibrary,
     )
 

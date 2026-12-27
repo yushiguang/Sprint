@@ -7,7 +7,7 @@ import dspy
 from dspy.utils import DummyLM
 from sqlite_storage import SQLiteStorage
 
-from classification_engine import (
+from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,

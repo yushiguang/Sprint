@@ -1,4 +1,4 @@
-"""Unit tests for classification_engine.metrics, objectives, and compare_reports."""
+"""Unit tests for sprint.engine.metrics, objectives, and compare_reports."""
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ import dspy
 import pytest
 from gepa.core.state import GEPAState
 
-from classification_engine._contracts import (
+from sprint.engine._contracts import (
     ClassificationTarget,
     EvaluationDataset,
     EvaluationPolicy,
 )
-from classification_engine._evaluation import SampleEvaluator
-from classification_engine.metrics import (
+from sprint.engine._evaluation import SampleEvaluator
+from sprint.engine.metrics import (
     F1,
     Accuracy,
     BusinessUtility,
@@ -35,13 +35,13 @@ from classification_engine.metrics import (
     compare_reports,
     records_digest,
 )
-from classification_engine.results import (
+from sprint.engine.results import (
     PredictionRecord,
     PredictionStatus,
     RuntimeStatistics,
     TargetSignal,
 )
-from classification_engine.scoring import MatrixScorer, PrimaryTargetAggregator
+from sprint.engine.scoring import MatrixScorer, PrimaryTargetAggregator
 
 REVIEW_MATRIX = {
     "A": {"A": 1, "B": 0.6, "C": 0.4},

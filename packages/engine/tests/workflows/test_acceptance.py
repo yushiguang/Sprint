@@ -1,6 +1,6 @@
 """Independent end-to-end acceptance workflow tests.
 
-Exercises the public ``classification_engine`` entrypoints with scripted
+Exercises the public ``sprint.engine`` entrypoints with scripted
 ``DummyLM`` spy backends, real ``dspy.Predict("review, synopsis -> label")``,
 ``dspy.JSONAdapter()``, and real ``dspy.GEPA``:
 - ``engine.search(task)``: 4 task requests, 1 reflection request, 2 candidates,
@@ -27,7 +27,7 @@ from dspy.clients.engines.dummy_engine import AsyncDummyEngine, DummyEngine
 from dspy.lm15 import Request
 from dspy.utils import DummyLM
 
-from classification_engine import (
+from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,

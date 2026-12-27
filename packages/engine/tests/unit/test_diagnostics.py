@@ -10,10 +10,10 @@ from typing import Any
 import dspy
 import pytest
 
-from classification_engine import metrics as metrics_mod
-from classification_engine._contracts import ClassificationTarget, EvaluationDataset
-from classification_engine.data import ContrastGroup, ContrastLibrary
-from classification_engine.diagnostics import (
+from sprint.engine import metrics as metrics_mod
+from sprint.engine._contracts import ClassificationTarget, EvaluationDataset
+from sprint.engine.data import ContrastGroup, ContrastLibrary
+from sprint.engine.diagnostics import (
     CollectionRequestKind,
     DiagnosticPolicy,
     EvidenceSource,
@@ -22,14 +22,14 @@ from classification_engine.diagnostics import (
     compute_margin_from_probabilities,
     diagnose_dataset,
 )
-from classification_engine.metrics import EvaluationAccumulator, EvaluationReport
-from classification_engine.results import (
+from sprint.engine.metrics import EvaluationAccumulator, EvaluationReport
+from sprint.engine.results import (
     PredictionRecord,
     PredictionStatus,
     RuntimeStatistics,
     TargetSignal,
 )
-from classification_engine.sample_sets import TrustStatus
+from sprint.engine.sample_sets import TrustStatus
 
 TARGET = ClassificationTarget(name="completeness", labels=("A", "B", "C"))
 

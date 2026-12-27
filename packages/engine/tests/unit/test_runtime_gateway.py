@@ -10,13 +10,13 @@ import pytest
 from dspy.lm15 import Message, RateLimitError, Request, Response, Usage
 from dspy.utils.exceptions import LMError
 
-from classification_engine._runtime import (
+from sprint.engine._runtime import (
     ExecutionCancelled,
     ExecutionContext,
     ExecutionControl,
     ExecutionFailed,
 )
-from classification_engine.gateway import (
+from sprint.engine.gateway import (
     AttemptLedger,
     AttemptRecord,
     ModelRequestCancelled,

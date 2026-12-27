@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 import dspy
 from dspy.lm15 import Usage
 
-from classification_engine.storage import (
+from sprint.engine.storage import (
     CommitConflictError,
     CommitUnconfirmed,
     CursorError,
@@ -32,7 +32,7 @@ from classification_engine.storage import (
 )
 
 if TYPE_CHECKING:
-    from classification_engine.tasks import TaskView
+    from sprint.engine.tasks import TaskView
 
 __all__ = [
     "REQUIRED_ROOT_KEYS",
@@ -69,7 +69,11 @@ REQUIRED_ROOT_KEYS = (
 ROOT_MAP_KEYS = ("datasets", "programs", "runs", "results", "samples", "diagnostics")
 OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records", "run_metadata")
 
-_ALLOWED_MODULE_RE = re.compile(r"^classification_engine(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_ALLOWED_MODULE_RE = re.compile(r"^sprint\.engine(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+# Schema v1 module identifiers participate in record digests and idempotency
+# keys. Keep them stable across the package rename, never import the old path.
+_WIRE_PACKAGE = "classification_engine"
+_PACKAGE = "sprint.engine"
 _ALLOWED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -160,7 +164,7 @@ class Codec:
     - ``dspy.Prediction``
     - ``dspy.lm15.Usage``
     - Allowlisted ``StrEnum`` and ``dataclass`` types defined under
-      ``classification_engine`` (plus any types explicitly passed via
+      ``sprint.engine`` (plus any types explicitly passed via
       ``extra_types``).
 
     Explicitly forbidden:
@@ -195,30 +199,32 @@ class Codec:
             return ("dspy.lm15", "Usage")
         if issubclass(cls, dspy.Module):
             return None
-        if cls in self._extra_set:
-            return (cls.__module__, cls.__qualname__)
         if (
             _ALLOWED_MODULE_RE.match(cls.__module__)
             and _ALLOWED_NAME_RE.match(cls.__qualname__)
         ):
+            return (_WIRE_PACKAGE + cls.__module__.removeprefix(_PACKAGE), cls.__qualname__)
+        if cls in self._extra_set:
             return (cls.__module__, cls.__qualname__)
         return None
 
     def _is_allowlisted_enum(self, cls: type) -> tuple[str, str] | None:
         if not issubclass(cls, StrEnum):
             return None
-        if cls in self._extra_set:
-            return (cls.__module__, cls.__qualname__)
         if (
             _ALLOWED_MODULE_RE.match(cls.__module__)
             and _ALLOWED_NAME_RE.match(cls.__qualname__)
         ):
+            return (_WIRE_PACKAGE + cls.__module__.removeprefix(_PACKAGE), cls.__qualname__)
+        if cls in self._extra_set:
             return (cls.__module__, cls.__qualname__)
         return None
 
     def _resolve_type(self, module_name: str, type_name: str, *, expect: str) -> type:
         if type(module_name) is not str or type(type_name) is not str:
             raise StorageCorruptionError("Invalid encoded type metadata")
+        if module_name == _WIRE_PACKAGE or module_name.startswith(_WIRE_PACKAGE + "."):
+            module_name = _PACKAGE + module_name.removeprefix(_WIRE_PACKAGE)
         if (module_name, type_name) in self._extra_by_key:
             cls = self._extra_by_key[(module_name, type_name)]
         elif expect == "dataclass" and module_name == "dspy.lm15" and type_name == "Usage":
@@ -1016,7 +1022,7 @@ class Repository:
         """Return a lazy read-only :class:`TaskView` pinned to the last committed revision."""
         if self._revision == 0 or self._committed_root is None:
             raise TaskNotFoundError(self._task_id)
-        from classification_engine.tasks import TaskView
+        from sprint.engine.tasks import TaskView
 
         return TaskView(
             storage=self._storage,

@@ -14,7 +14,7 @@ from dspy.lm15 import Message, Request, Response, Usage
 from dspy.utils import DummyLM
 from dspy.utils.exceptions import LMError
 
-from classification_engine._contracts import (
+from sprint.engine._contracts import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
@@ -23,16 +23,16 @@ from classification_engine._contracts import (
     GEPAConfig,
     RuntimeConfig,
 )
-from classification_engine._evaluation import DatasetEvaluator, PredictionBatch
-from classification_engine._integrations.gepa import search as gepa_search
-from classification_engine._runtime import (
+from sprint.engine._evaluation import DatasetEvaluator, PredictionBatch
+from sprint.engine._integrations.gepa import search as gepa_search
+from sprint.engine._runtime import (
     ExecutionCancelled,
     ExecutionContext,
     ExecutionControl,
     ExecutionFailed,
     ValidationExecutionFailed,
 )
-from classification_engine.events import (
+from sprint.engine.events import (
     EVENT_SCHEMA_VERSION,
     CandidateValidated,
     IterationFinished,
@@ -42,7 +42,7 @@ from classification_engine.events import (
     StageEvent,
     StateChanged,
 )
-from classification_engine.results import (
+from sprint.engine.results import (
     PredictionInput,
     PredictionStatus,
     RuntimeStatistics,

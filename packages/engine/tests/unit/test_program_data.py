@@ -7,8 +7,8 @@ from dataclasses import dataclass
 import dspy
 import pytest
 
-from classification_engine._contracts import ClassificationTarget, Dataset, EvaluationDataset
-from classification_engine.data import (
+from sprint.engine._contracts import ClassificationTarget, Dataset, EvaluationDataset
+from sprint.engine.data import (
     ContrastGroup,
     ContrastLibrary,
     DatasetValidationError,
@@ -16,7 +16,7 @@ from classification_engine.data import (
     validate_dataset,
     validate_evaluation_dataset,
 )
-from classification_engine.program import (
+from sprint.engine.program import (
     ClassificationProgramBuilder,
     ClassificationProgramSpec,
     InputSpec,

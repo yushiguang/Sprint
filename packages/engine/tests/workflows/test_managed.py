@@ -14,7 +14,7 @@ from typing import Any
 import dspy
 import pytest
 
-from classification_engine._contracts import (
+from sprint.engine._contracts import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
@@ -23,42 +23,42 @@ from classification_engine._contracts import (
     GEPAConfig,
     RuntimeConfig,
 )
-from classification_engine._evaluation import DatasetEvaluator
-from classification_engine._integrations.callbacks import SearchStatistics
-from classification_engine._managed import (
+from sprint.engine._evaluation import DatasetEvaluator
+from sprint.engine._integrations.callbacks import SearchStatistics
+from sprint.engine._managed import (
     DEFAULT_EVIDENCE_FAMILY_ID,
     ComparisonSummary,
     ManagedTasks,
     PartialRunState,
     TaskDefinition,
 )
-from classification_engine._persistence import Repository
-from classification_engine.assets import (
+from sprint.engine._persistence import Repository
+from sprint.engine.assets import (
     AssetCompatibilityError,
     ProgramDefinition,
     ProgramFactoryRegistry,
 )
-from classification_engine.data import ContrastGroup, ContrastLibrary, DatasetValidationError
-from classification_engine.diagnostics import DiagnosticPolicy
-from classification_engine.feedback import (
+from sprint.engine.data import ContrastGroup, ContrastLibrary, DatasetValidationError
+from sprint.engine.diagnostics import DiagnosticPolicy
+from sprint.engine.feedback import (
     ClassificationFeedback,
     CompositeFeedback,
     ContrastFeedback,
     LabelPairRetriever,
 )
-from classification_engine.metrics import (
+from sprint.engine.metrics import (
     BusinessUtility,
     EvaluationReport,
     Precision,
     Recall,
     compare_reports,
 )
-from classification_engine.program import (
+from sprint.engine.program import (
     ClassificationProgramBuilder,
     ClassificationProgramSpec,
     InputSpec,
 )
-from classification_engine.results import (
+from sprint.engine.results import (
     EvaluationResult,
     OptimizationResult,
     PredictionInput,
@@ -68,9 +68,9 @@ from classification_engine.results import (
     SearchIterationRecord,
     SearchResult,
 )
-from classification_engine.sample_sets import ReviewDecision, ReviewOutcome, SampleSetPlan
-from classification_engine.scoring import MatrixScorer
-from classification_engine.storage import (
+from sprint.engine.sample_sets import ReviewDecision, ReviewOutcome, SampleSetPlan
+from sprint.engine.scoring import MatrixScorer
+from sprint.engine.storage import (
     AccessDeniedError,
     CommitConflictError,
     CommitUnconfirmed,

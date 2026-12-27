@@ -25,7 +25,7 @@ from dspy.lm15 import Message, Request, Response, Usage
 from dspy.teleprompt.gepa import InstructionProposer
 from dspy.utils import DummyLM
 
-from classification_engine import (
+from sprint.engine import (
     ClassificationTarget,
     DatasetEvaluator,
     EvaluationDataset,

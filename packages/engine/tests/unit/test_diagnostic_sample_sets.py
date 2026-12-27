@@ -8,9 +8,9 @@ from typing import Any
 import dspy
 import pytest
 
-from classification_engine._contracts import ClassificationTarget, Dataset
-from classification_engine.diagnostics import DiagnosticPolicy
-from classification_engine.sample_sets import (
+from sprint.engine._contracts import ClassificationTarget, Dataset
+from sprint.engine.diagnostics import DiagnosticPolicy
+from sprint.engine.sample_sets import (
     ReviewDecision,
     ReviewOutcome,
     SampleMembership,

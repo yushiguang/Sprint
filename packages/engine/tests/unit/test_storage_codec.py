@@ -13,7 +13,7 @@ import dspy
 import pytest
 from dspy.lm15 import Usage
 
-from classification_engine._contracts import (
+from sprint.engine._contracts import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
@@ -21,7 +21,7 @@ from classification_engine._contracts import (
     GEPAConfig,
     RuntimeConfig,
 )
-from classification_engine._persistence import (
+from sprint.engine._persistence import (
     Codec,
     decode_object_envelope,
     decode_root_envelope,
@@ -29,7 +29,7 @@ from classification_engine._persistence import (
     encode_object_envelope,
     encode_root_envelope,
 )
-from classification_engine.results import (
+from sprint.engine.results import (
     EvaluationResult,
     OptimizationResult,
     PredictionInput,
@@ -41,8 +41,20 @@ from classification_engine.results import (
     SearchResult,
     TargetSignal,
 )
-from classification_engine.storage import SerializationError, StorageCorruptionError
-from classification_engine.tasks import RunRecord
+from sprint.engine.storage import SerializationError, StorageCorruptionError
+from sprint.engine.tasks import RunRecord
+
+
+@pytest.mark.parametrize("value", [RuntimeConfig(), PredictionStatus.VALID])
+def test_namespace_rename_preserves_v1_type_ids(value):
+    codec = Codec()
+    encoded = codec.encode(value)
+    assert encoded["module"] == type(value).__module__.replace("sprint.engine", "classification_engine")
+    assert codec.decode(encoded) == value
+    assert codec.encode(codec.decode(encoded)) == encoded
+    for module in ("sprint.utils", "sprintXengine.results", "classification_engine_extra"):
+        with pytest.raises(StorageCorruptionError, match="allowlist"):
+            codec.decode({**encoded, "module": module})
 
 
 @dataclass(frozen=True)
@@ -342,19 +354,19 @@ def test_decode_rejects_unallowlisted_classes_and_tampered_envelopes() -> None:
         {"__ce_type__": "dataclass", "module": "builtins", "name": "eval", "fields": {}},
         {
             "__ce_type__": "dataclass",
-            "module": "classification_engine.storage",
+            "module": "sprint.engine.storage",
             "name": "RLock",
             "fields": {},
         },
         {
             "__ce_type__": "dataclass",
-            "module": "classification_engine._contracts",
+            "module": "sprint.engine._contracts",
             "name": "ClassificationTarget",
             "fields": {"name": "t", "labels": {"__ce_type__": "tuple", "items": ["A"]}, "extra": 1},
         },
         {
             "__ce_type__": "enum",
-            "module": "classification_engine.results",
+            "module": "sprint.engine.results",
             "name": "PredictionStatus",
             "value": "NOT_A_REAL_STATUS",
         },
@@ -416,9 +428,9 @@ def test_root_envelope_validation_and_integrity() -> None:
 
 
 def test_real_sibling_domain_dataclasses_roundtrip_without_extra_types() -> None:
-    from classification_engine.assets import ProgramDefinition, export_program
-    from classification_engine.diagnostics import DiagnosticPolicy, diagnose_dataset
-    from classification_engine.metrics import (
+    from sprint.engine.assets import ProgramDefinition, export_program
+    from sprint.engine.diagnostics import DiagnosticPolicy, diagnose_dataset
+    from sprint.engine.metrics import (
         F1,
         Accuracy,
         BusinessUtility,
@@ -430,12 +442,12 @@ def test_real_sibling_domain_dataclasses_roundtrip_without_extra_types() -> None
         Recall,
         ValidOutputRate,
     )
-    from classification_engine.program import (
+    from sprint.engine.program import (
         ClassificationProgramBuilder,
         ClassificationProgramSpec,
         InputSpec,
     )
-    from classification_engine.scoring import MatrixScorer, WeightedAverageAggregator
+    from sprint.engine.scoring import MatrixScorer, WeightedAverageAggregator
 
     target = ClassificationTarget("completeness", ("A", "B", "C"))
     spec = ClassificationProgramSpec(

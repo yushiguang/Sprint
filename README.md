@@ -15,10 +15,10 @@
 python -m pip install ./packages/engine
 ```
 
-`engine` 是仓库目录名，`classification-engine` 是发行包名，Python 导入名为 `classification_engine`。使用包的公共接口，无需修改 `sys.path`，也不要从 `packages.engine.src` 导入。
+`engine` 是仓库目录名，`sprint-engine` 是发行包名，Python 导入名为 `sprint.engine`。使用包的公共接口，无需修改 `sys.path`，也不要从 `packages.engine.src` 导入。
 
 ```python
-from classification_engine import OptimizationEngine, TaskStorage
+from sprint.engine import OptimizationEngine, TaskStorage
 
 
 def list_runs(storage: TaskStorage, task_id: str):
@@ -27,3 +27,11 @@ def list_runs(storage: TaskStorage, task_id: str):
 ```
 
 完整建档、模型注入、样本诊断和复核见[离线示例](packages/engine/examples/offline.py)。同仓开发和独立部署的依赖配置见[引擎接入说明](packages/engine/README.md)。
+
+## 仓库结构待办
+
+当前只发行 `sprint-engine`。`src/sprint/` 是共享命名空间，不放 `__init__.py`。出现实际复用需求时再执行下列调整：
+
+- [ ] 将通用工具、具体存储和模型适配器、可选评价指标按需拆到 `packages/{utils,storage,models,evaluation}/`。每个项目自带 `pyproject.toml`、测试和 `src/sprint/<组件>/`，只打包自己的子目录。
+- [ ] 为新组件增加独立构建和多包共存测试，确认单独安装引擎不需要扩展依赖。引擎保留领域语义和协议，由业务注入适配器。
+- [ ] 组件需要独立权限或发布周期时再考虑拆分 Git 仓库，保持 `sprint.<组件>` 导入路径不变。

@@ -1,4 +1,4 @@
-"""Unit tests for classification_engine.scoring and SampleEvaluator."""
+"""Unit tests for sprint.engine.scoring and SampleEvaluator."""
 
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ from itertools import product
 import dspy
 import pytest
 
-from classification_engine._contracts import ClassificationTarget, EvaluationPolicy
-from classification_engine._evaluation import SampleEvaluator
-from classification_engine.results import PredictionStatus, TargetSignal
-from classification_engine.scoring import (
+from sprint.engine._contracts import ClassificationTarget, EvaluationPolicy
+from sprint.engine._evaluation import SampleEvaluator
+from sprint.engine.results import PredictionStatus, TargetSignal
+from sprint.engine.scoring import (
     AggregationContext,
     ExactMatchScorer,
     MatrixScorer,

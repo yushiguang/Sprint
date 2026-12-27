@@ -8,9 +8,9 @@ from pathlib import Path
 import dspy
 import pytest
 
-from classification_engine._contracts import ClassificationTarget, Dataset
-from classification_engine._persistence import Repository, resolve_commit
-from classification_engine.storage import (
+from sprint.engine._contracts import ClassificationTarget, Dataset
+from sprint.engine._persistence import Repository, resolve_commit
+from sprint.engine.storage import (
     CommitConflictError,
     CommitUnconfirmed,
     MemoryTaskStorage,
@@ -20,7 +20,7 @@ from classification_engine.storage import (
     TaskNotFoundError,
     TaskStorage,
 )
-from classification_engine.tasks import RunRecord, load_task
+from sprint.engine.tasks import RunRecord, load_task
 
 
 def _load_sqlite_storage_cls() -> type:

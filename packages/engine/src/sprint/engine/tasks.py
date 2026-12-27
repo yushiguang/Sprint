@@ -8,8 +8,8 @@ from typing import Any
 
 import dspy
 
-from classification_engine._contracts import Dataset
-from classification_engine._persistence import (
+from sprint.engine._contracts import Dataset
+from sprint.engine._persistence import (
     Codec,
     decode_object_envelope,
     decode_root_envelope,
@@ -17,8 +17,8 @@ from classification_engine._persistence import (
     paginate_items,
     resolve_commit,
 )
-from classification_engine.results import OptimizationResult, SearchResult
-from classification_engine.storage import (
+from sprint.engine.results import OptimizationResult, SearchResult
+from sprint.engine.storage import (
     AccessDeniedError,
     CommitConflictError,
     CommitUnconfirmed,

@@ -14,8 +14,8 @@ import dspy
 import pytest
 from dspy.utils import DummyLM
 
-from classification_engine._contracts import ClassificationTarget
-from classification_engine.assets import (
+from sprint.engine._contracts import ClassificationTarget
+from sprint.engine.assets import (
     AssetCompatibilityError,
     AssetSerializationError,
     ProgramAsset,
@@ -28,7 +28,7 @@ from classification_engine.assets import (
     serialize_asset,
     verify_program,
 )
-from classification_engine.program import (
+from sprint.engine.program import (
     ClassificationProgramBuilder,
     ClassificationProgramSpec,
     InputSpec,
@@ -441,7 +441,7 @@ def test_cross_process_gepa_candidate_restoration() -> None:
     worker_code = """
 import json, sys, dspy
 from dspy.utils import DummyLM
-from classification_engine.assets import deserialize_asset, restore_program
+from sprint.engine.assets import deserialize_asset, restore_program
 
 data = json.load(sys.stdin)
 asset = deserialize_asset(data["asset_json"])

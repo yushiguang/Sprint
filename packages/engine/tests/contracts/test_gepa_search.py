@@ -10,7 +10,7 @@ import pytest
 from dspy.utils import DummyLM
 from dspy.utils.exceptions import AdapterParseError
 
-from classification_engine._contracts import (
+from sprint.engine._contracts import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
@@ -18,10 +18,10 @@ from classification_engine._contracts import (
     GEPAConfig,
     RuntimeConfig,
 )
-from classification_engine._integrations.callbacks import SearchSnapshot
-from classification_engine._integrations.gepa import GEPARunner, search
-from classification_engine._integrations.reflection import ReflectionConfig
-from classification_engine.results import (
+from sprint.engine._integrations.callbacks import SearchSnapshot
+from sprint.engine._integrations.gepa import GEPARunner, search
+from sprint.engine._integrations.reflection import ReflectionConfig
+from sprint.engine.results import (
     PredictionRecord,
     PredictionStatus,
     RuntimeStatistics,
@@ -1194,8 +1194,8 @@ def test_search_rejects_invalid_configs_before_any_lm_call() -> None:
 
 def test_search_integrates_with_real_sample_evaluator_and_metrics() -> None:
     """Exercise default lazy import of _evaluation.SampleEvaluator with real scorers & objectives."""
-    from classification_engine.metrics import Precision, Recall, ValidOutputRate
-    from classification_engine.scoring import MatrixScorer
+    from sprint.engine.metrics import Precision, Recall, ValidOutputRate
+    from sprint.engine.scoring import MatrixScorer
 
     target = ClassificationTarget("completeness", ("A", "B"))
     targets = (target,)

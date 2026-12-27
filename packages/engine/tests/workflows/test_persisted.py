@@ -16,7 +16,7 @@ from dspy.clients.engines.dummy_engine import AsyncDummyEngine, DummyEngine
 from dspy.lm15 import Request
 from dspy.utils import DummyLM
 
-from classification_engine import (
+from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
@@ -35,7 +35,7 @@ from classification_engine import (
     TargetSignal,
     TaskView,
 )
-from classification_engine.storage import ObjectNotFoundError
+from sprint.engine.storage import ObjectNotFoundError
 
 PROPOSED_V1 = "先判断评论是否脱离简介自足。"
 PROPOSED_V2 = "结合复核修正规则再判断评论完整性。"

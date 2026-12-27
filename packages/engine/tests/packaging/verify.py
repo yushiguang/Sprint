@@ -30,6 +30,7 @@ COPY_IGNORE = shutil.ignore_patterns(
 )
 
 ISOLATED_PROBE = """
+import importlib
 import importlib.metadata
 import json
 import re
@@ -44,11 +45,19 @@ expected_version = payload["version"]
 expected_description = payload["description"]
 expected_requires_python = payload["requires_python"]
 expected_deps = payload["dependencies"]
-import_name = expected_name.replace("-", "_")
+import_name = "sprint.engine"
 
 assert sys.version_info[:2] == (3, 12), f"Expected Python 3.12, got {sys.version}"
 
-pkg = __import__(import_name)
+# A separately installed extension can contribute to the same PEP 420 namespace.
+extension = Path.cwd() / "extension" / "sprint"
+extension.mkdir(parents=True)
+(extension / "probe.py").write_text("value = 42")
+sys.path.append(str(extension.parent))
+pkg = importlib.import_module(import_name)
+assert pkg.OptimizationEngine and pkg.TaskStorage
+assert importlib.import_module("sprint").__file__ is None
+assert importlib.import_module("sprint.probe").value == 42
 assert pkg.__file__ is not None, (
     f"{import_name!r} has __file__=None (missing __init__.py in installed package)"
 )
@@ -131,8 +140,8 @@ def _copy_clean_source(repo_root: Path, dest: Path) -> None:
     if readme.is_file():
         shutil.copy2(readme, dest / "README.md")
     shutil.copytree(
-        repo_root / "src" / "classification_engine",
-        dest / "src" / "classification_engine",
+        repo_root / "src" / "sprint",
+        dest / "src" / "sprint",
         ignore=COPY_IGNORE,
     )
 
@@ -273,7 +282,7 @@ def main() -> int:
     build_cmd = _build_frontend_cmd(uv_path)
     installer_args = ["--installer", "uv"] if uv_path is not None else []
 
-    with tempfile.TemporaryDirectory(prefix="classification-engine-pkg-") as tmp_name:
+    with tempfile.TemporaryDirectory(prefix="sprint-engine-pkg-") as tmp_name:
         workspace = Path(tmp_name)
         clean_src = workspace / "clean-src"
         _copy_clean_source(REPO_ROOT, clean_src)
