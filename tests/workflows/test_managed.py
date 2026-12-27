@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
+import json
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
@@ -132,7 +134,7 @@ class FakeControl:
 
 
 class FakeContext:
-    """Test double matching the _context(control=None, *, replay=False) protocol."""
+    """Test double matching the _context(control=None, *, replay=False, mode='evaluate') protocol."""
 
     def __init__(
         self,
@@ -149,10 +151,18 @@ class FakeContext:
         self.reflection_requests = 0
         self.finished = False
         self.failed_with: list[Exception] = []
+        self.prepare_success_calls: list[bool] = []
+        self._success_prepared = False
 
     def check(self) -> None:
-        if self.control.cancelled:
+        if not self._success_prepared and self.control.cancelled:
             raise ExecutionCancelled(self.run_id)
+
+    def prepare_success(self, *, committed: bool = False) -> None:
+        self.prepare_success_calls.append(committed)
+        if not committed and self.control.cancelled:
+            raise ExecutionCancelled(self.run_id)
+        self._success_prepared = True
 
     def predict(self, program: dspy.Module, example: dspy.Example) -> dspy.Prediction:
         self.check()
@@ -170,6 +180,8 @@ class FakeContext:
     def finish(self) -> None:
         assert not self.finished, "finish() must only be called once"
         assert not self.failed_with, "finish() must not be called after fail()"
+        if not self._success_prepared and self.control.cancelled:
+            raise ExecutionCancelled(self.run_id)
         self.finished = True
 
     def fail(self, exc: Exception) -> Exception:
@@ -363,26 +375,34 @@ class HarnessEngine(ManagedTasks):
 
 
 class _FaultyStorage:
-    """Storage proxy injecting lost commit confirmations, transient timeouts, or find outages."""
+    """Storage proxy injecting lost commit confirmations, transient timeouts, or hooks."""
 
     def __init__(
         self,
         inner: TaskStorage,
         *,
         drop_commit_ids: set[str] | None = None,
+        drop_commit_prefixes: set[str] | None = None,
         fail_before_commit_ids: set[str] | None = None,
         fail_find_commit: bool = False,
+        on_commit_root: Callable[[str, int, str, bytes], None] | None = None,
+        on_put_object: Callable[[str, str, bytes], None] | None = None,
     ) -> None:
         self.inner = inner
         self.drop_commit_ids = set(drop_commit_ids or ())
+        self.drop_commit_prefixes = set(drop_commit_prefixes or ())
         self.fail_before_commit_ids = set(fail_before_commit_ids or ())
         self.fail_find_commit = fail_find_commit
+        self.on_commit_root = on_commit_root
+        self.on_put_object = on_put_object
         self.commit_attempts: list[str] = []
 
     def read_root(self, task_id: str, *, revision: int | None = None) -> tuple[int, bytes] | None:
         return self.inner.read_root(task_id, revision=revision)
 
     def put_object(self, task_id: str, key: str, data: bytes) -> None:
+        if self.on_put_object is not None:
+            self.on_put_object(task_id, key, data)
         self.inner.put_object(task_id, key, data)
 
     def read_object(self, task_id: str, key: str) -> bytes:
@@ -397,6 +417,8 @@ class _FaultyStorage:
         data: bytes,
     ) -> int:
         self.commit_attempts.append(commit_id)
+        if self.on_commit_root is not None:
+            self.on_commit_root(task_id, expected_revision, commit_id, data)
         if commit_id in self.fail_before_commit_ids:
             self.fail_before_commit_ids.remove(commit_id)
             raise TimeoutError(f"timeout before commit {commit_id!r}")
@@ -406,6 +428,12 @@ class _FaultyStorage:
             commit_id=commit_id,
             data=data,
         )
+        matched_prefix = next(
+            (p for p in self.drop_commit_prefixes if commit_id.startswith(p)), None
+        )
+        if matched_prefix is not None:
+            self.drop_commit_prefixes.remove(matched_prefix)
+            raise ConnectionError(f"ack lost after commit {commit_id!r}")
         if commit_id in self.drop_commit_ids:
             self.drop_commit_ids.remove(commit_id)
             raise ConnectionError(f"ack lost after commit {commit_id!r}")
@@ -931,7 +959,8 @@ def test_idempotent_retry_and_lost_confirmation_never_trigger_second_model_call(
     inner = MemoryTaskStorage()
     faulty = _FaultyStorage(
         inner,
-        drop_commit_ids={"reserve:run-idem", "seal-search:run-idem", "finish:run-idem"},
+        drop_commit_ids={"seal-search:run-idem", "finish:run-idem"},
+        drop_commit_prefixes={"reserve:run-idem:"},
     )
     task, definition = _make_standard_task()
     engine = HarnessEngine(storage=faulty, task_lm=object(), reflection_lm=object())
@@ -1629,3 +1658,259 @@ def test_optimize_invalid_sample_plan_prevents_search() -> None:
     assert view.active_run_id is None
     assert view.revision == 1
 
+
+# ---------------------------------------------------------------------------
+# 10. High-risk concurrency, prepare_success, root reset, and delimiter tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op", ["search", "run", "evaluate", "replay"])
+def test_concurrent_same_run_id_barrier_race_bills_once(op: str) -> None:
+    inner = MemoryTaskStorage()
+    barrier = threading.Barrier(2, timeout=5.0)
+    run_id = f"race-{op}-run"
+
+    def _sync_on_reserve(task_id: str, expected_rev: int, commit_id: str, data: bytes) -> None:
+        if commit_id.startswith(f"reserve:{run_id}:"):
+            barrier.wait()
+
+    faulty = _FaultyStorage(inner, on_commit_root=_sync_on_reserve)
+    task, definition = _make_standard_task()
+    setup_engine = HarnessEngine(storage=inner)
+    created = setup_engine.create_task(f"race-{op}", task, definition=definition)
+
+    engines = [
+        HarnessEngine(
+            storage=faulty,
+            task_lm=object(),
+            reflection_lm=object(),
+            predict_fn=_predict_by_instruction,
+        )
+        for _ in range(2)
+    ]
+    preds = (
+        PredictionInput("te-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
+        PredictionInput("te-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
+        PredictionInput("te-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
+    )
+
+    outcomes: list[tuple[str, Any]] = []
+    lock = threading.Lock()
+
+    def _worker(eng: HarnessEngine) -> None:
+        ctrl = FakeControl(run_id=run_id)
+        try:
+            if op in ("search", "run"):
+                res = eng.optimize(
+                    f"race-{op}",
+                    mode=op,
+                    expected_revision=created.revision,
+                    control=ctrl,
+                )
+            elif op == "evaluate":
+                res = eng.evaluate_program(
+                    f"race-{op}",
+                    program_id="prog-seed",
+                    split="test",
+                    expected_revision=created.revision,
+                    control=ctrl,
+                )
+            else:
+                res = eng.replay_predictions(
+                    f"race-{op}",
+                    predictions=preds,
+                    split="test",
+                    expected_revision=created.revision,
+                    control=ctrl,
+                )
+            with lock:
+                outcomes.append(("ok", res))
+        except Exception as exc:  # noqa: BLE001 - inspect exact thread failure type
+            with lock:
+                outcomes.append(("err", exc))
+
+    threads = [threading.Thread(target=_worker, args=(eng,)) for eng in engines]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    ok_outcomes = [val for kind, val in outcomes if kind == "ok"]
+    err_outcomes = [val for kind, val in outcomes if kind == "err"]
+    assert len(ok_outcomes) == 1
+    assert len(err_outcomes) == 1
+    assert isinstance(err_outcomes[0], RevisionConflictError)
+
+    if op in ("search", "run"):
+        assert sum(e.execute_calls for e in engines) == 1
+    else:
+        assert sum(e.evaluate_calls for e in engines) == 1
+
+    # Distinct random reservation commit IDs must have been attempted by the two racers.
+    reserve_ids = [cid for cid in faulty.commit_attempts if cid.startswith(f"reserve:{run_id}:")]
+    assert len(set(reserve_ids)) == 2
+
+
+def test_prepare_success_bars_cancel_during_commit_and_idempotent_committed() -> None:
+    inner = MemoryTaskStorage()
+    task, definition = _make_standard_task()
+    setup_engine = HarnessEngine(storage=inner)
+    setup_engine.create_task("prep-task", task, definition=definition)
+
+    # (a) Cancel arrives INSIDE final finish commit_root (AFTER prepare_success() already ran).
+    ctrl_at_commit = FakeControl(run_id="run-cancel-at-commit")
+
+    def _cancel_during_finish(task_id: str, expected_rev: int, commit_id: str, data: bytes) -> None:
+        if commit_id == "finish:run-cancel-at-commit":
+            ctrl_at_commit.request_cancel()
+
+    faulty = _FaultyStorage(inner, on_commit_root=_cancel_during_finish)
+    engine = HarnessEngine(
+        storage=faulty,
+        task_lm=object(),
+        reflection_lm=object(),
+        predict_fn=_predict_by_instruction,
+    )
+    res = engine.optimize("prep-task", mode="search", control=ctrl_at_commit)
+    assert isinstance(res, SearchResult)
+    assert engine.contexts[-1].prepare_success_calls == [False]
+    assert engine.contexts[-1].finished is True
+    assert engine.load_task("prep-task").runs.get("run-cancel-at-commit").status == "SUCCEEDED"
+
+    # (b) Idempotent retry on already-committed SUCCEEDED run calls prepare_success(committed=True).
+    idem_ctrl = FakeControl(run_id="run-cancel-at-commit")
+    res_idem = engine.optimize("prep-task", mode="search", control=idem_ctrl)
+    assert res_idem.run_id == "run-cancel-at-commit"
+    assert engine.contexts[-1].prepare_success_calls == [True]
+    assert engine.contexts[-1].finished is True
+
+    # (c) Cancel arriving RIGHT BEFORE prepare_success() (during staging put_object of final RunRecord)
+    # prevents finish commit and cleanly commits CANCELLED without leaking results/records.
+    ctrl_pre_prep = FakeControl(run_id="run-cancel-pre-prep")
+
+    def _cancel_when_staging_success(task_id: str, key: str, data: bytes) -> None:
+        if b'"SUCCEEDED"' in data and b'"run-cancel-pre-prep"' in data:
+            ctrl_pre_prep.request_cancel()
+
+    faulty_pre = _FaultyStorage(inner, on_put_object=_cancel_when_staging_success)
+    engine_pre = HarnessEngine(
+        storage=faulty_pre,
+        task_lm=object(),
+        reflection_lm=object(),
+        predict_fn=_predict_by_instruction,
+    )
+    with pytest.raises(ExecutionCancelled):
+        engine_pre.evaluate_program(
+            "prep-task",
+            program_id="prog-seed",
+            split="test",
+            control=ctrl_pre_prep,
+        )
+    assert engine_pre.contexts[-1].prepare_success_calls == [False]
+    assert engine_pre.contexts[-1].finished is False
+    assert "finish:run-cancel-pre-prep" not in faulty_pre.commit_attempts
+    view_pre = engine_pre.load_task("prep-task")
+    assert view_pre.active_run_id is None
+    assert view_pre.runs.get("run-cancel-pre-prep").status == "CANCELLED"
+    with pytest.raises(ObjectNotFoundError):
+        view_pre.results.get("run-cancel-pre-prep")
+
+
+def test_replay_failure_writing_success_run_record_resets_mutated_root() -> None:
+    inner = MemoryTaskStorage()
+    task, definition = _make_standard_task()
+    HarnessEngine(storage=inner).create_task("reset-task", task, definition=definition)
+
+    run_id = "replay-fail-runrec"
+    injected = {"raised": False}
+
+    def _fail_on_success_run_record(task_id: str, key: str, data: bytes) -> None:
+        if (
+            not injected["raised"]
+            and b'"RunRecord"' in data
+            and b'"SUCCEEDED"' in data
+            and run_id.encode() in data
+        ):
+            injected["raised"] = True
+            raise RuntimeError("simulated disk error writing SUCCEEDED RunRecord")
+
+    faulty = _FaultyStorage(inner, on_put_object=_fail_on_success_run_record)
+    engine = HarnessEngine(storage=faulty)
+    preds = (
+        PredictionInput("te-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
+        PredictionInput("te-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
+        PredictionInput("te-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
+    )
+
+    with pytest.raises(ExecutionFailed):
+        engine.replay_predictions(
+            "reset-task",
+            predictions=preds,
+            split="test",
+            control=FakeControl(run_id=run_id),
+        )
+    assert injected["raised"] is True
+
+    # Verify root was reset to last committed revision before staging terminal FAILED:
+    # neither unconfirmed result nor unconfirmed prediction records were published!
+    view = engine.load_task("reset-task")
+    assert view.active_run_id is None
+    assert view.runs.get(run_id).status == "FAILED"
+    with pytest.raises(ObjectNotFoundError):
+        view.results.get(run_id)
+
+    raw_row = inner.read_root("reset-task")
+    assert raw_row is not None
+    raw_root = json.loads(raw_row[1].decode("utf-8"))["root"]
+    assert run_id not in raw_root["results"]
+    assert f"{run_id}:0" not in raw_root.get("records", {})
+
+
+def test_replay_candidate_ref_colon_collision_rejected_before_registration() -> None:
+    storage = MemoryTaskStorage()
+    task, definition = _make_standard_task()
+    engine = HarnessEngine(storage=storage)
+    engine.create_task("delim-task", task, definition=definition)
+
+    preds_a = (
+        PredictionInput("te-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
+        PredictionInput("te-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
+        PredictionInput("te-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
+    )
+    # run_id MAY contain ':'; simple non-colon candidate_id '0' succeeds.
+    rep_a = engine.replay_predictions(
+        "delim-task",
+        predictions=preds_a,
+        split="test",
+        candidate_ref=("search:with:colons", "0"),
+        control=FakeControl(run_id="run:a"),
+    )
+    assert rep_a.run_id == "run:a"
+    assert rep_a.candidate_id == "0"
+    assert rep_a.exact_match_accuracy == 1.0
+    rev_after_a = engine.load_task("delim-task").revision
+
+    # Attempt record key collision: run_id="run" + candidate_id="a:0" would collide on "run:a:0"!
+    preds_bad = (
+        PredictionInput("te-1", dspy.Prediction(label="C"), PredictionStatus.VALID),
+        PredictionInput("te-2", dspy.Prediction(label="C"), PredictionStatus.VALID),
+        PredictionInput("te-3", dspy.Prediction(label="A"), PredictionStatus.VALID),
+    )
+    with pytest.raises(ValueError, match="':'"):
+        engine.replay_predictions(
+            "delim-task",
+            predictions=preds_bad,
+            split="test",
+            candidate_ref=("search:with:colons", "a:0"),
+            control=FakeControl(run_id="run"),
+        )
+
+    # Rejected BEFORE replay registration: revision unchanged, 'run' not registered, 'run:a' intact!
+    view = engine.load_task("delim-task")
+    assert view.revision == rev_after_a
+    with pytest.raises(ObjectNotFoundError):
+        view.runs.get("run")
+    recs = view.results.get("run:a").records().items
+    assert len(recs) == 3
+    assert all(r.score == 1.0 for r in recs)

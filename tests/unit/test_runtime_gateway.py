@@ -397,6 +397,125 @@ def test_gateway_cancellation_interception_and_scope_phase_isolation() -> None:
     # Evaluation proceeds cleanly and finishes SUCCEEDED
     pred = run_ctx.predict(dspy.Predict("review -> label"), _row("e1", "eval sample"))
     assert pred.label == "A"
-    assert run_ctx.finish() is None
+    run_ctx.finish()
     assert run_ctx.statistics().task_requests == 1
     assert len(run_ctx.statistics().attempts) == 1
+
+
+def test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    # 1. Gateway reports on_failure but swallows exception -> context.check() MUST raise ExecutionFailed
+    class _SwallowingGateway:
+        def __init__(self) -> None:
+            self.bind_calls = 0
+
+        def complete(self, request: Request) -> Response:
+            raise AssertionError("unbound")
+
+        def bind(self, *, on_failure: Callable[[Exception], None], **kwargs: Any) -> Any:
+            self.bind_calls += 1
+
+            class _Bound:
+                def complete(self, request: Request) -> Response:
+                    on_failure(RateLimitError("provider swallowed error", retry_after=0))
+                    return Response(
+                        id=None,
+                        model=request.model,
+                        message=Message.assistant('{"label": "A"}'),
+                        finish_reason="stop",
+                        usage=Usage(),
+                    )
+
+            return _Bound()
+
+    swallow_gw = _SwallowingGateway()
+    swallow_lm = dspy.LM("offline/swallow", engine=swallow_gw, cache=False, num_retries=0)
+    swallow_ctx = ExecutionContext(
+        task_lm=swallow_lm,
+        task_adapter=dspy.JSONAdapter(),
+        mode="evaluate",
+    )
+    swallow_ctx.predict(dspy.Predict("review -> label"), _row("s1", "hi"))
+    with pytest.raises(ExecutionFailed) as exc_info:
+        swallow_ctx.check()
+    assert exc_info.value.code == "MODEL"
+    assert isinstance(exc_info.value.__cause__, RateLimitError)
+
+    # 2. Concurrent predict threads racing on first lazy task_lm access bind EXACTLY ONCE
+    workers = 4
+    start_gate = threading.Barrier(workers, timeout=5.0)
+
+    class _ConcurrentGateway:
+        def __init__(self) -> None:
+            self.bind_count = 0
+            self._lock = threading.Lock()
+
+        def complete(self, request: Request) -> Response:
+            raise AssertionError("unbound")
+
+        def bind(
+            self,
+            *,
+            run_id: str,
+            phase: Any,
+            role: Any,
+            on_attempt: Callable[[AttemptRecord], None],
+            **kwargs: Any,
+        ) -> Any:
+            with self._lock:
+                self.bind_count += 1
+            counter = {"n": 0}
+            c_lock = threading.Lock()
+
+            class _Bound:
+                def complete(self, request: Request) -> Response:
+                    with c_lock:
+                        counter["n"] += 1
+                        idx = counter["n"]
+                    on_attempt(
+                        AttemptRecord(
+                            run_id=run_id,
+                            phase=phase,
+                            role=role,
+                            model=request.model,
+                            request_id=f"c-req-{idx}",
+                            attempt_id=f"c-att-{idx}",
+                            attempt_no=1,
+                            outcome="ok",
+                            usage=Usage(input_tokens=10, output_tokens=2),
+                            elapsed_seconds=0.01,
+                        )
+                    )
+                    return Response(
+                        id=f"p-{idx}",
+                        model=request.model,
+                        message=Message.assistant('{"label": "A"}'),
+                        finish_reason="stop",
+                        usage=Usage(input_tokens=10, output_tokens=2),
+                    )
+
+            return _Bound()
+
+    conc_gw = _ConcurrentGateway()
+    conc_lm = dspy.LM("offline/conc", engine=conc_gw, cache=False, num_retries=0)
+    conc_ctx = ExecutionContext(
+        task_lm=conc_lm,
+        task_adapter=dspy.JSONAdapter(),
+        mode="evaluate",
+    )
+    prog = dspy.Predict("review -> label")
+
+    def _worker(i: int) -> str:
+        start_gate.wait()
+        return str(conc_ctx.predict(prog, _row(f"s{i}", f"review-{i}")).label)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_worker, range(workers)))
+
+    assert results == ["A"] * workers
+    assert conc_gw.bind_count == 1
+    assert len(conc_ctx._scopes) == 1
+    assert conc_ctx.statistics().task_requests == workers
+    assert len(conc_ctx.statistics().attempts) == workers

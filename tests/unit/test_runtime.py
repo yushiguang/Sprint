@@ -221,7 +221,7 @@ def test_lazy_isolated_lm_preserves_dummy_script_spy_and_recording_without_mutat
     assert spy_task.history == []
 
     # Executing via reflection_lm preserves RecordingDummyLM monkey-patch
-    with dspy.context(lm=bound_refl, adapter=dspy.JSONAdapter(), disable_history=True):
+    with dspy.context(lm=bound_refl, adapter=dspy.JSONAdapter(), disable_history=True, trace=[]):
         out = dspy.Predict("prompt -> new_instruction")(prompt="improve")
     assert out.new_instruction == "Rule 1"
     assert len(rec_refl.recorded_messages) == 1
@@ -277,14 +277,25 @@ def test_dummy_lm_dict_mode_and_failed_engine_attempt_accounting() -> None:
     ctx2 = ExecutionContext(task_lm=flaky_lm, task_adapter=dspy.JSONAdapter())
     with pytest.raises(LMError):
         ctx2.predict(prog, _row("s1", "r1", "A"))
-    assert ctx2.predict(prog, _row("s2", "r2", "A")).label == "A"
+    # Detected fatal engine error is raised at context.check() even if caller swallowed it
+    with pytest.raises(ExecutionFailed) as fatal_info:
+        ctx2.check()
+    assert fatal_info.value.code == "MODEL"
 
     stats2 = ctx2.statistics()
-    assert stats2.task_requests == 2
-    assert len(stats2.attempts) == 2
-    assert [a.outcome for a in stats2.attempts] == ["error", "ok"]
+    assert stats2.task_requests == 1
+    assert len(stats2.attempts) == 1
+    assert stats2.attempts[0].outcome == "error"
     assert stats2.attempts[0].usage == Usage()
-    assert stats2.attempts[1].usage == Usage(input_tokens=12, output_tokens=3)
+
+    # Second run using the same template LM succeeds cleanly with isolated context
+    ctx3 = ExecutionContext(task_lm=flaky_lm, task_adapter=dspy.JSONAdapter())
+    assert ctx3.predict(prog, _row("s2", "r2", "A")).label == "A"
+    stats3 = ctx3.statistics()
+    assert stats3.task_requests == 1
+    assert len(stats3.attempts) == 1
+    assert stats3.attempts[0].outcome == "ok"
+    assert stats3.attempts[0].usage == Usage(input_tokens=12, output_tokens=3)
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +384,7 @@ def test_events_sequence_canonical_payloads_and_nonfatal_handler() -> None:
     )
     ctx.emit("search_stopped", reason="BUDGET", metric_calls=4, candidate_count=2)
     ctx.emit("search_advisory", code="OBJECTIVES_NOT_VOTING", objective_count=1)
-    assert ctx.finish() is None
+    ctx.finish()
 
     # Post-terminal emit is ignored
     seq_at_end = received[-1].seq
@@ -409,7 +420,7 @@ def test_events_sequence_canonical_payloads_and_nonfatal_handler() -> None:
 
     ctx_broken = ExecutionContext(event_handler=broken_handler, mode="evaluate")
     ctx_broken.emit("custom_stage", count=3)
-    assert ctx_broken.finish() is None
+    ctx_broken.finish()
     assert len(ctx_broken.event_errors) >= 3
     assert all("RuntimeError" in item for item in ctx_broken.event_errors)
 
@@ -616,7 +627,7 @@ def test_gepa_search_with_real_execution_context_and_cooperative_stop() -> None:
     )
 
     result = gepa_search(task, ctx)
-    assert ctx.finish() is None
+    ctx.finish()
     assert len(result.candidates) == 2
     assert [role for role, _ in calls] == ["task", "task", "reflection", "task", "task"]
     assert result.runtime_statistics.task_requests == 4
@@ -659,3 +670,89 @@ def test_gepa_search_with_real_execution_context_and_cooperative_stop() -> None:
     assert stopped.statistics.stop_reason == "REQUESTED"
     assert stopped.runtime_statistics.task_requests == 1
     assert stopped.runtime_statistics.reflection_requests == 0
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: prepare_success, swallowed fatal check, trace/history isolation
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_success_bars_controls_handles_redelivery_and_commit_failure() -> None:
+    # 1. Normal prepare_success bars cancel and stop while committing, then finish succeeds
+    ctrl = ExecutionControl("prep-ok")
+    events: list[OptimizationEvent] = []
+    ctx = ExecutionContext(control=ctrl, event_handler=events.append, mode="run")
+    ctx.enter_phase("SEARCHING")
+    ctx.prepare_success()
+    assert ctrl.request_cancel() is False
+    assert ctrl.request_stop_search() is False
+    ctx.finish()
+    assert ctx.state == "SUCCEEDED"
+    # Idempotent finish() after success never raises or contradicts committed result
+    ctx.finish()
+    assert events[-1].kind == "STATE_CHANGED" and events[-1].state == "SUCCEEDED"
+
+    # 2. prepare_success() raises ExecutionCancelled if already cancelled
+    ctrl_cancel = ExecutionControl("prep-cancel")
+    ctx_cancel = ExecutionContext(control=ctrl_cancel, mode="evaluate")
+    assert ctrl_cancel.request_cancel() is True
+    with pytest.raises(ExecutionCancelled):
+        ctx_cancel.prepare_success()
+
+    # 3. prepare_success() raises ExecutionFailed if fatal error was recorded (fatal > cancel)
+    ctrl_fatal = ExecutionControl("prep-fatal")
+    ctx_fatal = ExecutionContext(control=ctrl_fatal, mode="evaluate")
+    scope = ctx_fatal.scope("EVALUATING", "task")
+    scope.record_failure(RuntimeError("swallowed provider crash"))
+    ctrl_fatal.request_cancel()
+    with pytest.raises(ExecutionFailed) as fatal_exc:
+        ctx_fatal.prepare_success()
+    assert fatal_exc.value.code == "MODEL"
+
+    # 4. Idempotent redelivery (committed=True) ignores late cancellation; finish() succeeds
+    ctrl_redeliver = ExecutionControl("prep-redeliver")
+    assert ctrl_redeliver.request_cancel() is True
+    ctx_redeliver = ExecutionContext(control=ctrl_redeliver, mode="search")
+    ctx_redeliver.prepare_success(committed=True)
+    assert ctrl_redeliver.request_cancel() is False
+    assert ctrl_redeliver.request_stop_search() is False
+    ctx_redeliver.check()  # Does not contradict already-committed result
+    ctx_redeliver.finish()
+    assert ctx_redeliver.state == "SUCCEEDED"
+
+    # 5. Commit failure AFTER prepare_success() still allows fail() to record FAILED
+    ctrl_commit_err = ExecutionControl("prep-commit-fail")
+    err_events: list[OptimizationEvent] = []
+    ctx_commit_err = ExecutionContext(
+        control=ctrl_commit_err, event_handler=err_events.append, mode="evaluate"
+    )
+    ctx_commit_err.enter_phase("EVALUATING")
+    ctx_commit_err.prepare_success()
+    assert ctrl_commit_err.request_cancel() is False
+    wrapped = ctx_commit_err.fail(OSError("CAS storage unreachable"))
+    assert isinstance(wrapped, ExecutionFailed)
+    assert wrapped.code == "DELIVERY"
+    assert ctx_commit_err.state == "FAILED"
+    assert err_events[-1].kind == "STATE_CHANGED" and err_events[-1].state == "FAILED"
+
+
+def test_predict_isolates_shared_dspy_trace_and_global_history() -> None:
+    from dspy.clients.base_lm import GLOBAL_HISTORY
+
+    shared_trace: list[Any] = []
+    global_trace_before = list(dspy.settings.trace)
+    history_before = len(GLOBAL_HISTORY)
+    lm = DummyLM([{"label": "A"}])
+    ctx = ExecutionContext(task_lm=lm, task_adapter=dspy.JSONAdapter())
+    program = dspy.Predict("review, synopsis -> label")
+
+    with dspy.context(trace=shared_trace, disable_history=False):
+        pred = ctx.predict(program, _row("test-secret", "TEST_SECRET_INPUT", "A"))
+        assert pred.label == "A"
+        assert shared_trace == []
+
+    assert dspy.settings.trace == global_trace_before
+    assert all("TEST_SECRET_INPUT" not in str(item) for item in dspy.settings.trace)
+    assert len(GLOBAL_HISTORY) == history_before
+    assert lm.history == []
+    assert program.history == []

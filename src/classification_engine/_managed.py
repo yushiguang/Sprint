@@ -107,6 +107,24 @@ def _require_nonblank(name: str, value: Any) -> str:
     return value
 
 
+def _validate_candidate_id(candidate_id: Any, *, field_name: str = "candidate_id") -> str:
+    cid = _require_nonblank(field_name, candidate_id)
+    if ":" in cid:
+        raise ValueError(f"{field_name} must not contain ':' delimiter, got {candidate_id!r}")
+    return cid
+
+
+def _validate_candidate_ref(candidate_ref: Any) -> tuple[str, str] | None:
+    if candidate_ref is None:
+        return None
+    if not isinstance(candidate_ref, tuple) or len(candidate_ref) != 2:
+        raise ValueError("candidate_ref must be a (search_run_id, candidate_id) 2-tuple or None")
+    search_run_id, candidate_id = candidate_ref
+    _require_nonblank("candidate_ref[0]", search_run_id)
+    _validate_candidate_id(candidate_id, field_name="candidate_ref[1]")
+    return (search_run_id, candidate_id)
+
+
 @dataclass(frozen=True)
 class _FeedbackSpec:
     """Allowlisted serializable representation of built-in feedback providers."""
@@ -786,10 +804,21 @@ class ManagedTasks(ABC):
         except Exception as exc:  # noqa: BLE001 - runtime check raises engine-defined control errors
             self._fail_and_raise(context, exc)
 
+    def _prepare_success(self, context: Any, *, committed: bool = False) -> None:
+        prep = getattr(context, "prepare_success", None)
+        if callable(prep):
+            if committed:
+                prep(committed=True)
+            else:
+                prep()
+        elif not committed:
+            context.check()
+
     def _commit_terminal_failure(
         self,
         *,
-        repo: Repository,
+        storage: TaskStorage,
+        task_id: str,
         cur_rev: int,
         run_id: str,
         mode: str,
@@ -863,10 +892,13 @@ class ManagedTasks(ABC):
             ),
             phase=str(getattr(wrapped_exc, "phase", last_phase)),
         )
-        repo.root["runs"][run_id] = repo.put(failed_run)
-        repo.root["active"] = None
+        # Reset to last committed revision so uncommitted mutations (results/programs/records)
+        # staged before the failure are never published into the terminal failure root.
+        clean_repo = Repository(storage, task_id, revision=cur_rev)
+        clean_repo.root["runs"][run_id] = clean_repo.put(failed_run)
+        clean_repo.root["active"] = None
         try:
-            repo.commit(cur_rev, commit_id=f"fail:{run_id}", run_id=run_id)
+            clean_repo.commit(cur_rev, commit_id=f"fail:{run_id}", run_id=run_id)
         except RevisionConflictError:
             # Another authority (e.g. scheduler mark_interrupted) already fenced this worker out.
             return
@@ -1110,6 +1142,7 @@ class ManagedTasks(ABC):
                 raise StorageCorruptionError(
                     f"Unexpected committed result type for run {run_id!r}: {type(committed).__name__}"
                 )
+            self._prepare_success(context, committed=True)
             context.finish()
             return hydrated
 
@@ -1242,7 +1275,8 @@ class ManagedTasks(ABC):
                 profile_id=effective_profile_id,
             )
         )
-        cur_rev = repo.commit(locked_revision, commit_id=f"reserve:{run_id}", run_id=run_id)
+        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
+        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
 
         last_phase = "VALIDATING"
         sample_sets_committed = False
@@ -1278,6 +1312,7 @@ class ManagedTasks(ABC):
                 live_cands: list[SearchCandidate] = []
                 stripped_cands: list[SearchCandidate] = []
                 for cand in search_res.candidates:
+                    _validate_candidate_id(cand.candidate_id)
                     if cand.program is None:
                         raise AssetError(
                             f"SearchCandidate {cand.candidate_id!r} has no live program to export"
@@ -1342,6 +1377,7 @@ class ManagedTasks(ABC):
 
             def _seal_report(report: EvaluationReport) -> None:
                 nonlocal cur_rev
+                _validate_candidate_id(report.candidate_id)
                 records_sec = repo.root.setdefault("records", {})
                 if report.records is not None:
                     records_sec[f"{run_id}:{report.candidate_id}"] = repo.put(
@@ -1485,6 +1521,7 @@ class ManagedTasks(ABC):
             )
             repo.root["runs"][run_id] = repo.put(final_run)
             repo.root["active"] = None
+            self._prepare_success(context)
             cur_rev = repo.commit(cur_rev, commit_id=f"finish:{run_id}", run_id=run_id)
         except CommitUnconfirmed:
             raise
@@ -1493,7 +1530,8 @@ class ManagedTasks(ABC):
         except Exception as exc:
             wrapped = context.fail(exc)
             self._commit_terminal_failure(
-                repo=repo,
+                storage=storage,
+                task_id=task_id,
                 cur_rev=cur_rev,
                 run_id=run_id,
                 mode=mode,
@@ -1607,6 +1645,7 @@ class ManagedTasks(ABC):
                     f"Expected EvaluationReport for run {run_id!r}, got {type(committed_report).__name__}"
                 )
             hydrated_report = self._hydrate_report_records(repo, run_id, committed_report)
+            self._prepare_success(context, committed=True)
             context.finish()
             return hydrated_report
 
@@ -1667,7 +1706,7 @@ class ManagedTasks(ABC):
 
         candidate_ref: tuple[str | None, str] = (
             program_asset.search_run_id,
-            program_asset.candidate_id,
+            _validate_candidate_id(program_asset.candidate_id),
         )
         seen_ids = self._compute_seen_sample_ids(repo, program_asset, dataset, split)
         request_key = _compute_request_key(
@@ -1707,7 +1746,8 @@ class ManagedTasks(ABC):
                 seen_sample_ids=seen_ids,
             )
         )
-        cur_rev = repo.commit(locked_revision, commit_id=f"reserve:{run_id}", run_id=run_id)
+        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
+        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
 
         try:
             context.check()
@@ -1740,6 +1780,7 @@ class ManagedTasks(ABC):
             )
             repo.root["runs"][run_id] = repo.put(final_run)
             repo.root["active"] = None
+            self._prepare_success(context)
             cur_rev = repo.commit(cur_rev, commit_id=f"finish:{run_id}", run_id=run_id)
         except CommitUnconfirmed:
             raise
@@ -1748,7 +1789,8 @@ class ManagedTasks(ABC):
         except Exception as exc:
             wrapped = context.fail(exc)
             self._commit_terminal_failure(
-                repo=repo,
+                storage=storage,
+                task_id=task_id,
                 cur_rev=cur_rev,
                 run_id=run_id,
                 mode="evaluate",
@@ -1791,6 +1833,7 @@ class ManagedTasks(ABC):
         _require_nonblank("split", split)
         if dataset_version is not None:
             _require_nonblank("dataset_version", dataset_version)
+        candidate_ref = _validate_candidate_ref(candidate_ref)
         resolved_family_id = (
             _require_nonblank("family_id", family_id)
             if family_id is not None
@@ -1858,6 +1901,7 @@ class ManagedTasks(ABC):
                     f"Expected EvaluationReport for run {run_id!r}, got {type(committed_report).__name__}"
                 )
             hydrated_report = self._hydrate_report_records(repo, run_id, committed_report)
+            self._prepare_success(context, committed=True)
             context.finish()
             return hydrated_report
 
@@ -1932,7 +1976,8 @@ class ManagedTasks(ABC):
                 profile_id=effective_profile_id,
             )
         )
-        cur_rev = repo.commit(locked_revision, commit_id=f"reserve:{run_id}", run_id=run_id)
+        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
+        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
 
         try:
             context.check()
@@ -1965,6 +2010,7 @@ class ManagedTasks(ABC):
             )
             repo.root["runs"][run_id] = repo.put(final_run)
             repo.root["active"] = None
+            self._prepare_success(context)
             cur_rev = repo.commit(cur_rev, commit_id=f"finish:{run_id}", run_id=run_id)
         except CommitUnconfirmed:
             raise
@@ -1973,7 +2019,8 @@ class ManagedTasks(ABC):
         except Exception as exc:
             wrapped = context.fail(exc)
             self._commit_terminal_failure(
-                repo=repo,
+                storage=storage,
+                task_id=task_id,
                 cur_rev=cur_rev,
                 run_id=run_id,
                 mode="replay",

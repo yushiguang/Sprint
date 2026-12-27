@@ -171,6 +171,7 @@ class ExecutionControl:
         self._mode: ExecutionMode | None = None
         self._state: str | None = None
         self._search_sealed: bool = False
+        self._committing: bool = False
         self._terminal: bool = False
         self._stop_requested: bool = False
         self._cancel_requested: bool = False
@@ -200,6 +201,7 @@ class ExecutionControl:
             if (
                 not self._bound
                 or self._terminal
+                or self._committing
                 or self._cancel_requested
                 or self._stop_requested
                 or self._search_sealed
@@ -213,7 +215,7 @@ class ExecutionControl:
     def request_cancel(self) -> bool:
         """Register run-cancellation intent before binding or while the run is active."""
         with self._lock:
-            if self._terminal or self._cancel_requested:
+            if self._terminal or self._committing or self._cancel_requested:
                 return False
             self._cancel_requested = True
             return True
@@ -238,9 +240,19 @@ class ExecutionControl:
         with self._lock:
             self._search_sealed = True
 
+    def _prepare_success(self, *, committed: bool = False) -> bool:
+        """Atomically check cancellation and bar stop/cancel while committing final success."""
+        with self._lock:
+            if not committed and self._cancel_requested:
+                return False
+            self._committing = True
+            self._search_sealed = True
+            return True
+
     def _finalize(self, terminal_state: str) -> None:
         with self._lock:
             self._state = terminal_state
+            self._committing = False
             self._terminal = True
 
 
@@ -285,7 +297,7 @@ class ExecutionScope:
                 return True
             if self._context._fatal_error is not None:
                 return True
-        return self._context.control.cancel_requested
+            return self._context._control.cancel_requested
 
     def record_interception(self, request_id: str) -> None:
         _require_nonblank("request_id", request_id)
@@ -300,14 +312,13 @@ class ExecutionScope:
                 f"AttemptRecord.run_id {record.run_id!r} does not match "
                 f"context.run_id {self._context.run_id!r}"
             )
+        self._context._bump_thread_attempt_count()
         with self._context._lock:
             closed = self._closed or self._context._state in _TERMINAL_STATES
-            if not closed:
-                self._context._active_attempt_seq += 1
-        if closed:
-            self._context._late_ledger.record(record)
-        else:
-            self._context._ledger.record(record)
+            if closed:
+                self._context._late_ledger.record(record)
+            else:
+                self._context._ledger.record(record)
 
     def record_failure(self, exc: Exception) -> None:
         if not isinstance(exc, Exception):
@@ -370,6 +381,7 @@ class _DirectEngineWrapper:
                     error_code=type(exc).__name__,
                 )
             )
+            self._scope.record_failure(exc)
             raise
 
         elapsed = max(0.0, time.monotonic() - started)
@@ -422,19 +434,22 @@ class _GatewayEngineWrapper:
         self._context = context
 
     def complete(self, request: Request) -> Response:
-        with self._context._lock:
-            before_seq = self._context._active_attempt_seq
+        before_thread_attempts = self._context._get_thread_attempt_count()
         try:
             response = self._bound.complete(request)
         except Exception as exc:
-            if not any(isinstance(e, ModelRequestCancelled) for e in _iter_exception_chain(exc)):
-                with self._context._lock:
-                    if self._context._active_attempt_seq == before_seq:
+            is_cancel = any(
+                isinstance(e, ModelRequestCancelled) for e in _iter_exception_chain(exc)
+            )
+            if not is_cancel:
+                if self._context._get_thread_attempt_count() == before_thread_attempts:
+                    with self._context._lock:
                         self._context._increment_untracked_request(self._scope.role)
+                self._scope.record_failure(exc)
             raise
 
-        with self._context._lock:
-            if self._context._active_attempt_seq == before_seq:
+        if self._context._get_thread_attempt_count() == before_thread_attempts:
+            with self._context._lock:
                 self._context._increment_untracked_request(self._scope.role)
         return response
 
@@ -501,6 +516,8 @@ class _LMCallCountingCallback(BaseCallback):
                 error_code=type(exception).__name__ if exception is not None else None,
             )
         )
+        if exception is not None:
+            self._scope.record_failure(exception)
 
 
 def _resolve_model_name(request: Any, response: Any) -> str:
@@ -553,9 +570,13 @@ class ExecutionContext:
         resolved_control._bind(resolved_mode)
 
         self._lock = threading.Lock()
+        self._lm_init_lock = threading.Lock()
+        self._thread_local = threading.local()
         self._start_monotonic: float = time.monotonic()
         self._mode: ExecutionMode = resolved_mode
         self._state: str = "VALIDATING"
+        self._success_prepared: bool = False
+        self._success_committed: bool = False
         self._runtime: RuntimeConfig = resolved_runtime
         self._control: ExecutionControl = resolved_control
         self._event_handler = event_handler
@@ -572,7 +593,6 @@ class ExecutionContext:
         self._scopes: list[ExecutionScope] = []
         self._ledger = AttemptLedger(run_id=resolved_control.run_id)
         self._late_ledger = AttemptLedger(run_id=resolved_control.run_id)
-        self._active_attempt_seq: int = 0
         self._untracked_task_requests: int = 0
         self._untracked_reflection_requests: int = 0
         self._interceptions: set[str] = set()
@@ -660,24 +680,31 @@ class ExecutionContext:
                 return None
             if self._bound_task_lm is not None:
                 return self._bound_task_lm
-            raw = self._raw_task_lm
-            phase = self._default_phase_for_role("task")
-            candidate_id = self._active_candidate_id if phase == "EVALUATING" else None
 
-        instrumented = self._instrument_lm(
-            raw,
-            role="task",
-            phase=phase,
-            candidate_id=candidate_id,
-        )
-        with self._lock:
-            if self._raw_task_lm is raw and self._bound_task_lm is None:
-                self._bound_task_lm = instrumented
-            return self._bound_task_lm if self._raw_task_lm is raw else instrumented
+        with self._lm_init_lock:
+            with self._lock:
+                if self._raw_task_lm is None:
+                    return None
+                if self._bound_task_lm is not None:
+                    return self._bound_task_lm
+                raw = self._raw_task_lm
+                phase = self._default_phase_for_role("task")
+                candidate_id = self._active_candidate_id if phase == "EVALUATING" else None
+
+            instrumented = self._instrument_lm(
+                raw,
+                role="task",
+                phase=phase,
+                candidate_id=candidate_id,
+            )
+            with self._lock:
+                if self._raw_task_lm is raw and self._bound_task_lm is None:
+                    self._bound_task_lm = instrumented
+                return self._bound_task_lm if self._raw_task_lm is raw else instrumented
 
     @task_lm.setter
     def task_lm(self, value: Any) -> None:
-        with self._lock:
+        with self._lm_init_lock, self._lock:
             if value is not None and value is self._bound_task_lm:
                 return
             self._raw_task_lm = value
@@ -692,28 +719,41 @@ class ExecutionContext:
                 return None
             if self._bound_reflection_lm is not None:
                 return self._bound_reflection_lm
-            raw = self._raw_reflection_lm
 
-        instrumented = self._instrument_lm(
-            raw,
-            role="reflection",
-            phase="SEARCHING",
-            candidate_id=None,
-        )
-        with self._lock:
-            if self._raw_reflection_lm is raw and self._bound_reflection_lm is None:
-                self._bound_reflection_lm = instrumented
-            return self._bound_reflection_lm if self._raw_reflection_lm is raw else instrumented
+        with self._lm_init_lock:
+            with self._lock:
+                if self._raw_reflection_lm is None:
+                    return None
+                if self._bound_reflection_lm is not None:
+                    return self._bound_reflection_lm
+                raw = self._raw_reflection_lm
+
+            instrumented = self._instrument_lm(
+                raw,
+                role="reflection",
+                phase="SEARCHING",
+                candidate_id=None,
+            )
+            with self._lock:
+                if self._raw_reflection_lm is raw and self._bound_reflection_lm is None:
+                    self._bound_reflection_lm = instrumented
+                return self._bound_reflection_lm if self._raw_reflection_lm is raw else instrumented
 
     @reflection_lm.setter
     def reflection_lm(self, value: Any) -> None:
-        with self._lock:
+        with self._lm_init_lock, self._lock:
             if value is not None and value is self._bound_reflection_lm:
                 return
             self._raw_reflection_lm = value
             self._bound_reflection_lm = (
                 value if (value is not None and id(value) in self._instrumented_ids) else None
             )
+
+    def _bump_thread_attempt_count(self) -> None:
+        self._thread_local.attempt_count = getattr(self._thread_local, "attempt_count", 0) + 1
+
+    def _get_thread_attempt_count(self) -> int:
+        return int(getattr(self._thread_local, "attempt_count", 0))
 
     def _default_phase_for_role(self, role: ModelRole) -> ExecutionPhase:
         if role == "reflection":
@@ -814,7 +854,9 @@ class ExecutionContext:
         events_to_send: list[OptimizationEvent] = []
         with self._lock:
             if self._fatal_error is not None:
-                raise self._fatal_error
+                fatal_exc = self._build_fatal_exception_locked()
+                cause = self._fatal_error
+                raise fatal_exc from cause
             if self._state == phase:
                 return
             if self._state in _TERMINAL_STATES:
@@ -847,7 +889,9 @@ class ExecutionContext:
         """Validate exit status, close SEARCHING scopes, and preserve sealed SearchResult."""
         with self._lock:
             if self._fatal_error is not None:
-                raise self._fatal_error
+                fatal_exc = self._build_fatal_exception_locked()
+                cause = self._fatal_error
+                raise fatal_exc from cause
             if self._control.cancel_requested:
                 phase = self._state
                 partial = self._build_partial_locked()
@@ -890,29 +934,83 @@ class ExecutionContext:
             if expected_rows is not None:
                 self._eval_expected_rows = expected_rows
 
-    def check(self) -> None:
-        """Raise ``ExecutionCancelled`` if cancellation has been requested for this run."""
-        if not self._control.cancel_requested:
-            with self._lock:
-                if self._state != "CANCELLED":
-                    return
-                phase = self._state
-                partial = self._build_partial_locked()
-            raise ExecutionCancelled(
-                "execution cancelled",
-                run_id=self.run_id,
-                phase=phase,
-                partial=partial,
-            )
-        with self._lock:
-            phase = self._state
-            partial = self._build_partial_locked()
-        raise ExecutionCancelled(
-            "execution cancelled",
+    def _build_fatal_exception_locked(self) -> ExecutionFailed:
+        assert self._fatal_error is not None
+        if isinstance(self._fatal_error, ExecutionFailed):
+            return self._fatal_error
+        partial = self._build_partial_locked()
+        code = self._fatal_code or self._classify_error_code(self._fatal_error, self._state)
+        return ExecutionFailed(
+            str(self._fatal_error) or type(self._fatal_error).__name__,
             run_id=self.run_id,
-            phase=phase,
+            phase=self._state,
             partial=partial,
+            code=code,
+            candidate_id=self._fatal_candidate_id,
+            request_id=self._fatal_request_id,
         )
+
+    def prepare_success(self, *, committed: bool = False) -> None:
+        """Adjudicate final success and atomically bar stop/cancel controls before CAS commit.
+
+        When ``committed=True`` (idempotent redelivery of an already-committed result),
+        late cancellation is ignored while controls are barred.
+        """
+        with self._lock:
+            if self._state == "SUCCEEDED":
+                self._success_prepared = True
+                if committed:
+                    self._success_committed = True
+                return
+            if self._state in ("FAILED", "CANCELLED"):
+                raise RuntimeError(
+                    f"cannot prepare success from terminal state {self._state!r}"
+                )
+
+            if not committed:
+                if self._fatal_error is not None:
+                    fatal_exc = self._build_fatal_exception_locked()
+                    cause = self._fatal_error
+                    raise fatal_exc from cause
+                if not self._control._prepare_success(committed=False):
+                    raise ExecutionCancelled(
+                        "execution cancelled before final commit",
+                        run_id=self.run_id,
+                        phase=self._state,
+                        partial=self._build_partial_locked(),
+                    )
+            else:
+                self._control._prepare_success(committed=True)
+
+            for item in self._scopes:
+                item._closed = True
+            self._success_prepared = True
+            if committed:
+                self._success_committed = True
+
+    def check(self) -> None:
+        """Raise ``ExecutionFailed`` on detected fatal errors or ``ExecutionCancelled`` on cancel."""
+        with self._lock:
+            if self._success_committed or self._state == "SUCCEEDED":
+                return
+            if self._fatal_error is not None:
+                fatal_exc = self._build_fatal_exception_locked()
+                cause = self._fatal_error
+                raise fatal_exc from cause
+            if self._state == "FAILED":
+                raise ExecutionFailed(
+                    "execution already failed",
+                    run_id=self.run_id,
+                    phase=self._state,
+                    partial=self._build_partial_locked(),
+                )
+            if self._control.cancel_requested or self._state == "CANCELLED":
+                raise ExecutionCancelled(
+                    "execution cancelled",
+                    run_id=self.run_id,
+                    phase=self._state,
+                    partial=self._build_partial_locked(),
+                )
 
     def predict(self, program: Any, row: dspy.Example) -> dspy.Prediction:
         """Execute ``program(**row.inputs())`` inside an isolated per-thread ``dspy.context``."""
@@ -931,7 +1029,7 @@ class ExecutionContext:
         lm = self.task_lm
         adapter = self._task_adapter if self._task_adapter is not None else dspy.JSONAdapter()
         try:
-            with dspy.context(lm=lm, adapter=adapter, disable_history=True):
+            with dspy.context(lm=lm, adapter=adapter, disable_history=True, trace=[]):
                 result = program(**row.inputs())
         except Exception as exc:
             if self._is_cancellation_exception(exc):
@@ -1095,6 +1193,8 @@ class ExecutionContext:
             if not already_terminal:
                 for item in self._scopes:
                     item._closed = True
+                self._success_prepared = False
+                self._success_committed = False
                 self._state = terminal_state
                 self._control._finalize(terminal_state)
                 events_to_send = self._prepare_terminal_events_locked(
@@ -1111,6 +1211,7 @@ class ExecutionContext:
         """Adjudicate final completion, commit terminal ``SUCCEEDED``, and return ``None``."""
         events_to_send: list[OptimizationEvent] = []
         interrupt_exc: Exception | None = None
+        fatal_cause: Exception | None = None
 
         with self._lock:
             if self._state == "SUCCEEDED":
@@ -1121,21 +1222,34 @@ class ExecutionContext:
                 )
 
             previous_state = self._state
-            # Adjudication: fatal error > cancellation > normal completion.
-            if self._fatal_error is not None:
-                partial = self._build_partial_locked()
-                code = self._fatal_code or self._classify_error_code(
-                    self._fatal_error, previous_state
+            if self._success_prepared:
+                # Success was already adjudicated/committed via prepare_success():
+                # never raise or contradict the committed result.
+                if previous_state == "VALIDATING" and self._mode == "evaluate":
+                    self._state = "EVALUATING"
+                    self._control._set_state("EVALUATING")
+                    events_to_send.extend(
+                        self._prepare_state_events(
+                            previous="VALIDATING", new_state="EVALUATING", error_code=None
+                        )
+                    )
+                    previous_state = "EVALUATING"
+                for item in self._scopes:
+                    item._closed = True
+                self._state = "SUCCEEDED"
+                self._control._finalize("SUCCEEDED")
+                events_to_send.extend(
+                    self._prepare_terminal_events_locked(
+                        previous=previous_state,
+                        terminal_state="SUCCEEDED",
+                        error_code=None,
+                    )
                 )
-                interrupt_exc = ExecutionFailed(
-                    str(self._fatal_error) or type(self._fatal_error).__name__,
-                    run_id=self.run_id,
-                    phase=previous_state,
-                    partial=partial,
-                    code=code,
-                    candidate_id=self._fatal_candidate_id,
-                    request_id=self._fatal_request_id,
-                )
+                self._events_closed = True
+            elif self._fatal_error is not None:
+                fatal_cause = self._fatal_error
+                interrupt_exc = self._build_fatal_exception_locked()
+                code = interrupt_exc.code
                 for item in self._scopes:
                     item._closed = True
                 self._state = "FAILED"
@@ -1146,7 +1260,7 @@ class ExecutionContext:
                     error_code=code,
                 )
                 self._events_closed = True
-            elif self._control.cancel_requested:
+            elif not self._control._prepare_success(committed=False):
                 partial = self._build_partial_locked()
                 interrupt_exc = ExecutionCancelled(
                     "execution cancelled before completion",
@@ -1189,8 +1303,8 @@ class ExecutionContext:
 
         self._deliver_events(events_to_send)
         if interrupt_exc is not None:
-            if self._fatal_error is not None and isinstance(interrupt_exc, ExecutionFailed):
-                raise interrupt_exc from self._fatal_error
+            if fatal_cause is not None and isinstance(interrupt_exc, ExecutionFailed):
+                raise interrupt_exc from fatal_cause
             raise interrupt_exc
         return
 
