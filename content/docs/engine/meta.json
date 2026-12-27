@@ -30,6 +30,11 @@
     "limits",
     "cache",
     "retries",
+    "---09　事件、执行日志与实时进度---",
+    "events",
+    "observers",
+    "progress",
+    "event-delivery",
     "---扩展讨论---",
     "production"
   ]

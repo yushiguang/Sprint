@@ -88,16 +88,25 @@ class Probe:
         return Response(id=None, model=request.model, finish_reason="stop",
                         message=Message.assistant('{"label":"A"}'), usage=Usage())
 
-probe = Probe()
-lm = dspy.LM("offline/review", engine=probe, temperature=0.0, seed=42,
-             cache=False, num_retries=0)
-with dspy.context(lm=lm, adapter=dspy.JSONAdapter(), disable_history=True):
-    pred = dspy.Predict("review -> label", n=3)(review="《山路》好读。")
-assert pred.completions.label == ["A", "A", "A"]
-assert probe.configs == [(0.7, 42), (0.7, 43), (0.7, 44)]
+def observed(temperature, n):
+    probe = Probe()
+    lm = dspy.LM("offline/review", engine=probe, temperature=temperature, seed=42,
+                 cache=False, num_retries=0)
+    with dspy.context(lm=lm, adapter=dspy.JSONAdapter(), disable_history=True):
+        pred = dspy.Predict("review -> label", n=n)(review="《山路》好读。")
+    assert pred.completions.label == ["A"] * n
+    assert lm.kwargs.get("temperature") == temperature
+    return probe.configs
+
+assert observed(0, 1) == [(0, 42)]
+for temp in (None, 0, 0.15):
+    assert observed(temp, 3) == [(0.7, 42), (0.7, 43), (0.7, 44)]
+assert observed(0.2, 3) == [(0.2, 42), (0.2, 43), (0.2, 44)]
 ```
 
-在这个配置下，`Predict` 把低温多回答改为 `0.7`，Adapter 对三个回答分别发起 LM 调用，并递增显式种子。首版正式分类和反思均限制 `n=1`。需要[投票稳定性诊断](/docs/engine/program)时另开一批，显式记录每次采样设置与有效率，避免无意更改正式评价条件。
+这里温度只在 LM 上设置。DSPy 3.5.1 的 `Predict._forward_preprocess` 在 `n > 1` 且判断温度未设或不高于 `0.15` 时，把本次生成温度调到 `0.7` 以增加多样性，不修改 LM 默认值。若同时设置调用级与 LM 级温度，源码用 `config.get("temperature") or defaults.get("temperature")` 判断，显式的零可能回落到 LM 默认值做判断，须验证最终请求。同步 Adapter 依次调用 LM，并递增显式种子。
+
+`n` 是每份输入要几份回答，`reflection_minibatch_size` 是一批有几条训练题，`num_threads` 控制[样本评价并发](/docs/engine/execution)。首版正式分类和反思均限制 `n=1`，未来的 SFT 标注默认沿用单回答。需要[投票稳定性诊断](/docs/engine/program)时另开一批，显式记录每次采样设置与有效率，避免无意更改正式评价条件。
 
 ## 未来要省掉重复预测怎么办
 

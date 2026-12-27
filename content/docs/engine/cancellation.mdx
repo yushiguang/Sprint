@@ -16,12 +16,13 @@ class ExecutionControl:
     def run_id(self) -> str: ...
     def request_stop_search(self) -> bool: ...
     def request_cancel(self) -> bool: ...
+    def progress(self) -> OptimizationProgress | None: ...
 
 control = ExecutionControl()
 result = engine.run(task, control=control, stop_condition=should_stop)
 ```
 
-控制器只能绑定一次，不能清空后复用。方法线程安全、非阻塞地登记意图，不等待 `compile` 退出。`True` 表示本次新登记，**不是已经停止**。重复、已过适用阶段或已终结返回 `False`。绑定前可登记取消；结束搜索只在已绑定的 `search` 或 `run` 校验及搜索期间接受。已请求结束搜索仍可升级为取消，反向不行。
+控制器只能绑定一次，不能清空后复用。`progress()` 读取[最新快照](/docs/engine/progress)。两个请求方法线程安全地登记意图，不等待 `compile` 退出。`True` 表示本次新登记，**不是已经停止**。重复、已过适用阶段或已终结返回 `False`。绑定前可登记取消；结束搜索只在已绑定的 `search` 或 `run` 校验及搜索期间接受。已请求结束搜索仍可升级为取消，反向不行。
 
 | 触发 | 检查位置 | `search` | `run` |
 | --- | --- | --- | --- |

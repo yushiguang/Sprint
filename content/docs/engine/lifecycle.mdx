@@ -41,21 +41,21 @@ evaluate  VALIDATING ────────────→ EVALUATING → SUCC
 
 `SEARCH_STOPPED` 只表示**搜索结果已通过校验并被本次执行保留**。其中带停止原因、实际消耗和候选数。它不是等待业务确认的新状态，也不是 GEPA 结束回调的别名。取消或失败发生在封存前，不发这个事件。封存后评价失败，搜索事实仍然成立。
 
-例如，用户在第一轮请求结束搜索，随后在第二个程序评价期间取消整次 `run`。省略中间进度，按执行内递增的 `seq` 可以看到：
+例如，用户在第一轮请求结束搜索，随后在第二个程序评价期间取消整次 `run`。仅保留阶段与封存事件，按执行内递增的 `seq` 可以看到：
 
 ```text
 1 STATE_CHANGED   ∅ → VALIDATING
 2 STATE_CHANGED   VALIDATING → SEARCHING
-3 SEARCH_STOPPED  reason=REQUESTED  candidates=2
-4 STATE_CHANGED   SEARCHING → EVALUATING
-5 STATE_CHANGED   EVALUATING → CANCELLED
+7 SEARCH_STOPPED  reason=REQUESTED  candidate_count=2
+8 STATE_CHANGED   SEARCHING → EVALUATING
+12 STATE_CHANGED  EVALUATING → CANCELLED
 ```
 
-业务可以保留两份程序；不能把这五条事件拼成一份完整评价报告。只调用 `search` 时，第 4 条通常就是 `SEARCHING → SUCCEEDED`。单独 `evaluate` 既没有 `SEARCHING`，也没有 `SEARCH_STOPPED`。
+业务可以保留两份程序；不能把这五条事件拼成一份完整评价报告。只调用 `search` 时，封存后的下一次状态变化通常就是 `SEARCHING → SUCCEEDED`。单独 `evaluate` 既没有 `SEARCHING`，也没有 `SEARCH_STOPPED`。完整时间线见[事件协议](/docs/engine/events)。
 
 ## 离线实验：检查状态轨迹
 
-下面是用来验收设计的纯 Python 模型，不依赖 GEPA。只检查状态变化和搜索封存；轮次、样本和用量事件要先过滤。除了正常路径，也要拒绝“搜索中途报成功”和“取消之后改成成功”。
+下面是用来验收设计的纯 Python 模型，不依赖 GEPA。只检查主控产生的状态变化和搜索封存，先过滤轮次、候选和进度事件。除了正常路径，也要拒绝“搜索中途报成功”和“取消之后改成成功”。业务端若只收到部分通知，不能用这个模型反推执行失败。
 
 ```python
 paths = {

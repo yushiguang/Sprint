@@ -1,0 +1,107 @@
+---
+title: 9.2　从 GEPA 回调还原搜索过程
+description: 用三次真实 compile 区分满分跳过、等分拒绝和接受，避免把一个候选统计多次。
+---
+
+`on_iteration_end` 里有一个 `proposal_accepted` 布尔值。如果它是 `False`，能否直接把拒绝数加一？不能。父代可能小批全对，连反思模型都没有调用；本轮也可能在提案时发生异常。
+
+## 三个观测来源
+
+| 适配位置 | 观察什么 | 不用来推断什么 |
+| --- | --- | --- |
+| `gepa_kwargs["callbacks"]` | 选父代、抽小批、跳过、提案、接受、全验、预算和合并 | 实际计费、任务终态、完整预测明细 |
+| `dspy.context(callbacks=...)` | 程序与 LM 调用、开始和结束配对、[进入评分前的异常](/docs/engine/failures) | 某次调用是否真的发送、重试次数 |
+| 网关与引擎主控 | 网关登记[实际尝试](/docs/engine/usage)；主控负责阶段、独立评价覆盖与封存 | 不能从模型请求次数倒推搜索轮次 |
+
+回调对象只存在于 Integrations。一个阶段有多个来源时指定一个计数依据，其他来源用于核对。不要通过解析 `tqdm`、日志文本或回调的英文错误描述判断业务状态。
+
+## 离线实验：同一训练题，三种轮次结局
+
+按[固定版本](/docs/engine/integration)运行。训练题真值为 C，验证题真值为 A。每次都从答对验证题的种子出发，按所需样本评价数设置预算，刚好执行一轮。只记录需要核对的回调；每次回调立即提取标量，不持有 `state`。
+
+```python
+import dspy
+from dspy.utils import DummyLM
+
+class Probe:
+    def __init__(self):
+        self.events = []
+
+    def on_valset_evaluated(self, e):
+        self.events.append(("val", e["candidate_idx"]))
+
+    def on_budget_updated(self, e):
+        self.events.append(("budget", e["metric_calls_used"]))
+
+    def on_evaluation_skipped(self, e):
+        self.events.append(("skip", e["reason"]))
+
+    def on_proposal_start(self, e):
+        self.events.append(("propose", e["iteration"]))
+
+    def on_candidate_rejected(self, e):
+        self.events.append(("reject", e["old_score"], e["new_score"]))
+
+    def on_candidate_accepted(self, e):
+        self.events.append(("accept", e["new_candidate_idx"]))
+
+    def on_iteration_end(self, e):
+        self.events.append(("end", e["proposal_accepted"]))
+
+def case(review, label):
+    return dspy.Example(review=review, label=label).with_inputs("review")
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    return dspy.Prediction(score=float(gold.label == pred.label),
+                           feedback=f"Expected {gold.label}")
+
+def trace(answers):
+    probe = Probe()
+    opt = dspy.GEPA(
+        metric=metric, max_metric_calls=len(answers), num_threads=1,
+        track_stats=True, use_merge=False, reflection_minibatch_size=1,
+        reflection_lm=DummyLM([{"new_instruction": "先核对短评。"}]),
+        gepa_kwargs={"callbacks": [probe], "cache_evaluation": False},
+    )
+    lm = DummyLM([{"label": x} for x in answers])
+    with dspy.context(lm=lm, adapter=dspy.JSONAdapter(), disable_history=True):
+        best = opt.compile(student=dspy.Predict("review -> label"),
+                           trainset=[case("那本更好。", "C")],
+                           valset=[case("《山路》篇幅短。", "A")])
+    assert best.detailed_results.total_metric_calls == len(answers)
+    return probe.events
+
+parent = [("val", 0), ("budget", 2)]
+child = parent + [("propose", 1), ("budget", 3)]
+assert trace("AC") == parent + [("skip", "all_scores_perfect"), ("end", False)]
+assert trace("AAA") == child + [("reject", 0.0, 0.0), ("end", False)]
+assert trace("AACA") == child + [
+    ("budget", 4), ("val", 1), ("accept", 1), ("end", True),
+]
+```
+
+`AC` 已经花了两次评价：先答验证题 A，再答训练题 C。`on_evaluation_skipped` 跳过的是后续提案工作，不是免去父代这次评价。`AAA` 中父子都答错训练题，严格改善要求不接受平分。`AACA` 先全验子代，随后才收到接受通知。反思 LM 的调用不包含在这些字母里。
+
+## 一轮只生成一条摘要
+
+首版按[单提案策略](/docs/engine/strategy)在每轮开始时创建临时记录，结束时发一条 `ITERATION_FINISHED`。`iteration` 从 1 开始；种子用 0 作为全验标记，不算一次迭代。`branch` 区分 `REFLECTION`、`MERGE` 和无法判断的 `UNKNOWN`。
+
+| 观察证据 | 摘要处理 |
+| --- | --- |
+| `on_candidate_selected`、`on_minibatch_sampled` | 记父代 ID 和小批大小。按训练快照解析 ID，只对外发计数 |
+| `on_evaluation_skipped` | `SKIPPED`，识别 `all_scores_perfect`、`no_trajectories` 等已知原因，其他记未知 |
+| `on_proposal_start/end` | 分别记录已尝试、返回草稿；不能据此增加入池数 |
+| `on_candidate_rejected` | `REJECTED`，保留父子小批总分。拒绝没有对应的新候选 ID |
+| `on_valset_evaluated` | 以候选 ID 登记一次全验，记录验证均分和覆盖数；发 `CANDIDATE_VALIDATED`，种子也算 |
+| `on_candidate_accepted` | `ACCEPTED`，以 `new_candidate_idx` 关联前一条全验。`new_score` 是小批总分，不覆盖验证均分 |
+| `on_merge_accepted/rejected` | 区分合并分支，保留两个父代。合并接受还会触发通用接受，按同一个新 ID 只计一次 |
+| `on_error` 后仍收到 `on_iteration_end` | 有确凿中断证据记 `INTERRUPTED`，不按拒绝处理；任务终态由主控裁决 |
+| 只有 `proposal_accepted=False`，缺少更具体证据 | `UNKNOWN`，不把缺失信息填成拒绝或满分 |
+
+合并和异常路径依据 GEPA 0.1.4 的 `gepa/core/engine.py`，上面的三个实验不覆盖它们。该版本在 `finally` 中通知已开始轮次的结束。若连轮末通知也没有，保留已开始但未闭合的事实，不伪造一轮正常结束。`on_state_saved` 在 `run_dir=None` 时也可能出现，不能据此宣称可断点恢复。
+
+## 哪些必须在搜索封存前核对
+
+1. `on_budget_updated.metric_calls_used` 是累计值。种子全验早于预算 Hook 注册，首次读数可能已经包含第一批训练题。用[停止快照](/docs/engine/budget)和 `detailed_results.total_metric_calls` 核对，不把多次累计值相加。
+2. 以唯一的全验候选 ID 计算临时候选数。`on_pareto_front_updated` 的成员只是当前前沿，不代表全部曾经入池的候选。封存时以[结果提取校验](/docs/engine/compatibility)为准。
+3. 观察缺口只影响可选统计时，标为未知并记录诊断。若错误涉及真实评分、必需候选、样本覆盖或谱系完整性，走执行失败。`on_optimization_end` 不直接发布 `SEARCH_STOPPED`，更不能发布 `SUCCEEDED`。

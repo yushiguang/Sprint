@@ -93,7 +93,7 @@ for candidate in search.candidates:
 
 `search.baseline` 指向 `search.candidates[0]`，不是第二份拷贝。业务存储按 `(search.run_id, candidate_id)` 关联，种子只写一次，避免重试覆盖原候选。完整任务通过 `result.search.baseline` 访问同一份原版。独立评价前重新绑定运行环境，不要求业务持久化 Python 进程。
 
-三个入口都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程请求取消。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
+三个入口都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程[查询进度](/docs/engine/progress)或请求取消。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
 
 ## 不要求整个 Task 可以序列化
 
@@ -101,7 +101,7 @@ for candidate in search.candidates:
 
 | 生命周期 | 对象和保留内容 |
 | --- | --- |
-| 运行中 | `OptimizationEvent` 记录阶段变化，`OptimizationProgress` 是临时快照，`RuntimeStatistics` 统计请求、用量和耗时。搜索预算比例不等于全任务进度 |
+| 运行中 | [`OptimizationEvent`](/docs/engine/events) 记录阶段变化与搜索事实，`OptimizationProgress` 是临时快照，`RuntimeStatistics` 统计请求、用量和耗时。搜索预算比例不等于全任务进度 |
 | 搜索结束 | `SearchResult` 含全部入池程序、谱系、验证均分、逐样本分数、目标与运行统计；验证分数不是独立报告 |
 | 完整运行结束 | `OptimizationResult` 组合搜索结果和独立评价结果，按 ID 比较修复与退化 |
 | 再使用 | `SearchCandidate` 的核心资产是可恢复的程序状态，另存候选 ID、父代、指令预览、程序版本、数据与评价策略版本。事件日志不能代替该资产 |

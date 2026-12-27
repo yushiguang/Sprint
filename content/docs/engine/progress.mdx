@@ -1,0 +1,109 @@
+---
+title: 9.3　实时进度与只读快照
+description: 搜索看预算，评价看覆盖；即使业务漏收几条通知，也能读取同一执行的最新状态。
+---
+
+搜索预算 3，GEPA 已经用了 6，之后还有两个程序各 1,000 条独立测试。此时若显示“任务已完成 200%”，显然不对；改为“100%”也会让人误以为全部结束。首版不提供跨阶段的 `overall_percent`，分别展示搜索消耗和独立评价覆盖。
+
+## 同一份快照，主动读或被动接收
+
+在[调用之前](/docs/engine/cancellation)创建 `ExecutionControl`，把它交给 Worker，业务的另一线程即可读取 `control.progress()`。未绑定时返回 `None`；执行中返回最近一次提交的不可变快照；结束后保留最后一份，直到业务释放该控制器。它不持有候选程序、原始数据或全量事件。
+
+接口草案：
+
+```python
+@dataclass(frozen=True)
+class SearchProgress:
+    iteration: int
+    metric_calls: int | None
+    max_metric_calls: int
+    candidate_count: int
+    best_validation_mean: float | None
+    stop_reason: str | None
+
+@dataclass(frozen=True)
+class EvaluationProgress:
+    program_count: int
+    completed_reports: int
+    active_candidate_id: str | None
+    completed_rows: int
+    expected_rows: int
+
+@dataclass(frozen=True)
+class OptimizationProgress:
+    run_id: str
+    revision: int
+    mode: Literal["search", "run", "evaluate"]
+    state: str
+    elapsed_seconds: float
+    stop_search_requested: bool
+    cancel_requested: bool
+    search: SearchProgress | None
+    evaluation: EvaluationProgress | None
+    runtime_statistics: RuntimeStatistics
+```
+
+`revision` 是同一次执行内的快照版本，不是[事件序号](/docs/engine/events)。工作线程上报用量时可以更新快照而不发公共事件；一份快照也可能先通过查询读到，再通过 `PROGRESS` 收到。业务按 `(run_id, revision)` 比较新旧，不能拿 `seq` 和 `revision` 互相比大小。`elapsed_seconds` 是快照提交时的耗时，不因读取而改写。
+
+### 搜索：只展示已经知道的量
+
+- 种子全验期间 `iteration=0`、`candidate_count=0`，尚无可信预算读数时 `metric_calls=None`。不要把尚未注册的预算回调当作零消耗。
+- 种子全验后，按[已验证的预算边界](/docs/engine/budget)读取累计量。`iteration` 是当前或最近启动的轮号，不是成功提案数。`candidate_count` 数唯一全验候选，含种子；封存时再用正式结果核对。
+- `best_validation_mean` 是已观察的最高验证均分，不是本轮小批总分、独立测试分或业务推荐。多个目标的前沿可能继续改善，而这个数不变。
+- `stop_search_requested` 和 `cancel_requested` 是意图，`stop_reason` 只在正常封存后填写。`run` 进入评价时保留已封存的搜索摘要，不再增加搜索消耗。
+
+`SearchSnapshot` 是交给停止函数的算法边界输入，`OptimizationProgress` 是随时可读的展示状态。不要在查询进度时重调停止函数，或等待 GEPA 走完本轮才能响应查询。
+
+### 独立评价：按唯一正式记录计数
+
+`run` 封存搜索结果后才知道程序总数。每个程序在同一份 `test` 上执行一次，`expected_rows = program_count × len(test)`。单独 `evaluate` 的程序数为 1。评价尚未开始时 `evaluation=None`，不要先填一份分母为零的评价。
+
+`completed_rows` 是整次评价已确认的唯一 `(candidate_id, sample_id)` 数。正式无效输出也计一行；网络尝试、重复提交、反馈评分和未执行项不计。需要确认交付的批次在确认后才增加。若同键内容冲突，按完整性错误处理。它与[中断结果](/docs/engine/cancellation)里仅针对当前程序的 `completed_samples` 不同。
+
+### 离线实验：预算超量、重复记录与分母
+
+下面是进度计数的纯 Python 验收模型。用三个样本、两个程序，模拟先完成原版，再收到一条重复投递的无效输出。
+
+```python
+from itertools import product
+
+def budget_view(used, limit):
+    if used is None:
+        return None, None
+    return min(used / limit, 1.0), max(used - limit, 0)
+
+assert budget_view(None, 3) == (None, None)
+assert budget_view(6, 3) == (1.0, 3)
+
+expected = set(product(("0", "1"), ("r1", "r2", "r3")))
+confirmed = {}
+
+def confirm(candidate, sample, status):
+    key = (candidate, sample)
+    if key not in expected or (key in confirmed and confirmed[key] != status):
+        raise ValueError("unexpected or conflicting row")
+    confirmed[key] = status
+
+for sample in ("r3", "r1", "r2"):
+    confirm("0", sample, "VALID")
+for _ in range(2):
+    confirm("1", "r1", "INVALID_LABEL")
+assert (len(confirmed), len(expected)) == (4, 6)
+assert expected - confirmed.keys() == {("1", "r2"), ("1", "r3")}
+try:
+    confirm("1", "r1", "VALID")
+except ValueError:
+    pass
+else:
+    raise AssertionError("a conflicting replay must not advance progress")
+```
+
+预算条可以封顶，界面仍显示“实际 6 / 阈值 3，超出 3”。评价条显示“4/6 条，1/2 份报告已完成”，前提是原版报告已经通过校验。即使到了 6/6，仍要等指标、原版比较及必要交付完成才可报成功。生产中按正式记录核对内容，不只比状态；可按快照位置用位图记覆盖，无需在内存中复制全量原文。
+
+## 更新频率与长时间无变化
+
+主控、网关和评价线程在运行级同步保护下更新各自的内部计数；更新后发布一致的只读副本。`progress()` 只读取最新引用，不遍历样本、不触发网络。生产实现可批量合并高频计数更新，阶段切换、控制请求及终态立即刷新。已发布对象不能再被后台修改。
+
+`PROGRESS` 是尽力通知。首版由主控在搜索回调和评价批次等安全点检查：有新版本且距上次进度发送至少一秒，才发送最新一份。该间隔是节流下限，不是每秒一次的保证。[阶段与封存事件](/docs/engine/events)不受这个限制；终态先刷新快照，再发送最后一条 `STATE_CHANGED`，终态之后不追加进度。
+
+若整个小批阻塞在网关等待配额，可能很久没有 GEPA 回调。业务可读快照查看已知的在途请求和等待情况；缺少网关信号时只显示“尚无新进度”。Worker 是否存活由[宿主租约和心跳](/docs/engine/execution)确认，不能靠猜测百分比或事件静默时间判死。迟到费用按原执行另行对账。
