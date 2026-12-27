@@ -1,4 +1,15 @@
 {
   "title": "03　GEPA 与提示词优化",
-  "pages": ["methods", "gepa", "feedback", "experiment"]
+  "pages": [
+    "---从分类器到搜索程序---",
+    "methods", "program", "prompt", "media", "gepa",
+    "---评分与反馈---",
+    "metric", "utility", "objectives", "feedback",
+    "---一次进化如何发生---",
+    "reflection", "acceptance", "pareto", "frontiers", "merge",
+    "---数据与样本选择---",
+    "splits", "pools", "sampling",
+    "---运行、交付与研究---",
+    "budget", "artifacts", "experiment", "research"
+  ]
 }

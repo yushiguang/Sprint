@@ -21,7 +21,7 @@ import { Activity, BrainCircuit, GitFork, Workflow } from 'lucide-react';
     识别语义子群与多意图，用正反例归纳可检验的分类边界。
   </Card>
   <Card icon={<Workflow />} title="GEPA 与提示词优化" href="/docs/optimization/methods">
-    手算帕累托选择，设计反思反馈，用对照实验判断改写是否有效。
+    从 DSPy 分类器到 GEPA 搜索，复算父代抽样，跑通离线实验，再看待验证的方案。
   </Card>
   <Card icon={<Activity />} title="评测、灰度与反馈" href="/docs/operations/metrics">
     从混淆矩阵到线上灰度，区分模型退化、数据漂移和业务变化。
@@ -56,7 +56,8 @@ import { Activity, BrainCircuit, GitFork, Workflow } from 'lucide-react';
 
 - **开发分类器**：从[离散搜索](/docs/foundations/search)读到[解码](/docs/foundations/decoding)，再比较[分层蒸馏](/docs/foundations/distillation)与 [BERT](/docs/foundations/bert)。
 - **搭建知识维护工具**：先区分[切片](/docs/semantics/slices)、[边界](/docs/semantics/boundaries)和[多意图](/docs/semantics/intents)，再看[规则归纳](/docs/semantics/induction)与[决策结构](/docs/semantics/decisions)。
-- **第一次运行 GEPA**：先读[评价指标](/docs/operations/metrics)和[数据隔离](/docs/operations/data)，再按[方法对比](/docs/optimization/methods)、[算法](/docs/optimization/gepa)、[反馈](/docs/optimization/feedback)和[实验](/docs/optimization/experiment)推进。
+- **第一次运行 GEPA**：先读[DSPy 程序](/docs/optimization/program)与[执行流程](/docs/optimization/gepa)，用[离线实验](/docs/optimization/experiment)观察一次完整改写，再回看[评分与轨迹](/docs/optimization/metric)。
+- **比较优化方案**：先读[数据分区](/docs/optimization/splits)和[四种前沿](/docs/optimization/frontiers)，再查[未来功能与对照实验](/docs/optimization/research)，区分源码已验证的行为和仍需真实流量验证的假设。
 - **处理线上退化**：从[漂移诊断](/docs/operations/drift)和[错误归因](/docs/operations/control)开始，按[灰度方案](/docs/operations/release)验证修复，再决定是否需要训练。
 
 ## 三条工程约束
