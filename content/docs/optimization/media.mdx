@@ -1,0 +1,44 @@
+---
+title: 特征和图片在哪里组装
+description: 同一张退款凭证可以保留 URL 或下载后内联，选择时同时考虑可见性、复现和传输开销。
+---
+
+用户写“怎么还没到账”，截图却显示“已发起，处理中”。把订单状态、时间窗和截图作为独立输入，能定位模型到底忽略了哪一项。不要先把所有对象都转成字符串；图片地址的文本并不等于图片。
+
+```python
+import dspy
+
+class ReceiptRoute(dspy.Signature):
+    """结合当前请求与凭证状态区分办理、咨询、投诉和其他。"""
+    text: str = dspy.InputField()
+    features: dict = dspy.InputField(desc="预测时可见的订单特征")
+    images: list[dspy.Image] = dspy.InputField()
+    label: str = dspy.OutputField()
+
+sample = dspy.Example(
+    text="怎么还没到账？",
+    features={"order_status": "processing", "hours_elapsed": 6},
+    images=[dspy.Image("https://example.invalid/receipt.jpg")],
+    label="CONSULT", reason="询问既有退款进度",
+).with_inputs("text", "features", "images")
+```
+
+示例地址不可访问，仅用于检查构造。业务侧先取预测时刻可见的特征；单位换算、分桶等确定性转换可放在 `forward()`；Adapter 负责把最终字段组织成模型消息。不要把事后人工处理结果放进 `features`，否则即便 `label` 未声明为输入也会泄漏。
+
+## 同一张图，三种传法
+
+在 DSPy 3.5.1 中，下列几行的网络行为不同：
+
+| 形式 | 谁读取资源 | 取舍 |
+| --- | --- | --- |
+| `dspy.Image(url)` | 构造时不读取，后续服务需支持远程引用 | 请求体小，但地址可能过期、内容可能变化 |
+| `dspy.Image.from_url(url)` | 调用方显式下载并转成 Data URI | 远端无需访问原图，调用方承担下载和内存开销 |
+| `dspy.Image.from_path(path)` 或 `dspy.Image(raw_bytes)` | 调用方提供本地资源；原始 bytes 路径依赖 Pillow | 便于受控预处理和复用，可保留固定资源快照 |
+
+Base64 是文本编码，通常比原始二进制大约多三分之一，**不等于视觉 token 多三分之一**。不要把裸 Base64 当普通正文。内网资源用受控读取器校验来源、跳转目标、类型和大小；不要让未经审核的用户地址直接触发服务器下载。内联同样会把图像内容传给模型服务，仍需检查数据权限。
+
+## 如何选：看两条模型路径
+
+任务模型能看截图，反思模型未必能。检查反思目标模块是否实际收到了图片对象、反思 LM 是否支持对应媒体，以及两边能否访问同一版本。若下游只收到上游 OCR 文本，就只能据此诊断，不能宣称视觉模型看错了字。
+
+大批量任务可保留资源 ID、内容版本和预处理版本，按需解析并做有界缓存。先固定同一组图片和分辨率，比较 URL、预取与按需加载的拉取失败率、峰值内存、延迟和预测一致性。把过期、解码失败与业务错判分开计数。更多对照见[未来功能与实验](/docs/optimization/research)。

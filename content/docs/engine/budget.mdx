@@ -1,0 +1,137 @@
+---
+title: 6.4　搜索预算、停止与独立评价成本
+description: 用真实 compile 复现预算 3 却消耗 6 的情况，区分样本评价、模型费用和整个任务的取消。
+---
+
+`max_metric_calls` 是引擎唯一必填的搜索预算，表示达到多少次样本评价后不再开始下一轮。它不是 Python 回调次数，不是模型请求次数，也不是整次任务的费用上限。
+
+## 为什么只开放这一种预算
+
+DSPy 要求 `auto`、`max_full_evals`、`max_metric_calls` 三选一。`auto` 通过预设参数、组件数量与验证集大小估算工作量，并不考虑模型价格。给定 400 条训练、100 条验证，`max_full_evals=10` 实际换算为 `10 × (400 + 100) = 5000`，不保证运行十轮或产生十个候选。业务客户端需要预设时可以自行换算。
+
+引擎拒绝非正整数和不大于验证集大小的搜索预算。后者不足以在种子全验后再开始一轮；只需评价原版应调用 `DatasetEvaluator`。
+
+## 一笔搜索账，另一笔评价账
+
+在单父代、单提案、全验证、无 Merge、无 GEPA 评价缓存、无异常的简化模型中，设验证集大小为 V、小批为 B、迭代数为 I、实际复测子代次数为 R、通过小批并全验的子代数为 A。总预算消耗为：
+
+$$
+M = V + IB + RB + AV
+$$
+
+| 发生的工作 | 新增样本评价（B=5，V=100） | 单个有效 Predictor 的正常反思请求 |
+| --- | ---: | ---: |
+| 初始化种子 | 100 | 0 |
+| 父代小批全满分 | 5 | 0 |
+| 子代被拒绝 | 5 + 5 = 10 | 1 |
+| 子代通过小批 | 5 + 5 + 100 = 110 | 1 |
+
+假设 200 轮里 120 轮跳过、80 次复测、20 次接受，则 `100 + 200×5 + 80×5 + 20×100 = 3,500`。光是新候选全验就占 57.1%。但若随后给含种子的 21 个程序各跑 1,000 条独立测试，又有 **21,000 次**样本执行。要分开安排这笔开销，用 [`search` 而非 `run`](/docs/engine/domain)。
+
+一次样本执行可能有多个预测器；反馈可以复用已有预测而额外调用 Metric。LM 缓存命中与 GEPA 跳过评价也不是一回事。按阶段、模型角色和[实际尝试 ID](/docs/engine/usage)分开统计重试、输入、缓存输入、输出和耗时。缓存读若已含在输入量中，不能再次相加。
+
+## 离线实验：预算还剩 1，为什么执行了 4 次？
+
+在 [5.7 的固定版本](/docs/engine/integration) 下直接调用官方接口，特意绕过引擎对小预算的校验。父代在训练题上错、子代对，二者在验证集都只答对一题。自定义停止器记录它实际看到的预算位置。顺带核对[执行事件](/docs/engine/compatibility)的字段。
+
+```python
+import dspy
+from dspy.utils import DummyLM
+
+def case(text, label):
+    return dspy.Example(text=text, label=label).with_inputs("text")
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    return dspy.Prediction(score=float(pred.label == gold.label),
+                           feedback=f"Expected {gold.label}")
+
+class Probe:
+    def __init__(self):
+        self.events = []
+
+    def on_valset_evaluated(self, e):
+        self.events.append(("val", e["candidate_idx"], e["average_score"]))
+
+    def on_budget_updated(self, e):
+        self.events.append(("budget", e["metric_calls_used"]))
+
+    def on_candidate_accepted(self, e):
+        self.events.append(("accepted", e["new_candidate_idx"], e["new_score"]))
+
+    def on_optimization_end(self, e):
+        self.events.append(("end", e["total_iterations"]))
+
+def run_probe(limit, stop_early=False):
+    checks, probe = [], Probe()
+
+    def stop(state):
+        checks.append(state.total_num_evals)
+        return stop_early
+
+    optimizer = dspy.GEPA(
+        metric=metric, max_metric_calls=limit, track_stats=True,
+        use_merge=False, reflection_minibatch_size=1, num_threads=1,
+        reflection_lm=DummyLM([{"new_instruction": "Check the review first."}]),
+        gepa_kwargs={"stop_callbacks": [stop], "callbacks": [probe]},
+    )
+    lm = DummyLM([{"label": label} for label in "BAABBA"])
+    with dspy.context(lm=lm, adapter=dspy.JSONAdapter()):
+        program = optimizer.compile(
+            student=dspy.Predict("text -> label"),
+            trainset=[case("这本译得好。", "B")],
+            valset=[case("《山路》好读。", "A"), case("《新雪》很短。", "A")],
+        )
+    return program.detailed_results, checks, probe.events
+
+details, checks, events = run_probe(3)
+assert checks == [2, 6] and details.total_metric_calls == 6
+assert details.parents == [[None], [0]] and details.best_idx == 0
+assert details.discovery_eval_counts == [0, 4]
+assert events == [
+    ("val", 0, 0.5), ("budget", 3), ("budget", 4), ("budget", 6),
+    ("val", 1, 0.5), ("accepted", 1, 1.0), ("end", 0),
+]
+for limit, early in [(1, False), (2, False), (10, True)]:
+    details, checks, events = run_probe(limit, early)
+    assert checks == [2] and details.total_metric_calls == 2
+    assert events == [("val", 0, 0.5), ("end", -1)]
+```
+
+种子先花 2 次，检查时 `2 < 3`，于是完成父代 1 次、子代 1 次和全验 2 次，下次检查已是 6。预算为 1 时，连种子也不会在半途停止。GEPA 0.1.4 在 `gepa/api.py` 中把自定义 `stop_callbacks` 和预算停止器加入同一列表，默认按 OR 组合；与 DSPy 部分说明中的“覆盖预算”不同。`limit=10` 的实验说明自定义条件也能先触发。
+
+## 业务只接收快照，不接收可变状态
+
+接口草案。每次检查复制必要计数和用量，不能让业务修改算法的状态。以下时间和成本只是假设值，`pricing` 由业务提供。
+
+```python
+@dataclass(frozen=True)
+class SearchSnapshot:
+    iteration: int
+    metric_calls: int
+    candidate_count: int
+    elapsed_seconds: float
+    usage: RuntimeStatistics
+
+class SearchStopCondition(Protocol):
+    def __call__(self, snapshot: SearchSnapshot) -> bool: ...
+
+def should_stop(snapshot):
+    cost = pricing.cost(snapshot.usage)
+    return cost is None or cost >= 100 or snapshot.elapsed_seconds >= 3600
+
+search = engine.search(task, stop_condition=should_stop)
+```
+
+本例遇到费用未知就结束搜索，这是业务选择。首版没有 `max_candidates`、Token、金额、超时、达标或无改善配置项。业务可根据快照中的候选数（含种子）等自行判断。DSPy 3.5.1 不支持透传 `max_reflection_cost`。停止函数应快速、无副作用，异常按任务错误处理。外部网关若必须保证硬额度，应在并发请求前[原子预留可验证的费用上界](/docs/engine/limits)、结算后释放余量；仅看已返回用量无法限制在途请求。
+
+| 情况 | 对 `search` 和 `run` 的影响 |
+| --- | --- |
+| 预算到达、自定义条件满足、请求结束搜索 | 保留全部已入池候选；`search` 返回，`run` 仍继续独立评价 |
+| 取消整个任务 | 不安排新的阶段，在途请求按运行层策略处理；不得返回完整成功报告 |
+| 服务或策略失败 | 传播真实原因，已产出的部分证据不当作成功结果 |
+
+运行统计分别记录阈值、实际评价数、停止原因、迭代与候选数、跳过、提案接受与拒绝、失败和合并。没有可靠事件时标记未知，不能用“拒绝”填补所有未入池提案。结束搜索不等于完成整个任务，预算比值也不是全程进度百分比。轮中发出请求何时生效、取消与失败同时发生时保留什么，见[7.3 运行控制](/docs/engine/cancellation)。
+
+## 为什么暂不内置早停
+
+`NoImprovementStopper` 观察最佳验证均分。30 轮可能有 22 轮全满分、6 次拒绝，只有 2 次新全验。即使均分未变，A 类 P 仍可能从 95% 提高到 99%。未来先用历史事件离线比较按有效全验数、前沿变化或边际收益停止的效果。禁止为了早停反复查询独立测试集。

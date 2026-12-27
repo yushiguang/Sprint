@@ -1,0 +1,167 @@
+---
+title: 9.4　事件投递、执行日志与故障隔离
+description: 说明慢消费者、通知丢失、重复乱序与敏感字段如何处理，验证为什么不能用回调异常控制搜索。
+---
+
+一份新指令通过了全验，业务写时间线时网络断开。应该重新调用模型吗？不应该。相反，如果业务约定必须交付的测试集明细没有写成功，也不能因为进度条走完就交付完整报告。两条通路需要不同的失败语义。
+
+## 首版使用进程内同步通知
+
+引擎只接收可选的 `event_handler(event) -> None`，不自建消息队列、后台线程或重试服务。对同一执行，主控串行分配事件序号，提交状态与快照后，在锁外调用处理器。并发的样本和网关线程只更新内部统计或错误记录，不直接调用业务处理器。不同执行可能共用同一处理器，接收方需要线程安全。
+
+同步通知容易定位顺序，但慢处理器会直接拖慢执行。生产接收函数应只做一次有界、非阻塞的本地交接。**网关可为配额阻塞模型请求，进度处理器不应为写日志占住搜索线程。** 包不能强制终止任意阻塞的 Python 回调，也不承诺处理器异常之后没有产生外部副作用。
+
+接口草案，队列和消费者均属于业务程序：
+
+```python
+from queue import Full, Queue
+
+outbox = Queue(maxsize=256)
+
+def on_event(event):
+    try:
+        outbox.put_nowait(event)
+    except Full:
+        dropped.increment(event.kind)
+
+engine = OptimizationEngine(task_lm=task_lm, reflection_lm=reflection_lm,
+                            runtime=runtime, event_handler=on_event)
+```
+
+队列大小是示例，不是引擎配置。这里队满就丢通知，连终态通知也可能丢失。业务可进一步将高频快照按执行 ID 合并，只保留序号最大的一份，给阶段变化预留容量。日志系统不可用时记录本地丢弃计数，不再通过同一个失败处理器报告它自己的失败。
+
+| 通道 | 调用方如何判断成功 | 出错时 |
+| --- | --- | --- |
+| 事件与展示日志 | 尽力通知，无持久化确认 | 隔离普通 `Exception`，只记脱敏诊断，不自动重发同一次通知 |
+| 事件中的 `PROGRESS` | 业务缓存最近收到的完整快照 | 下一份快照可恢复展示，不能补齐历史或替代 Worker 心跳 |
+| [必需明细批次](/docs/engine/prediction-delivery) | 业务按批次键确认接收 | 可幂等重送同一批，仍失败则按 `DELIVERY` 处理 |
+| [结果、程序资产、异常](/docs/engine/result-delivery) | 按主键执行由引擎确认目录提交；临时执行仅接收同步返回或异常 | 确认丢失先核对原提交；不能从事件恢复完整程序 |
+
+“尽力”指对已生成事件最多尝试调用一次本地处理器，不保证跨进程恰好一次。若需要持久审计，由业务在接收结果、更新任务表的事务里同时写自己的审计记录，不把普通回调当事务提交。
+
+## 业务消费者怎样更新缓存
+
+以下逻辑运行在业务消费者里，不在同步的 `on_event` 里。消费者从队列取出事件并校验版本和负载后，分开处理[进度快照](/docs/engine/progress)和历史事实：
+
+```python
+def consume(event):
+    if event.kind == "PROGRESS":
+        progress_cache.update_if_newer(event.run_id, event.seq, event.payload)
+    else:
+        event_store.append(event)
+```
+
+`update_if_newer` 必须原子地比较序号并替换整份快照，不能让两个消费者先各自读取再无条件覆盖。仅比较同一执行的进度事件，历史按 `(run_id, seq)` 去重。比如[时间线](/docs/engine/events)中的第 15 条先到，第 14 条仍是有用的进度；第 12 条再到就不能让已评条数回到零。
+
+客户端查询时，业务 API 先检查访问权限、当前执行 ID 和任务记录：
+
+- 正在执行时，返回该 `run_id` 的快照与更新时间。尚未收到或缓存已过期时，返回已知任务状态并注明“暂无进度”，不填零，不回查引擎。若快照设有过期时间，需另保留已接收的最大进度序号，避免旧消息在过期后重新生效。
+- 按主键运行由引擎提交执行终态，Worker 根据同步返回值、异常或重新加载的任务视图更新业务工单。终态记录优先于任何快照；已结束的执行停止更新展示缓存。若提交尚待核对，可显示“等待结果确认”，不能据此发布程序。
+- 重新执行使用新的 `run_id`，同一次投递重送则保留原 ID。旧执行的迟到消息即使序号更大，也不能写到新执行名下。
+
+## 离线实验：回调抛错，下一位仍会收到
+
+以下直接验证 GEPA 0.1.4 的内部通知函数。第一位观察者故意抛错，控制台出现警告是预期的。第二位只取预算标量。
+
+```python
+from gepa.core.callbacks import notify_callbacks
+
+seen = []
+
+class Broken:
+    def on_budget_updated(self, event):
+        raise RuntimeError("observer offline")
+
+class Counter:
+    def on_budget_updated(self, event):
+        seen.append(event["metric_calls_used"])
+
+notify_callbacks([Broken(), Counter()], "on_budget_updated", {
+    "iteration": 1, "metric_calls_used": 4,
+    "metric_calls_delta": 1, "metric_calls_remaining": 6,
+})
+assert seen == [4]
+```
+
+这不是引擎处理器已经实现的证明。它说明如果接入层在 GEPA 回调内发现关键错误，只靠 `raise` 可能无法阻止后续工作。必须先登记到[运行级错误记录](/docs/engine/failures)。主动停止走[控制器](/docs/engine/cancellation)，不要靠观察者抛异常或返回 `True`。
+
+## 日志只选字段，不转发原始载荷
+
+`on_proposal_end` 的对象可能有新指令、反思请求与原始输出；`on_evaluation_end` 可能带输入、输出和轨迹；`on_error` 有异常对象。它们可能在[反思过滤](/docs/engine/reflection)之前或之外出现。禁止把 `vars()`、`asdict()` 或整份对象转为字符串后交给日志系统。
+
+首版只输出执行内标识、阶段、轮次、计数、分数、耗时、枚举原因码和必要的模型别名。业务提供的 ID 必须是可公开给该接收端的无语义标识，否则另做映射。逐样本 ID 和预测放在受控明细，原始指令及程序参数放到资产通道。异常消息、任意用户文本、图片地址、原生推理、凭据和调用头不进公共事件。
+
+### 离线实验：新字段不会自动进入时间线
+
+下面只投影全验事实中的几个字段，校验取值后再生成日志行。真实实现还需校验父代、轮次、覆盖与候选范围。不要把未知字段放进 `extra`。
+
+```python
+import json
+from math import isfinite
+
+def project(raw):
+    idx, mean = raw["candidate_idx"], raw["average_score"]
+    if type(idx) is not int or idx < 0:
+        raise ValueError("invalid index")
+    if type(mean) not in (float, int) or not isfinite(mean) or not 0 <= mean <= 1:
+        raise ValueError("invalid score")
+    return {"candidate_id": str(idx), "validation_mean": mean}
+
+raw = {"candidate_idx": 1, "average_score": 0.75,
+       "candidate": {"review": "PRIVATE_FIXTURE"},
+       "future_field": {"nested": ["PRIVATE_FIXTURE"]}}
+line = json.dumps(project(raw), allow_nan=False)
+assert json.loads(line) == {"candidate_id": "1", "validation_mean": 0.75}
+assert "PRIVATE_FIXTURE" not in line
+```
+
+应用日志安全不等于框架日志安全。`disable_history=True` 不会消除 GEPA 输出的提案文本和 DSPy 异常中的样本内容。部署时还要限制框架日志与标准输出的采集范围、访问权限及留存时间；用合成标记分别检查成功、评分失败、解析失败和网关异常路径。
+
+## 重复、乱序和缺口
+
+历史和进度共用一个序号空间，分流后任一侧的序号都可能不连续。即使在分流前发现缺口，也可能是乱序、过滤或丢弃，不能据此捏造缺失的轮次。后到的旧事件可以补历史，不回退当前展示。
+
+### 离线实验：晚到的进度不能覆盖终态
+
+下面用内存模拟串行消费，快照只保留状态与已评条数。故意漏掉第 12 条进度，让第 15 条历史先于第 14 条进度到达，最后丢掉两条终态通知。
+
+```python
+history, latest, last_seq, results = {}, {}, {}, {}
+
+def record(run, seq, value):
+    key = (run, seq)
+    if key in history:
+        if history[key] != value:
+            raise ValueError("conflicting event")
+        return
+    history[key] = value
+
+def update_if_newer(run, seq, snapshot):
+    if run in results or seq <= last_seq.get(run, 0):
+        return
+    last_seq[run], latest[run] = seq, snapshot
+
+update_if_newer("r1", 8, ("SEARCHING", None))
+record("r1", 15, ("EVALUATION_FINISHED", "1"))
+record("r1", 15, ("EVALUATION_FINISHED", "1"))
+update_if_newer("r1", 14, ("EVALUATING", 1200))
+update_if_newer("r1", 14, ("EVALUATING", 1200))
+update_if_newer("r1", 6, ("SEARCHING", None))
+assert len(history) == 1 and latest["r1"] == ("EVALUATING", 1200)
+
+del latest["r1"]  # 快照过期，仍保留已接收的最大进度序号
+update_if_newer("r1", 4, ("SEARCHING", None))
+update_if_newer("r1", 14, ("EVALUATING", 1200))
+assert "r1" not in latest
+
+results["r1"] = "SUCCEEDED"  # Worker 已收到同步返回值
+update_if_newer("r2", 2, ("VALIDATING", None))
+assert results["r1"] == "SUCCEEDED" and latest == {"r2": ("VALIDATING", None)}
+
+results["r2"] = "CANCELLED"  # 即使迟到快照比缓存更新，也不能覆盖终态
+del latest["r2"]
+update_if_newer("r2", 4, ("SEARCHING", None))
+assert "r2" not in latest and last_seq["r2"] == 2
+```
+
+正式服务还要验证并发写入和缓存故障。发现同键不同内容、冲突终态或长期缺口时，保留诊断并查询业务权威记录，不重跑模型来修补日志。
