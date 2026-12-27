@@ -40,6 +40,11 @@
     "restoration",
     "prediction-delivery",
     "result-delivery",
+    "---11　Python 包结构、依赖与测试---",
+    "package",
+    "dependencies",
+    "contract-tests",
+    "release-tests",
     "---扩展讨论---",
     "production"
   ]

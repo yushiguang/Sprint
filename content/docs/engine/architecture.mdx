@@ -5,7 +5,7 @@ description: 用一次教师提示词优化说明 Python 包、业务程序、DS
 
 业务程序交给引擎一份带人工标注的数据快照、一个分类程序和一套数学评价规则。只做搜索时，`engine.search` 交还**全部入池候选、可恢复的程序状态和搜索统计**。需要同时评价时，`engine.run` 还会在独立测试集上评价每个程序并与原版比较。业务程序决定哪些版本能用于生产学生模型的训练数据。没有版本合格也是正常结果。
 
-这是技术方案，覆盖 01–10.4 的设计决策，并附一项 SFT 数据生产提议。它不是已发布的 Python 包。标为“接口草案”的代码展示调用关系，省略导入和内部实现；标为“离线实验”的代码可单独运行。库行为以 [DSPy 3.5.1](https://pypi.org/project/dspy/3.5.1/) 和 [GEPA 0.1.4](https://pypi.org/project/gepa/0.1.4/) 为准。算法原理见[学习手册](/docs/optimization/gepa)。
+这是技术方案，覆盖 01–11.4 的设计决策，并附一项 SFT 数据生产提议。它不是已发布的 Python 包。标为“接口草案”的代码展示调用关系，省略导入和内部实现；标为“离线实验”的代码可单独运行。库行为以 [DSPy 3.5.1](https://pypi.org/project/dspy/3.5.1/) 和 [GEPA 0.1.4](https://pypi.org/project/gepa/0.1.4/) 为准。算法原理见[学习手册](/docs/optimization/gepa)。
 
 ## 为什么需要这个包
 
@@ -18,7 +18,7 @@ GEPA 能提出一份更好的指令，却不知道“把不可用的评论选作
 | DSPy | `Example`、`Signature`、`Module`、`Prediction`、LM 与 Adapter、优化器入口 | 业务损失与准出政策 |
 | GEPA | 小批反思、变异、接受、前沿、父代选择与合并 | 决定哪个版本交给下游 |
 
-包内按职责区分 Core（目标、评分与指标定义）、Engine（单任务内调度）和 Integrations（连接 DSPy、模型和事件接收者）。这是职责划分，不预设目录或要求每一层都有同名包装类。能直接用 DSPy 对象的地方不再建一套等价对象。
+包内按职责区分 Core（目标、评分与指标定义）、Engine（单任务内调度）和 Integrations（连接 DSPy、模型和事件接收者）。这是职责划分，不要求每一层都有同名包装类。能直接用 DSPy 对象的地方不再建一套等价对象。建议目录见[包结构与公共接口](/docs/engine/package)。
 
 ## 一次任务如何执行
 
@@ -57,8 +57,10 @@ GEPA 能提出一份更好的指令，却不知道“把不可用的评论选作
 | 引擎怎样推送进度，业务如何缓存并处理乱序？ | [9.3 快照推送与业务查询](/docs/engine/progress) · [9.4 投递与日志](/docs/engine/event-delivery) |
 | 一段指令够不够，换进程后怎样确认还是同一个程序？ | [10.1 候选资产](/docs/engine/assets) · [10.2 恢复验证](/docs/engine/restoration) |
 | 预测明细怎样交付，失败时要补写还是补评？ | [10.3 明细与确认](/docs/engine/prediction-delivery) · [10.4 结果与恢复](/docs/engine/result-delivery) |
+| 业务从哪里导入，Python 和框架版本怎么选？ | [11.1 包结构](/docs/engine/package) · [11.2 依赖与兼容范围](/docs/engine/dependencies) |
+| 如何检测评分与搜索行为变化，发布前还要验证什么？ | [11.3 回归测试](/docs/engine/contract-tests) · [11.4 工作流与发布验收](/docs/engine/release-tests) |
 | 无标签数据能否直接交给评价器？ | [扩展提议：批量标注与 SFT](/docs/engine/production) |
 
 ## 尚未定稿的章节
 
-后续依次讨论 11 包结构、依赖与测试，12 版本规划。后文提及这些接口时只说明当前设计依赖的最小能力，不代表其余参数已确定。
+第 12 章将讨论版本规划。前文的接口草案说明当前设计依赖的能力，不代表已经发布或承诺交付日期。
