@@ -1,0 +1,145 @@
+---
+title: 5.7　从评价策略接到 DSPy Metric
+description: 串起三个执行组件，离线跑通一次带格式错误的 GEPA 搜索，检查评分、反馈与目标分母。
+---
+
+同一条预测既要给 GEPA 打分，又要能在完全不启动 GEPA 时重算报告。把评分逻辑写进优化器回调会让这两条路径很快出现口径差异。首版将计算、适配和批量评价分开。
+
+| 组件 | 输入与输出 | 禁止混入的职责 |
+| --- | --- | --- |
+| `SampleEvaluator` | 人工样本 + 预测 → `ScoringResult` | 模型请求、反馈检索、全局累计 |
+| `GEPAMetricAdapter` | DSPy 回调 → 标量与目标，或标量与反馈 | 另跑预测、写预测明细、累计混淆矩阵 |
+| `DatasetEvaluator` | 程序或[已有预测](/docs/engine/replay) + 有真值的数据集 → 逐条明细和报告 | 提案、搜索和准出筛选 |
+
+## 统一策略，没有准出配置
+
+接口草案：
+
+```python
+@dataclass
+class EvaluationPolicy:
+    scorers: Mapping[str, Scorer] = field(default_factory=dict)
+    aggregator: ScoreAggregator | None = None
+    objectives: Sequence[ObjectiveMetric] = ()
+    feedback: FeedbackProvider = field(default_factory=ClassificationFeedback)
+    additional_metrics: Sequence[EvaluationMetric] = ()
+```
+
+构建时验证唯一名称、Target 引用、标签空间、数学范围、目标能力与前沿兼容性。缺失的 Scorer 补精确匹配；只有一个 Target 时直接取分，多 Target 没有聚合策略则拒绝。无 Objective 就不凭空增加一个；不传额外指标也计算全部核心指标。
+
+`SampleEvaluator.evaluate(gold, pred, *, status=None)` 对[程序边界产生的预测](/docs/engine/program)读取受控状态，对[回放](/docs/engine/replay)读取显式 `status`，校验二者与字段一致。没有状态时按所有必需输出推导。失败构造整体零分记录；否则逐目标构造 `ScoringContext`，再用 `AggregationContext` 汇总。`DatasetEvaluator` 复用该方法，各样本只写一条正式记录。GEPA 适配器则按下列方式复用它：
+
+```python
+class GEPAMetricAdapter:
+    def __init__(self, evaluator, policy, library=None):
+        self.evaluator = evaluator
+        self.policy = policy
+        self.library = library
+
+    def __call__(self, gold, pred, trace=None, pred_name=None, pred_trace=None):
+        result = self.evaluator.evaluate(gold, pred)
+        if pred_name is not None:
+            context = FeedbackContext(
+                example=gold, prediction=pred, targets=self.evaluator.targets,
+                scoring_result=result, predictor_name=pred_name,
+                trace=trace, predictor_trace=pred_trace, contrast_library=self.library,
+            )
+            return dspy.Prediction(score=result.score, feedback=self.policy.feedback(context))
+
+        context = ObjectiveContext(gold, pred, result)
+        scores = {}
+        for objective in self.policy.objectives:
+            value = objective.contribution(context)
+            if value is not None:
+                if not math.isfinite(value) or not 0 <= value <= 1:
+                    raise ValueError(objective.name)
+                scores[objective.name] = value
+        return dspy.Prediction(score=result.score, objective_scores=scores, feedback=None)
+```
+
+常规评分时 `trace` 可能为空；以 `pred_name is not None` 判断反馈请求。反馈路径的 `pred` 仍是整个程序的预测，`pred_trace` 是为当前预测器挑选的调用。不能以上游局部分数替换程序总分。没有额外反馈时 DSPy 可提供基础分数文字。第一版只面向普通预测器，不依赖 `dspy.Flex` 的额外 `program_trace`。
+
+两个分支都重新计算纯函数分数，不缓存。缓存必须区分候选、样本、预测、策略和并发上下文，收益却只是省一次查表。禁止随机评分、隐式写计数或在反馈时再调模型。运行时还要验证策略异常能被引擎识别，不被 DSPy 的容错路径误作低分。
+
+## 离线实验：一次预测可以触发两次 Metric
+
+Python 3.12 独立环境安装 `python -m pip install dspy==3.5.1 gepa==0.1.4`。下面不用拟议包或密钥，用脚本化回答代替真实模型，运行官方 `compile`。先故意让种子的一条验证记录缺标签，确认分类程序边界能把这一类 `AdapterParseError` 转换成可评分的失败输出。
+
+```python
+from collections import Counter
+import dspy
+from dspy.utils import DummyLM
+from dspy.utils.exceptions import AdapterParseError
+
+class Review(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.classify = dspy.Predict("review, synopsis -> label")
+
+    def forward(self, review, synopsis):
+        try:
+            return self.classify(review=review, synopsis=synopsis)
+        except AdapterParseError:
+            return dspy.Prediction(label=None, output_status="format_error")
+
+def case(review, synopsis, label):
+    return dspy.Example(review=review, synopsis=synopsis, label=label).with_inputs(
+        "review", "synopsis"
+    )
+
+train = [case("这本译得很美。", "书单只有《远灯》。", "B")]
+val = [case("《山路》的插画很美。", "", "A"), case("《新雪》值得读。", "", "A")]
+calls = Counter()
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    valid = pred.label in ("A", "B", "C")
+    score = float(valid and gold.label == pred.label)
+    if pred_name is not None:
+        calls["feedback"] += 1
+        return dspy.Prediction(score=score, feedback=f"Expected: {gold.label}")
+    calls["score"] += 1
+    goals = {"valid": float(valid)}
+    if gold.label == "A":
+        goals["recall_A"] = float(valid and pred.label == "A")
+    return dspy.Prediction(score=score, objective_scores=goals, feedback=None)
+
+answers = [
+    {"other": "missing"}, {"label": "A"},  # 种子全验
+    {"label": "A"}, {"label": "B"},        # 父子对同一训练题
+    {"label": "A"}, {"label": "A"},        # 子代全验
+]
+optimizer = dspy.GEPA(
+    metric=metric, track_stats=True, num_threads=1, seed=42, use_merge=False,
+    reflection_lm=DummyLM([{"new_instruction": "先检查原文是否给出书名。"}]),
+    reflection_minibatch_size=1, max_metric_calls=6,
+    gepa_kwargs={"frontier_type": "objective"},
+)
+with dspy.context(lm=DummyLM(answers), adapter=dspy.JSONAdapter()):
+    best = optimizer.compile(student=Review(), trainset=train, valset=val)
+
+details = best.detailed_results
+assert details.parents == [[None], [0]]
+assert details.val_aggregate_scores == [0.5, 1.0]
+assert details.val_aggregate_subscores == [
+    {"valid": 0.5, "recall_A": 0.5}, {"valid": 1.0, "recall_A": 1.0},
+]
+assert details.total_metric_calls == 6
+assert calls == {"score": 6, "feedback": 1}
+```
+
+种子如果漏记了第一条的 R(A) 贡献，余下的 1 条会让召回率看似 100%。实际断言要求 50%。父代轨迹复用一次，所以六次样本评价对应七次 Python 回调，反思请求另算。`track_stats=True` 的目的在于取出整个 `details.candidates`，而非只交付 `best`。
+
+## 实验覆盖不到的边界
+
+这个实验只覆盖验证阶段的一种 JSON 缺字段错误，不证明真实模型质量或所有失败都有轨迹。不能捕获任意 `Exception` 并一律转换为业务零分。
+
+| 后续集成用例 | 验收标准 |
+| --- | --- |
+| 输入合法、分类错误 | 正常矩阵分；直接调用评分与反馈路径的总分一致 |
+| 未知枚举、部分 Target 缺失、辅助字段缺省 | 前两者整体失败，后者不扣分；验证 Adapter 在何处报错 |
+| 训练时解析失败、无匹配轨迹、Adapter 回退 | 当前失败组件有脱敏记录；没执行过的组件不编造轨迹；不发送原始响应或换格式重问 |
+| 候选全批无目标、稀疏 P/R | 分开验证缺键与零分；不允许静默改变前沿或把未定义当成功 |
+| 网关失败、策略代码异常、评价中断 | 明确执行失败，不能出具完整成功报告 |
+| 并行评价、重复反馈、缓存命中 | 样本 ID 与结果一一对齐，调用量和输出明细不重复累计 |
+
+这里在 `forward` 捕获异常只证明分母可以保住，无法补回已经丢失的预测器轨迹。首版禁止依赖官方填零后事后告警。种子和子代都须经过上述统一评分；生产接入还要[记录并检查策略异常](/docs/engine/compatibility)，并通过[解析与反思回归](/docs/engine/adapter-tests)。下一节进入[优化器配置边界](/docs/engine/optimizer)。

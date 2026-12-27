@@ -9,6 +9,7 @@
 - [语义与业务规则](content/docs/semantics)
 - [GEPA 与提示词优化](content/docs/optimization)
 - [评测、灰度与反馈](content/docs/operations)
+- [技术方案 · 分类提示词优化引擎](content/docs/engine/architecture.mdx)
 - [术语与文献](content/docs/reference.mdx)
 
 使用 [Fumadocs Spacious](https://www.fumadocs.dev/docs/ui/layouts/spacious)、Next.js 静态导出、Geist 本地字体和 KaTeX。根路径和 `/docs/` 共享 `content/docs/index.mdx`，直接显示导读。文章放在 `content/docs/`，在对应的 `meta.json` 指定顺序。站内链接使用 `/docs/...`，不要手工添加 `/Sprint`。
