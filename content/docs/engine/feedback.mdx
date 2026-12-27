@@ -1,0 +1,84 @@
+---
+title: 5.4　FeedbackProvider：反思该看到什么
+description: 组合正确答案、人工理由和边界对照，不为每次反馈再调用模型。
+---
+
+短评是“这本的译文更好”，摘要唯一指向《渡口》。模型给 A，理由是“明确评价《渡口》的翻译”。人工给 B。要让反思模型看到原文与摘要的区别，应保留模型自己的 `rationale`，再提供人工真值和能推翻错误捷径的对照。不能把模型写出的书名反过来当原文证据。
+
+## 第一版只组合已有证据
+
+| 实验层次 | 增量 | 包内落点 |
+| --- | --- | --- |
+| L0 | 只有分数 | 消融基线，官方缺省反馈 |
+| L1 | 正误、目标、真值、预测、方向、分数 | 默认 `ClassificationFeedback` |
+| L2 | 经确认的标注理由 | `AnnotationFeedback`，无理由则跳过 |
+| L3 | 适用的判定规则 | 有可信材料时由自定义函数提供，独立规则库后续再议 |
+| L4 | 正反例与边界说明 | `ContrastFeedback` + `ContrastLibrary` |
+
+层次用来设计实验，不做 `feedback_level` 开关。仅有人类标签时可以直接组合 L1 和 L4。第一版禁止所有 Provider（包括自定义函数）额外调用模型，不做 Judge LM、在线向量化或临时生成理由。Python Callable 的约定不是安全沙箱，包只接收受信代码；需要强制隔离时另由宿主限制执行环境。
+
+## 接口草案
+
+```python
+@dataclass(frozen=True)
+class FeedbackContext:
+    example: dspy.Example
+    prediction: dspy.Prediction | None
+    targets: tuple[ClassificationTarget, ...]
+    scoring_result: ScoringResult
+    predictor_name: str
+    trace: list | None
+    predictor_trace: list | None
+    contrast_library: ContrastLibrary | None
+
+class FeedbackProvider(Protocol):
+    def __call__(self, context: FeedbackContext) -> str | None: ...
+
+class ContrastRetriever(Protocol):
+    def retrieve(self, example, prediction, target, library) -> list[ContrastGroup]: ...
+
+def annotation_feedback(context):
+    reason = context.example.get("metadata", {}).get("annotation_reason")
+    return f"Annotation rationale: {reason}" if reason else None
+
+class CompositeFeedback:
+    def __init__(self, providers):
+        self.providers = tuple(providers)
+
+    def __call__(self, context):
+        parts = (provider(context) for provider in self.providers)
+        return "\n\n".join(s.strip() for s in parts if s and s.strip()) or None
+
+feedback = CompositeFeedback([
+    ClassificationFeedback(),
+    annotation_feedback,
+    ContrastFeedback(retriever=LabelPairRetriever(max_groups=2)),
+])
+```
+
+只在请求反思反馈时调用。顺序固定，空段不输出。内置模板默认英文，标签、引文和原证据不翻译。官方反思记录已包含目标预测器的 `Inputs` 与 `Generated Outputs`，因此没有必要再把上下文、完整置信度序列或短依据复制到 `Feedback`。例如只补：
+
+```text
+Result: Incorrect
+Target: completeness
+Expected: B; predicted: A; score: 0.0/1.0
+Contrast:
+  《渡口》的新版译文更好。 / 无摘要 → A
+  这本的新版译文更好。 / 仅介绍《渡口》 → B
+Boundary: 判断原文是否自足时，不能借用摘要中的书名。
+```
+
+`Boundary` 必须来自已确认的组说明。没有该信息就省略。`B → A` 表示真值到预测方向，不意味着已证明错误原因。若要强调全局业务偏好，考虑在提案器统一说明，避免每条重复。
+
+## 何时召回，何时不召回
+
+- **正确**：给简短正向反馈，保护原来答对的场景。整批满分时官方搜索可能直接跳过。不能把“得分非零”当成分类正确。
+- **合法但错误**：按 Target 和真值、预测标签组合查找[对照组](/docs/engine/data)，两侧都要存在；按方向组织解释，稳定顺序选取，不把模型自己猜的规则编号当真值。
+- **输出失败**：指出缺字段、非法枚举或格式问题，不按不存在的分类方向检索。解析异常可能走官方单独路径，不能保证自定义 Provider 总会被调用。
+- **多模块**：用当前预测器名、实际子轨迹和相关真值说明观察到的差异，仍返回程序总分。上游和下游同时错不代表已定位因果。相同签名可能匹配到多个调用，须用可区分的样例验证归因。
+
+## 单条与整批的边界
+
+6 条错误 × 每条 2 组 × 每组 3 例 × 每例 300 Token，额外上下文就有 10,800 Token。首版单条限制组数和文本长度。若需跨样本去重与硬上限，应在看到整批 `reflective_dataset` 的提案器侧按组 ID 处理，不能在并发的单样本回调里维护共享“已使用”集合。纯文本拼接后会丢失组身份；实现整批策略前须保留可追溯的组标识。
+
+DSPy 3.5.1 默认将匹配到的预测器输出逐字段放入反思材料，可能包括 `logprobs`；格式失败时还可能附原始响应。仅修改 Metric 文本不能阻止这些内容进入反思。接入测试要检查最终材料，只允许任务所需字段、短依据和获准的诊断信息，过滤推理正文与逐 Token 数组，检查异常和日志路径。
