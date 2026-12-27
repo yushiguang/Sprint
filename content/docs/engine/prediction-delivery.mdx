@@ -18,6 +18,13 @@ description: 把大批评价记录交给业务存储，区分写入后丢失确�
 
 ```python
 @dataclass(frozen=True)
+class TargetSignal:
+    profile_id: str
+    probabilities: Mapping[str, float] | None = None
+    confidence: float | None = None
+    unavailable_reason: str | None = None
+
+@dataclass(frozen=True)
 class PredictionRecord:
     candidate_id: str
     sample_id: str
@@ -29,7 +36,7 @@ class PredictionRecord:
     target_scores: Mapping[str, float]
     call_ids: tuple[str, ...]
     rationale: str | None = None
-    confidence: float | None = None
+    signals: Mapping[str, TargetSignal] | None = None
 
 @dataclass(frozen=True)
 class PredictionBatch:
@@ -50,6 +57,8 @@ class PredictionSink(Protocol):
 ### 一行是什么
 
 一条样本只产生一行，`gold`、`predicted` 和 `target_scores` 以 Target 名称为键。预测仅存可确认的合法标签，缺失或非法位置记 `None`，保留具体状态。多目标只要有一项必需输出失败，整行按[无效规则](/docs/engine/aggregation)计分；局部合法标签只供诊断。请求失败导致没跑完的行不能伪造为 `FORMAT_ERROR`。
+
+`signals` 也按 Target 名称索引。启用诊断时，接入层只取最终采用的那次响应，按核实的标签映射把可比的 `logprobs` 转成[类别概率](/docs/engine/diagnostics)，不传原始 Token 序列。`probabilities` 必须覆盖全部合法类别，值有限、非负且和在约定容差内为 1。自报 `confidence` 单独取自程序字段，不当作类别分布。两项独立校验，不能解析的信号置空并记录原因，不改变合法标签的评分。未授权采集时整个 `signals` 留空。
 
 `call_ids` 关联本次正式预测可确认的调用，重试费用仍按[尝试账本](/docs/engine/usage)核算。辅助字段按授权留存，缺失不补造。默认不复制输入原文、原始响应、原生推理、凭据或完整异常。实体标识、真值、标签、短依据和调用关联均属于受控明细，不进进度缓存。
 

@@ -103,7 +103,9 @@ save_search(search, assets)
 
 另有两个不创建模型执行的纯计算入口：`compare_reports` 对齐原版和候选，`diagnose_dataset` 基于已取得的开发集证据输出[复核清单与补样建议](/docs/engine/diagnostics)。它们不是第四种搜索模式，也不由 `run` 自动读取测试集来改进下一轮。
 
-上述方法都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程请求取消。需要实时进度时，业务通过 `event_handler` 接收并缓存[完整快照](/docs/engine/progress)。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
+业务也可在构造引擎时注入 `sample_store`，向 `search` 或 `run` 传 `sample_plan`。引擎用指定开发快照和已有证据计算并保存[样本集](/docs/engine/sample-sets)。两种结果都通过 `.sample_sets` 提供可查询的版本引用、各标签计数和信号缺失情况。`prepare_next_snapshot` 根据历史集合和人工裁决准备下一版数据，不负责发起新搜索。
+
+表中的执行入口都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程请求取消。需要实时进度时，业务通过 `event_handler` 接收并缓存[完整快照](/docs/engine/progress)。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
 
 ## 不要求整个 Task 可以序列化
 

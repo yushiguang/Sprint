@@ -106,6 +106,7 @@ class SearchResult:
     iterations: tuple[SearchIterationRecord, ...]
     statistics: SearchStatistics
     runtime_statistics: RuntimeStatistics
+    sample_sets: SampleSetResult | None = None
 
     @property
     def baseline(self) -> SearchCandidate:

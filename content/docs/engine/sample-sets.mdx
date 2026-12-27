@@ -1,0 +1,169 @@
+---
+title: 10.5　多样本集、按标签召回与历史恢复
+description: 一条样本可以同时进入多个集合。引擎定义成员与版本，业务注入存储，人工标注模块按结果引用召回。
+---
+
+一条书评的人工标签是 B，两个不同来源都预测 C，其中一个模型的 B、C 概率只差 0.04。它既值得核查人工标注，也是很好的边界对照起点。**只保存一条样本，保留两种入选理由。** 标注员确认 B 没错后，可以解除疑点、保留边界标签，而不用把文本从一张表搬到另一张表。
+
+## 先分清四种不同的标签
+
+沿用[从持续错判到人工裁决](https://github.com/yushiguang/Sprint/blob/28fd88aeb8e75df0d08037cca122ca4e8cbcaa68894da7e0517b2f809165767f/content/docs/optimization/pools.mdx)中的设计。样本集是同一版本上按条件定义的视图，不是给 GEPA 多传几份 `trainset`。
+
+| 维度 | 同一时刻能有几个 | 谁可以改变 |
+| --- | --- | --- |
+| 数据用途 | 一个冻结分区，如 `train`、`validation`、`test` | 业务划分，引擎[校验隔离](/docs/engine/data)；标签不能授予跨区可见性 |
+| 人工类别 | 每个 Target 一个，例如 B | 人工裁决后生成新标注版本 |
+| 标注可信状态 | 每个样本和 Target 一个：`PENDING`、`TRUSTED`、`SUSPECT`、`IN_REVIEW`、`INVALID` | 业务复核流程确认状态转换；模型的 `INVALID_OUTPUT` 不改变它 |
+| 样本标签 | 零到多个，如 `SUSPECTED_LABEL`、`BOUNDARY`、`LOW_MARGIN`、`HARD`、`REGRESSION`、`CONTRAST` | 引擎按证据提出，业务保留人工用途标签和裁决历史 |
+
+`SUSPECTED_LABEL` 表示**建议复核**，不是已经确认标错，也不直接把 `TRUSTED` 改为 `SUSPECT`。它与 `BOUNDARY` 可以共存。`HARD` 需要人工确认信息充分、真值可信且持续错判；单次错判不够。`REGRESSION` 保留历史事故来源，`CONTRAST` 引用完整组，不能从单条低间隔记录自动推断。稳定、高损失等用途标签可随受控快照带入；跨轮自动调整学习频率不属于本版。
+
+## 一次诊断交付什么
+
+接口草案。`DiagnosticReport.sample_sets` 是截断复核清单**之前**的完整命中结果。`review_limit` 只决定本次展示几条，不能把未展示的命中从集合里删除。
+
+```python
+@dataclass(frozen=True)
+class SampleMembership:
+    sample_id: str
+    target: str
+    trust: str
+    tags: frozenset[str]
+    reasons: tuple[TagEvidence, ...]
+    group_ids: tuple[str, ...]
+
+@dataclass(frozen=True)
+class SampleSetResult:
+    snapshot_ref: str
+    split: str
+    policy_version: str
+    source_refs: tuple[str, ...]
+    counts: Mapping[tuple[str, str], int]  # (target, tag)
+    unique_samples: int
+    coverage: Mapping[tuple[str, str], tuple[int, int]]  # (target, check) → 可查数、不可查数
+    unavailable_checks: tuple[str, ...]
+    members: tuple[SampleMembership, ...] | None
+    ref: str | None = None
+```
+
+`snapshot_ref` 锁定有权限边界的数据版本、特征、标签定义、人工标注版本、分区成员和对照库。`source_refs` 指向不可变的评价执行、候选及模型配置。每个 `TagEvidence` 记录标签、原因码、来源引用、规则版本、观测值与阈值（适用时）、时间及关联样本或组引用。不保存整段模型回答。相同 `(sample_id, target)` 合并标签和原因；同一份来源证据不能重复计票。`counts` 按每个目标和标签内的不同样本计数，跨目标、跨标签去重后的样本总数才是 `unique_samples`。
+
+单独诊断时用 `EvaluationDataset.version` 标识快照。默认从各行 `metadata` 中按 Target 取 `trust_by_target` 和 `tags_by_target`，缺失状态记 `PENDING`。仅携带经授权的人工用途标签，机器标签按本次规则重算，不把前一版疑点永久累加。只输出至少有一个标签的成员；未命中行仍可通过快照恢复。未采集到的样本没有成员 ID，覆盖缺口保留在 `collection_requests`。
+
+## 业务注入存储，引擎负责版本语义
+
+```python
+class SampleSetStore(Protocol):
+    def save_snapshot(self, snapshot: SampleSnapshot) -> str: ...
+    def load_snapshot(self, snapshot_ref: str) -> SampleSnapshot: ...
+    def publish(self, *, key: str, sets: SampleSetResult) -> str: ...
+    def load_sets(self, ref: str) -> SampleSetResult: ...
+    def query(self, ref: str, *, target: str, any_tags: tuple[str, ...] = (),
+              all_tags: tuple[str, ...] = (), cursor: str | None = None,
+              limit: int = 100) -> SamplePage: ...
+```
+
+- `SampleSnapshot` 是可恢复的数据清单：冻结的 `Dataset`、可选开发分区、标注和可信状态、人工用途标签、来源与隔离键、`ContrastLibrary` 及其版本。也可只存单分区作独立诊断，但不能据此恢复整项搜索。`save_snapshot` 返回该快照的唯一版本标识，各分区视图使用同一版本。实际数据可由业务存为不可变引用，`load_snapshot` 必须能解析出当时内容与顺序；只保存 ID 再读最新行不满足恢复条件。程序和执行环境另见[资产清单](/docs/engine/assets)。
+- 业务实现读写、租户隔离、授权、事务和保留期；包校验版本、覆盖、目标映射和证据一致性。`save_snapshot` 对同一不可变版本幂等，同版异内容拒绝。`publish` 只向已确认快照追加完整集合版本；先暂存成员与索引，核对计数后原子发布。相同键和冻结内容返回同一引用，异内容拒绝。查询看不到写入一半的集合。
+- `load_sets` 读取指定的已提交版本，包括完整成员。`query` 中 `any_tags` 为并集，`all_tags` 为交集，两组非空时同时满足；空条件不限制。按目标内的 `sample_id` 去重，稳定排序并分页，游标绑定版本、目标与过滤条件。`SamplePage` 含 `items` 和 `next_cursor`。授权或版本检查失败不能用空页伪装成零命中。
+- 不把上述协议并入只写的 `PredictionSink`。它负责交付预测，不负责保存原始开发样本或查询标签；公共事件更不能充当成员索引。
+
+## 从优化结果召回到人工标注
+
+接口草案。`SampleSetPlan` 指定已冻结的快照、一个获准的开发分区、诊断策略和可选的已对齐预测来源。这里的 `historical` 是同一训练快照的历史评价报告，外存报告另提供已确认的明细。多来源时用 `reference` 明确哪份报告用于间隔与混淆统计。
+
+```python
+snapshot_ref = store.save_snapshot(snapshot)
+plan = SampleSetPlan(
+    snapshot_ref=snapshot_ref, split="train", policy=diagnostic_policy,
+    sources=(EvidenceSource(report=historical, family_id="teacher-v1"),),
+)
+engine = OptimizationEngine(task_lm=task_lm, reflection_lm=reflection_lm,
+                            sample_store=store)
+result = engine.run(task, sample_plan=plan)
+sets = result.sample_sets
+page = store.query(sets.ref, target="completeness",
+                   any_tags=("SUSPECTED_LABEL", "LOW_MARGIN"), limit=30)
+```
+
+1. `search` 和 `run` 都可传 `sample_plan`。在 `VALIDATING` 按注入的 `sample_store` 读取并核对快照与任务、检查开发分区和来源；缺依赖、混用版本或命中禁用分区在发请求前拒绝。调用纯函数 `diagnose_dataset` 计算一次，**不额外推理，不改变本轮已经冻结的训练成员**。仅有金标时仍能发现同输入异标，未取得的模型信号标为不可用。
+2. 以 `(run_id, "sample_sets")` 的稳定编码为发布键，在 `VALIDATING` 结束前确认写入。存储端只按原键重送同一冻结内容；未确认按 `DELIVERY` 失败，搜索尚未开始。写入前后检查取消，已提交的集合不代表运行成功，业务按已获准的结果清单开放召回。`SearchResult.sample_sets` 返回 `ref` 和摘要，`members=None`；`OptimizationResult.sample_sets` 直接指向同一结果。未请求时为 `None`，已执行但无命中仍给有效引用和零计数。
+3. 独立 `diagnose_dataset` 不读写存储，返回带 `members` 的内存结果，业务可显式 `publish`。要看**本轮新候选**的边界，先在开发集显式 `evaluate`，再以新证据诊断、发布新的集合版本，关联原搜索。不能把历史证据冒充新候选表现，也不能使用 `run` 的测试集明细补齐。
+4. 标注模块拿到成员引用后，按 `snapshot_ref` 调用业务侧授权读取接口，仅展示必要上下文与规则，首次裁决隐藏模型答案。多标签同时命中只创建一项复核任务，保留全部原因；跨页和重复投递按集合版本、样本与目标幂等。业务另查在审状态、既有裁决和冷却期，旧版本不能覆盖新标注。
+
+## 从历史数据开启下一轮
+
+```python
+prior = store.load_sets(previous_result.sample_sets.ref)
+frozen = store.load_snapshot(prior.snapshot_ref)
+checked = prepare_next_snapshot(frozen, prior=prior, decisions=decisions)
+next_ref = store.save_snapshot(checked)
+program = restore_program(selected_asset, definition=definition)
+verify_program(program, asset=selected_asset, profile=profile, cases=fixture_cases)
+next_task = ClassificationTask(
+    program=program, targets=definition.targets, dataset=checked.dataset,
+    contrast_library=checked.contrast_library,
+    evaluation=policy, optimizer=optimizer_config,
+)
+next_search = engine.search(next_task, sample_plan=SampleSetPlan(
+    snapshot_ref=next_ref, split="train", policy=diagnostic_policy, sources=(),
+))
+```
+
+`prepare_next_snapshot` 是包内纯函数。业务传入与原版本对齐的人工裁决 `decisions`，没有则传空序列。首先核对集合与快照引用、分区、成员和裁决版本；随后只让所有必需 Target 均可信且输入充分的开发样本进入训练或对照。未决的 `SUSPECTED_LABEL` 先隔离，整组对照缺项则整组停用；仅有 `LOW_MARGIN` 不会剔除可信行。明确确认无误的保留原标，确认错标的保留修订前后值与理由。复核分区不自动并入训练。按 ID 去重，保留原顺序和验证、测试分区，重新检查分组隔离和非空约束。
+
+没有变化可以复用原快照；有裁决、成员或对照变化则派生**新快照**，业务补样也须另建版本。不得把旧标注下的预测直接当作新版本证据，示例因此不传旧报告。用新标注重新评价，不能把改标造成的增益记为模型修复。
+
+记录来源搜索、选定候选、集合引用、新旧快照和策略版本。加载后重新校验数据、标签语义与程序，找不到原内容或资产不兼容就停止，不回退到最新版本。新搜索分配新 `run_id`，从所选历史程序作为种子重新全验，重置前沿、预算和随机状态。它不是从中断轮次恢复 GEPA，也不同于[只补评某个候选](/docs/engine/result-delivery)。
+
+## 离线实验：多标签去重与版本恢复
+
+以下用合成数据验证集合语义。内存字典只模拟版本读写，不验证数据库事务或权限。
+
+```python
+from copy import deepcopy
+
+snapshots, publications = {}, {}
+
+def commit(table, key, value):
+    if key in table and table[key] != value:
+        raise ValueError("conflicting immutable version")
+    table[key] = deepcopy(value)
+    return key
+
+def recall(ref, *, any_tags=(), all_tags=()):
+    version, entries = publications[ref]
+    return [(sid, snapshots[version][sid]) for sid, tags in sorted(entries.items())
+            if (not any_tags or tags.intersection(any_tags))
+            and tags.issuperset(all_tags)]
+
+rows = {"r1": "B", "r2": "C"}
+commit(snapshots, "v1", rows)
+entries = {"r1": {"SUSPECTED_LABEL", "LOW_MARGIN", "BOUNDARY"},
+           "r2": {"LOW_MARGIN", "BOUNDARY"}}
+ref = commit(publications, "run-1", ("v1", entries))
+assert commit(publications, "run-1", ("v1", entries)) == ref
+rows["r1"] = "C"
+commit(snapshots, "v2", rows)
+assert recall(ref, any_tags=("LOW_MARGIN", "SUSPECTED_LABEL")) == [
+    ("r1", "B"), ("r2", "C")]
+assert recall(ref, all_tags=("LOW_MARGIN", "SUSPECTED_LABEL")) == [("r1", "B")]
+assert snapshots["v2"]["r1"] == "C"
+
+# 假设两条原标都可信，但 r1 的新疑点尚未裁决。只在原训练分区内选择。
+def next_train(ref, train_ids, confirmed):
+    version, memberships = publications[ref]
+    pending = {sid for sid, tags in memberships.items()
+               if "SUSPECTED_LABEL" in tags and sid not in confirmed}
+    return [sid for sid in snapshots[version] if sid in train_ids and sid not in pending]
+
+assert next_train(ref, {"r1", "r2"}, set()) == ["r2"]
+assert next_train(ref, {"r1", "r2"}, {"r1"}) == ["r1", "r2"]
+assert next_train(ref, {"r2"}, {"r1"}) == ["r2"]
+try:
+    commit(publications, "run-1", ("v2", entries))
+except ValueError:
+    pass
+else:
+    raise AssertionError("overwrote historical membership")
+```

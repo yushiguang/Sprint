@@ -40,6 +40,7 @@
     "restoration",
     "prediction-delivery",
     "result-delivery",
+    "sample-sets",
     "---11　Python 包结构、依赖与测试---",
     "package",
     "dependencies",

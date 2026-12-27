@@ -15,6 +15,7 @@ class PredictionInput:
     sample_id: str
     prediction: dspy.Prediction | None
     status: PredictionStatus
+    signals: Mapping[str, TargetSignal] | None = None
 
 evaluator = DatasetEvaluator(targets=(target,), evaluation=policy)
 report = evaluator.evaluate_predictions(
@@ -52,7 +53,7 @@ evaluate_predictions → 对齐并校验历史预测 ─┘
 
 ### 五种状态如何往返
 
-`PredictionInput.from_record(record, targets)` 按 Target 名把 `predicted` 映射回 `prediction_field`，保留 `status`，不拷贝历史得分或调用 ID。外部原始非法值也先由导入方置为 `None`，仅在已知原因时填具体状态。包入口只接收这样的规范记录：
+`PredictionInput.from_record(record, targets)` 按 Target 名把 `predicted` 映射回 `prediction_field`，保留 `status` 和可选的[逐目标信号及其来源配置](/docs/engine/prediction-delivery)，不拷贝历史得分或调用 ID。导入历史表时，完整可比的类别概率和自报置信度分别写入 `signals`；只有预测标签时不推测 Margin。外部原始非法值也先由导入方置为 `None`，仅在已知原因时填具体状态。包入口只接收这样的规范记录：
 
 | 声明状态 | 全部必需标签合法 | 部分合法，其余缺省或 `None` | 无可用预测 |
 | --- | --- | --- | --- |

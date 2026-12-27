@@ -63,11 +63,12 @@ class OptimizerRunner(Protocol):
 接口草案，省略失败与资源清理分支：
 
 ```python
-def run(self, task, *, stop_condition=None, control=None):
+def run(self, task, *, sample_plan=None, stop_condition=None, control=None):
     ctx = self.begin_run(control=control, stop_condition=stop_condition)
     task = self.validate_for_run(task, ctx)  # 固定快照并在搜索前检查 test
+    sets = self.prepare_sample_sets(task, sample_plan, ctx)  # 未请求则返回 None
     ctx.enter_search()
-    search = self.runner.run(task, ctx)
+    search = replace(self.runner.run(task, ctx), sample_sets=sets)
     ctx.seal_search(search)
     ctx.enter_evaluation()
     evaluation = self.evaluate_candidates(search, dataset=task.dataset.test, context=ctx)

@@ -26,6 +26,10 @@ class OptimizationResult:
     search: SearchResult
     evaluation: EvaluationResult
     runtime_statistics: RuntimeStatistics
+
+    @property
+    def sample_sets(self) -> SampleSetResult | None:
+        return self.search.sample_sets
 ```
 
 `run` 只有原版时有一份报告、零份比较，可以成功。`optimizer_best_id`、最高均分和业务准出都不影响是否完整。`runtime_statistics` 已包含搜索和评价，不能再加一遍局部用量。
@@ -36,6 +40,7 @@ class OptimizationResult:
 - **报告**：每个应评 ID 恰好出现一次。核对执行与来源、程序资产、数据快照、分区、测试样本集合、真值、标签、特征、模型配置和评分口径。`valid_count + invalid_count == total_count` 只是必要条件，行数相等不能证明集合相同。
 - **明细**：行键唯一、必需批次已确认，报告统计与明细核对一致。缺失指标按[无定义规则](/docs/engine/evaluation)写 `null`，不能写成 0 或非标准 JSON 数字。
 - **比较**：只生成原版到各非原版的一对一比较。使用同一批样本 ID 对齐，四类计数之和等于应评数；修复数减退化数等于全目标同时答对数的增量。不得用均分差反推逐题变化。
+- **样本集**：请求了 `sample_plan` 时，确认[集合版本](/docs/engine/sample-sets)已提交、可查，快照、诊断策略和来源一致，逐目标标签计数与去重总数可核对。清单保存 `sample_sets.ref` 和摘要，标注模块按引用查成员，不从测试报告反推。
 
 ## 引擎成功和业务保存成功是两件事
 
