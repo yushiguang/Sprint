@@ -13,6 +13,12 @@
     "evaluation",
     "selection",
     "integration",
+    "---06　优化器配置与接入---",
+    "optimizer",
+    "strategy",
+    "reflection",
+    "budget",
+    "compatibility",
     "---扩展讨论---",
     "production"
   ]
