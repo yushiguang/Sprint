@@ -12,12 +12,14 @@ description: 用三条执行路径说明何时算成功、哪些状态由业务�
 | 标识 | 谁创建 | 例子与作用 |
 | --- | --- | --- |
 | `task_id` | 业务，可选 | 一次业务委托；排队、领取、重试和保存都归它管理 |
-| `run_id` | 每次执行一个；业务可预分配，否则包生成 | 一次 `search`、`run` 或独立 `evaluate` 调用，重试换新值 |
+| `run_id` | 每次执行一个；业务可预分配，否则包生成 | 一次搜索、完整运行或独立评价，重试换新值 |
 | `candidate_id` | 搜索结果内分配 | `"0"` 总是该次搜索的种子；跨运行引用用 `(search_run_id, candidate_id)` |
 
 `run` 内部的搜索和逐个评价共用一个 `run_id`，不会为每个候选再启动一次顶层任务。另行评价历史候选才产生新的评价 `run_id`，保留原搜索引用。业务若习惯用 `(task_id, candidate_id)` 存储，必须保证一个任务只对应一次搜索，或补上搜索执行标识。
 
 ## 三条正常路径
+
+`evaluate` 表示独立评价模式，包含执行程序的 `evaluate` 和[回放历史预测](/docs/engine/replay)的 `evaluate_predictions`。两者状态路径一致，预测来源在报告里区分。
 
 ```text
 search    VALIDATING → SEARCHING ─────────────→ SUCCEEDED
@@ -33,7 +35,7 @@ evaluate  VALIDATING ────────────→ EVALUATING → SUCC
 | --- | --- | --- |
 | `VALIDATING` | 固定[数据快照](/docs/engine/data)，按入口检查程序、评价策略和依赖；`run` 在这里检查 `test` | 取消；含搜索的入口可预先请求停止搜索 |
 | `SEARCHING` | 种子全验、搜索、核对错误、提取并校验候选与谱系，封存 `SearchResult` | 封存前可请求停止搜索或取消任务 |
-| `EVALUATING` | 单独调用只评一个程序；`run` 逐个评完全部候选，核对样本覆盖并与原版对齐 | 只接受取消，结束搜索的信号不再生效 |
+| `EVALUATING` | 单独调用只评一个程序或一组历史预测；`run` 逐个评完全部候选，核对样本覆盖并与原版对齐 | 只接受取消，结束搜索的信号不再生效 |
 | `SUCCEEDED` | 返回所选入口承诺的完整结果 | 无；没有新版本或业务准出为零也可以成功 |
 | `FAILED`、`CANCELLED` | 分别抛出执行错误或取消异常，可携带[已完成的部分](/docs/engine/cancellation) | 无；不能原地恢复或改写终态 |
 

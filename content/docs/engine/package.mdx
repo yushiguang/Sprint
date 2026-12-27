@@ -39,7 +39,7 @@ report = evaluator.evaluate(
 | 包顶层 | `ClassificationTarget`、`ClassificationTask`、`Dataset`、`EvaluationPolicy`、`GEPAConfig`、`RuntimeConfig`、`ExecutionControl`、`OptimizationEngine`、`DatasetEvaluator`、`ExecutionFailed`、`ExecutionCancelled` |
 | `program`、`assets` | 标准构建器、输入与程序定义、受控资产的导出、恢复和验证 |
 | `scoring`、`metrics`、`feedback` | 内置策略、扩展协议及传给可信业务函数的上下文 |
-| `events`、`results` | 事件和进度负载、停止快照、搜索与评价结果、运行统计、部分结果、明细交付协议 |
+| `events`、`results` | 事件和进度负载、停止快照、[回放输入 `PredictionInput`](/docs/engine/replay)、搜索与评价结果、运行统计、部分结果、明细交付协议 |
 
 同一类型只定义一次，公开模块可以重新导出，不另建转换对象。用 `__all__` 列明支持的名称，并在文档中列出可供业务实现的协议。下划线目录、原始回调载荷、框架私有方法和诊断探针不属于公共接口。
 
@@ -56,7 +56,7 @@ src/classification_engine/
   _contracts.py                任务、配置与内部执行协议
   _runtime.py                  本次执行的控制、状态、统计与错误
   _evaluation.py               单样本评分、批量评价与原版比较
-  _engine.py                   三条入口的装配与阶段切换
+  _engine.py                   三种执行模式的装配与阶段切换
   _integrations/
     gepa.py                    配置映射、compile、候选提取
     callbacks.py               事件、停止、错误适配
@@ -74,7 +74,7 @@ tests/
 1. 分类计算接收值与策略，返回结果，不反向导入 `_engine`。可以直接使用 `dspy.Example`、`Prediction` 和 `Module`；无需为追求无依赖再复制一套字段模型。
 2. 先定义策略、配置、结果与内部执行协议，再由运行层和接入层使用。内部文件从定义所在模块导入，不从包顶层倒着导入。`events` 如需运行统计，只单向引用 `results`，结果不保存事件流。
 3. `OptimizationEngine` 在入口装配当前任务的上下文、评分器和 Runner。`_integrations` 可以调用注入的评分器与错误登记函数，不导入引擎实例。`DatasetEvaluator` 复用评价执行逻辑，不调用 `search`，也不初始化优化器。
-4. `run` 不嵌套公共 `evaluate`。它把已经建立的运行上下文传给内部评价函数，保留同一个 `run_id` 和唯一终态。独立 `evaluate` 才新建上下文。详见[状态机](/docs/engine/lifecycle)。
+4. `run` 不嵌套公共 `evaluate`。它把已经建立的运行上下文传给内部评价函数，保留同一个 `run_id` 和唯一终态。独立评价的两个方法都新建上下文，其中 `evaluate_predictions` 不绑定 LM。详见[状态机](/docs/engine/lifecycle)。
 
 ## 用一次需求变更检查边界
 

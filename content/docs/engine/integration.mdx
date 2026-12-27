@@ -9,7 +9,7 @@ description: 串起三个执行组件，离线跑通一次带格式错误的 GEP
 | --- | --- | --- |
 | `SampleEvaluator` | 人工样本 + 预测 → `ScoringResult` | 模型请求、反馈检索、全局累计 |
 | `GEPAMetricAdapter` | DSPy 回调 → 标量与目标，或标量与反馈 | 另跑预测、写预测明细、累计混淆矩阵 |
-| `DatasetEvaluator` | 已绑定运行环境的程序 + 有真值的数据集 → 逐条明细和报告 | 提案、搜索和准出筛选 |
+| `DatasetEvaluator` | 程序或[已有预测](/docs/engine/replay) + 有真值的数据集 → 逐条明细和报告 | 提案、搜索和准出筛选 |
 
 ## 统一策略，没有准出配置
 

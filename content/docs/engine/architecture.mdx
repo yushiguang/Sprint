@@ -5,7 +5,7 @@ description: 用一次教师提示词优化说明 Python 包、业务程序、DS
 
 业务程序交给引擎一份带人工标注的数据快照、一个分类程序和一套数学评价规则。只做搜索时，`engine.search` 交还**全部入池候选、可恢复的程序状态和搜索统计**。需要同时评价时，`engine.run` 还会在独立测试集上评价每个程序并与原版比较。业务程序决定哪些版本能用于生产学生模型的训练数据。没有版本合格也是正常结果。
 
-这是技术方案，覆盖 01–11.4 的设计决策，并附一项 SFT 数据生产提议。它不是已发布的 Python 包。标为“接口草案”的代码展示调用关系，省略导入和内部实现；标为“离线实验”的代码可单独运行。库行为以 [DSPy 3.5.1](https://pypi.org/project/dspy/3.5.1/) 和 [GEPA 0.1.4](https://pypi.org/project/gepa/0.1.4/) 为准。算法原理见[学习手册](/docs/optimization/gepa)。
+这是技术方案，覆盖 01–12.3 的设计决策，并附一项 SFT 数据生产提议。它不是已发布的 Python 包。标为“接口草案”的代码展示调用关系，省略导入和内部实现；标为“离线实验”的代码可单独运行。库行为以 [DSPy 3.5.1](https://pypi.org/project/dspy/3.5.1/) 和 [GEPA 0.1.4](https://pypi.org/project/gepa/0.1.4/) 为准。算法原理见[学习手册](/docs/optimization/gepa)。
 
 ## 为什么需要这个包
 
@@ -59,8 +59,6 @@ GEPA 能提出一份更好的指令，却不知道“把不可用的评论选作
 | 预测明细怎样交付，失败时要补写还是补评？ | [10.3 明细与确认](/docs/engine/prediction-delivery) · [10.4 结果与恢复](/docs/engine/result-delivery) |
 | 业务从哪里导入，Python 和框架版本怎么选？ | [11.1 包结构](/docs/engine/package) · [11.2 依赖与兼容范围](/docs/engine/dependencies) |
 | 如何检测评分与搜索行为变化，发布前还要验证什么？ | [11.3 回归测试](/docs/engine/contract-tests) · [11.4 工作流与发布验收](/docs/engine/release-tests) |
+| 首版交付什么，已有金标与历史预测能验证什么？ | [12.1 版本规划](/docs/engine/roadmap) · [12.2 离线评价](/docs/engine/replay) |
+| 真实优化必须跑到哪一步，候选不达标怎么办？ | [12.3 业务实验与首版验收](/docs/engine/pilot) |
 | 无标签数据能否直接交给评价器？ | [扩展提议：批量标注与 SFT](/docs/engine/production) |
-
-## 尚未定稿的章节
-
-第 12 章将讨论版本规划。前文的接口草案说明当前设计依赖的能力，不代表已经发布或承诺交付日期。

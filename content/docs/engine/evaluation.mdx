@@ -3,7 +3,7 @@ title: 5.5　独立评价、报告和原版对比
 description: 按统一分母计算核心指标，逐条保留失败和退化证据，让评价器能够脱离优化运行。
 ---
 
-`DatasetEvaluator` 是独立公共能力。新标注到达、人工改了指令、模型版本更换或需要复核历史候选时，都可以单独执行 `evaluator.evaluate(program=program, dataset=testset)`，不启动 GEPA。评价需要真值；生成学生训练标签是[另一个用例](/docs/engine/production)。
+`DatasetEvaluator` 是独立公共能力。新标注到达、人工改了指令、模型版本更换或需要复核历史候选时，都可以单独执行 `evaluator.evaluate(program=program, dataset=testset)`，不启动 GEPA。已经有同批预测时，用 [`evaluate_predictions`](/docs/engine/replay) 直接复算。两种方式都需要真值；生成学生训练标签是[另一个用例](/docs/engine/production)。
 
 ## 先对齐，再统计
 
@@ -91,6 +91,7 @@ class EvaluationReport:
     run_id: str
     search_run_id: str | None
     candidate_id: str
+    prediction_source: Literal["program", "replay"]
     dataset_version: str | None
     split: str
     total_count: int

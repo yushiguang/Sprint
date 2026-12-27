@@ -77,4 +77,4 @@ def run(self, task, *, stop_condition=None, control=None):
     ))
 ```
 
-上面是外层 `OptimizationEngine.run`。内层 `GEPARunner.run` 只负责配置转换、官方 `compile` 和结果提取，返回公共 `SearchResult`。单独调用 `engine.search` 封存搜索结果后即可返回。两者复用内部 Runner；`run` 不嵌套调用公共 `search`，以免提前写入成功终态。阶段切换时检查错误与取消，见[生命周期](/docs/engine/lifecycle)。三种业务调用方式见[任务与结果](/docs/engine/domain)，Runner 草案见[6.5](/docs/engine/compatibility)。
+上面是外层 `OptimizationEngine.run`。内层 `GEPARunner.run` 只负责配置转换、官方 `compile` 和结果提取，返回公共 `SearchResult`。单独调用 `engine.search` 封存搜索结果后即可返回。两者复用内部 Runner；`run` 不嵌套调用公共 `search`，以免提前写入成功终态。阶段切换时检查错误与取消，见[生命周期](/docs/engine/lifecycle)。三种执行模式见[任务与结果](/docs/engine/domain)，Runner 草案见[6.5](/docs/engine/compatibility)。

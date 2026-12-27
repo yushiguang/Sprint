@@ -97,7 +97,7 @@ assert str(probe.errors[0]) == "feature conversion failed"
 3. 停止器检查错误标志；`compile` 无论返回还是抛出都要核对记录。若工作线程先记录程序故障、外层随后只报“无有效轨迹”，保留首个致命根因和后续框架诊断。独立评价按批复查，封存与终态提交遵守[同一裁决规则](/docs/engine/cancellation)。
 4. 普通 `event_handler` 不承担上述保护。GEPA 的 `notify_callbacks` 会捕获观察者异常并记警告；关键转换错误必须显式登记。必要的明细交付走有确认的独立接口，不能依赖进度事件恰好送达。
 
-接口草案。三个入口都用同一对异常，调用方不需要理解 DSPy 的内部错误类型：
+接口草案。三种执行模式都用同一对异常，调用方不需要理解 DSPy 的内部错误类型：
 
 ```python
 class ExecutionInterrupted(Exception):

@@ -84,19 +84,20 @@ save_search(search, assets)
 
 矩阵见[5.1](/docs/engine/scoring)。若没有非对称代价和额外目标，单 Target 可使用 `EvaluationPolicy()` 加默认逐样本前沿。`frontier_type` 是包拟提供的参数，在 DSPy 调用时映射到 `gepa_kwargs`。示例中的 `definition` 是业务保留的程序构建定义，`save_search` 是业务保存[搜索清单和候选资产](/docs/engine/assets)的函数，不直接序列化 Python 对象。
 
-## 三个入口，两个阶段
+## 三种执行模式，两个阶段
 
 | 调用 | 必需数据 | 交付 |
 | --- | --- | --- |
 | `engine.search(task, stop_condition=should_stop)` | `train`、`validation` | 公共 `SearchResult`，不启动独立评价 |
 | `evaluator.evaluate(program=restored, dataset=testset)` | 一个带真值的评价集 | 单程序 `EvaluationReport` 及逐条明细，不需要优化任务 |
+| `evaluator.evaluate_predictions(dataset=gold_snapshot, predictions=historical_outputs)` | 一份金标快照及按 ID 对齐的历史预测 | 同一评价模式的[离线回放](/docs/engine/replay)，不执行程序或请求模型 |
 | `engine.run(task, stop_condition=should_stop)` | `train`、`validation`、`test` | `OptimizationResult`，含 `search` 和 `evaluation`（各版本报告与原版对比） |
 
 业务可以先保存搜索结果，另行安排评价；需要一站执行则直接选 `run`。**已经执行过 `search` 后不要再调用 `run` 接续**，它会从头搜索。停止函数可省略，作用域仅限搜索；[预算与取消](/docs/engine/budget)说明何时还会产生独立评价费用。
 
 `search.baseline` 指向 `search.candidates[0]`，不是第二份拷贝。业务存储按 `(search.run_id, candidate_id)` 关联，种子只写一次，避免重试覆盖原候选。完整任务通过 `result.search.baseline` 访问同一份原版。独立评价前重新绑定运行环境，不要求业务持久化 Python 进程。
 
-三个入口都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程请求取消。需要实时进度时，业务通过引擎的 `event_handler` 接收并缓存[完整快照](/docs/engine/progress)。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
+上述方法都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程请求取消。需要实时进度时，业务通过 `event_handler` 接收并缓存[完整快照](/docs/engine/progress)。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
 
 ## 不要求整个 Task 可以序列化
 

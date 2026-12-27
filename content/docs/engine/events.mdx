@@ -12,14 +12,14 @@ description: 将调用方需要的事实、最新状态、运行统计和交付�
 | 刚刚发生了什么？ | `event_handler(event)` | `OptimizationEvent` 是一次已观察到的变化，可用于执行时间线 |
 | 现在执行到哪里？ | 同一回调中的 `PROGRESS` 事件 | 引擎推送完整的 `OptimizationProgress` 快照，客户端查询业务缓存 |
 | 请求了多少次、花了多少 Token？ | 快照和结果内的 `RuntimeStatistics` | 按[网关尝试记录](/docs/engine/usage)汇总，附覆盖信息，不按事件条数计费 |
-| 哪些版本可以恢复，哪些报告完整？ | 三个同步入口的返回值或中断异常 | 以已校验的[搜索结果](/docs/engine/compatibility)、[评价报告](/docs/engine/evaluation)和[部分结果](/docs/engine/cancellation)为准 |
+| 哪些版本可以恢复，哪些报告完整？ | 同步调用的返回值或中断异常 | 以已校验的[搜索结果](/docs/engine/compatibility)、[评价报告](/docs/engine/evaluation)和[部分结果](/docs/engine/cancellation)为准 |
 | 如何复查每条预测？ | 评价明细批次 | 受控交付 `PredictionRecord`，不走可丢失的进度通知 |
 
 `event_handler` 可省略。不注册时没有实时进度推送，但统计、停止条件、错误保护和正式结果不受影响。包不提供进度查询、数据库、WebSocket 或日志服务。需要跨进程展示时，由持有本次执行的 Worker 把事件交给业务层。
 
 ## 一个公共事件信封
 
-接口草案。`mode` 表示调用入口，`state` 是产生该事件时的任务状态。下例给出两个有明确类型的负载，完整集合见下表。
+接口草案。`mode` 表示执行模式，[已有预测回放](/docs/engine/replay)同属 `evaluate`。`state` 是产生该事件时的任务状态。下例给出两个有明确类型的负载，完整集合见下表。
 
 ```python
 @dataclass(frozen=True)

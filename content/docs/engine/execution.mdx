@@ -3,7 +3,7 @@ title: 7.2　同步入口、异步调用与业务调度
 description: 同步的 compile 怎样在异步服务里运行？区分等待者、执行线程、DSPy 样本并发和网关限额。
 ---
 
-首版只提供同步的 `engine.search`、`engine.run` 和 `DatasetEvaluator.evaluate`。调用方拿到返回值时，对应工作已完成；需要后台运行的业务负责持有执行句柄。包内没有任务队列，也没有另一套异步搜索循环。
+`engine.search`、`engine.run` 及 `DatasetEvaluator` 的 `evaluate` 和 [`evaluate_predictions`](/docs/engine/replay) 都是同步方法。调用方拿到返回值时，对应工作已完成；需要后台运行的业务负责持有执行句柄。包内没有任务队列，也没有另一套异步搜索循环。
 
 ## 为什么同步入口仍可并发
 
@@ -34,7 +34,7 @@ engine = OptimizationEngine(task_lm=task_lm, reflection_lm=reflection_lm,
 
 ## 运行环境在哪里绑定
 
-每次调用独占运行上下文、控制器和统计对象，按任务独立构建或复制程序。只有搜索才新建优化器，在实际执行线程中进入 `dspy.context(lm=..., adapter=...)`，反思走单独指定的 LM。独立评价的自建线程也显式绑定相应上下文。不要在各 Worker 间轮流调用全局 `dspy.configure`。
+每次调用独占运行上下文、控制器和统计对象。需要推理时按任务独立构建或复制程序，在实际执行线程中进入 `dspy.context(lm=..., adapter=...)`。只有搜索才新建优化器，反思走单独指定的 LM。独立评价的自建线程也显式绑定相应上下文；历史预测回放不绑定模型。不要在各 Worker 间轮流调用全局 `dspy.configure`。
 
 DSPy 3.5.1 的 `dspy/utils/parallelizer.py` 在并行 Worker 内设置并恢复父级 DSPy 覆盖值。这不等于任意线程池都会传播业务自己的上下文，也不保证被引用的客户端被复制。直接把 `run_id`、错误记录和用量接收者绑定到本次执行的适配器；不要从全局“当前任务”推断归属。共享的连接池由创建方关闭。
 
