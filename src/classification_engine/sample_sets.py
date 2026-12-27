@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
@@ -13,6 +12,7 @@ from typing import Any
 import dspy
 
 from ._contracts import ClassificationTarget, Dataset
+from .data import normalize_input_fingerprint
 
 ALLOWED_DIAGNOSTIC_SPLITS: frozenset[str] = frozenset({"train", "development"})
 
@@ -97,19 +97,20 @@ def _example_input_keys(example: dspy.Example) -> tuple[str, ...]:
 def compute_input_fingerprint(example: dspy.Example) -> str | None:
     """Return a deterministic SHA-256 fingerprint for an example's inputs.
 
-    Uses `example.inputs()` when present, or falls back to a verified
-    `metadata["input_fingerprint"]`. Returns `None` if neither is available.
+    Uses shared `data.normalize_input_fingerprint` when `example.inputs()` is
+    present, or falls back to a verified `metadata["input_fingerprint"]`.
+    Returns `None` if neither is available.
     """
     metadata = example.get("metadata") if isinstance(example.get("metadata"), Mapping) else {}
     input_keys = _example_input_keys(example)
     if input_keys:
-        payload: dict[str, Any] = {
-            "inputs": {k: _canonicalize_value(example[k]) for k in input_keys},
-        }
-        if "feature_version" in metadata and metadata["feature_version"] is not None:
-            payload["feature_version"] = _canonicalize_value(metadata["feature_version"])
-        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        raw_fv = metadata.get("feature_version")
+        feature_version = raw_fv if isinstance(raw_fv, str) else None
+        return normalize_input_fingerprint(
+            example,
+            input_fields=input_keys,
+            feature_version=feature_version,
+        )
 
     verified = metadata.get("input_fingerprint")
     if isinstance(verified, str) and verified.strip():
@@ -396,13 +397,19 @@ def prepare_next_snapshot(
     if sample_sets is not None:
         if sample_sets.split not in ALLOWED_DIAGNOSTIC_SPLITS:
             raise ValueError(f"unsupported sample_sets split: {sample_sets.split!r}")
-        if dataset.version is not None and sample_sets.snapshot_ref != dataset.version:
+        if not isinstance(dataset.version, str) or not dataset.version.strip():
+            raise ValueError("dataset.version is required when sample_sets is supplied")
+        if sample_sets.snapshot_ref != dataset.version:
             raise ValueError(
                 f"sample_sets snapshot_ref {sample_sets.snapshot_ref!r} does not match "
                 f"dataset version {dataset.version!r}"
             )
         if sample_sets.members is None:
             raise ValueError("sample_sets.members must be materialized for prepare_next_snapshot")
+        if decisions and sample_sets.split != "train":
+            raise ValueError(
+                f"review decisions require sample_sets.split == 'train', got {sample_sets.split!r}"
+            )
         for member in sample_sets.members:
             key = (member.sample_id, member.target)
             if key in members_by_key:
@@ -442,33 +449,29 @@ def prepare_next_snapshot(
     for dec in decisions:
         if dec.target not in target_map:
             raise ValueError(f"decision target {dec.target!r} not in targets")
-        if (
-            dec.snapshot_ref is not None
-            and dataset.version is not None
-            and dec.snapshot_ref != dataset.version
-        ):
+        if dec.snapshot_ref is not None and dec.snapshot_ref != dataset.version:
             raise ValueError(
                 f"decision snapshot_ref {dec.snapshot_ref!r} does not match "
                 f"dataset version {dataset.version!r}"
             )
-        if (
-            dec.sample_set_ref is not None
-            and sample_sets is not None
-            and sample_sets.ref is not None
-            and dec.sample_set_ref != sample_sets.ref
-        ):
-            raise ValueError(
-                f"decision sample_set_ref {dec.sample_set_ref!r} does not match "
-                f"sample_sets.ref {sample_sets.ref!r}"
-            )
+        if sample_sets is None:
+            if dec.sample_set_ref is not None:
+                raise ValueError("decision specifies sample_set_ref but sample_sets is None")
+        else:
+            if dec.sample_set_ref is not None and dec.sample_set_ref != sample_sets.ref:
+                raise ValueError(
+                    f"decision sample_set_ref {dec.sample_set_ref!r} does not match "
+                    f"sample_sets.ref {sample_sets.ref!r}"
+                )
+            if (dec.sample_id, dec.target) not in members_by_key:
+                raise ValueError(
+                    f"decision for {(dec.sample_id, dec.target)!r} does not belong to supplied sample_sets"
+                )
         if dec.sample_id in heldout_ids:
             raise ValueError(
                 f"cannot apply review decision to held-out sample {dec.sample_id!r}"
             )
         if dec.sample_id not in train_by_id:
-            # If sample_sets was on development split, development samples do not merge into train.
-            if sample_sets is not None and sample_sets.split == "development":
-                continue
             raise ValueError(f"decision sample_id {dec.sample_id!r} not found in train split")
         key = (dec.sample_id, dec.target)
         if key in decision_map:

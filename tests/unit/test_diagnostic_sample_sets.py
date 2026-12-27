@@ -355,3 +355,71 @@ def test_prepare_next_snapshot_multi_target_and_validation_checks() -> None:
     leaked_ds = Dataset(train=[r2], validation=[leaked_val], version="v1", group_by=("collection_id",))
     with pytest.raises(ValueError, match="leaks across splits"):
         prepare_next_snapshot(leaked_ds, (TARGET, TARGET_2), None, (), version="v1")
+
+
+def test_prepare_next_snapshot_normalized_input_leak_rejected() -> None:
+    """train 'same' vs validation ' same ' must be caught via shared data.normalize_input_fingerprint."""
+    train_ex = _ex("r1", review="same", synopsis="ctx", label="A", trust={"completeness": "TRUSTED"})
+    val_ex = _ex("v1", review=" same ", synopsis="ctx\r\n", label="A", trust={"completeness": "TRUSTED"})
+    dataset = Dataset(train=[train_ex], validation=[val_ex], version="v1")
+    with pytest.raises(ValueError, match="duplicate input across splits"):
+        prepare_next_snapshot(dataset, (TARGET,), None, (), version="v1")
+
+
+def test_prepare_next_snapshot_requires_decision_membership_in_supplied_train_set() -> None:
+    """Empty or unrelated sample_sets must reject decisions not belonging to that frozen train set."""
+    r1 = _ex("r1", review="rev-1", label="B", trust={"completeness": "TRUSTED"})
+    r2 = _ex("r2", review="rev-2", label="C", trust={"completeness": "TRUSTED"})
+    val = _ex("v1", review="val-1", label="A", trust={"completeness": "TRUSTED"})
+    dataset = Dataset(train=[r1, r2], validation=[val], version="v1")
+
+    empty_sets = _sample_sets((), snapshot_ref="v1", split="train", ref="ss-empty")
+    relabel_r1 = ReviewDecision(
+        sample_id="r1",
+        target="completeness",
+        outcome=ReviewOutcome.RELABEL,
+        new_label="C",
+    )
+    with pytest.raises(ValueError, match="does not belong to supplied sample_sets"):
+        prepare_next_snapshot(dataset, (TARGET,), empty_sets, (relabel_r1,), version="v2")
+
+    # Membership for r2 only -> decision targeting r1 must be rejected.
+    r2_only_sets = _sample_sets(
+        (
+            SampleMembership(
+                sample_id="r2",
+                target="completeness",
+                trust=TrustStatus.TRUSTED,
+                tags=frozenset({"LOW_MARGIN"}),
+                reasons=(),
+            ),
+        ),
+        snapshot_ref="v1",
+        split="train",
+        ref="ss-r2",
+    )
+    with pytest.raises(ValueError, match="does not belong to supplied sample_sets"):
+        prepare_next_snapshot(dataset, (TARGET,), r2_only_sets, (relabel_r1,), version="v2")
+
+    # Development split sample_sets cannot authorize train relabels.
+    dev_sets = _sample_sets(
+        (
+            SampleMembership(
+                sample_id="r1",
+                target="completeness",
+                trust=TrustStatus.TRUSTED,
+                tags=frozenset({"SUSPECTED_LABEL"}),
+                reasons=(),
+            ),
+        ),
+        snapshot_ref="v1",
+        split="development",
+        ref="ss-dev",
+    )
+    with pytest.raises(ValueError, match="sample_sets.split == 'train'"):
+        prepare_next_snapshot(dataset, (TARGET,), dev_sets, (relabel_r1,), version="v2")
+
+    # Unversioned dataset rejected when sample_sets is supplied.
+    unversioned = Dataset(train=[r1, r2], validation=[val], version=None)
+    with pytest.raises(ValueError, match="dataset.version is required"):
+        prepare_next_snapshot(unversioned, (TARGET,), r2_only_sets, (), version="v2")

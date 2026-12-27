@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from math import exp, isfinite
-from typing import Any, Protocol
+from typing import Any
 
 import dspy
 
+from . import metrics as _metrics
 from ._contracts import ClassificationTarget, EvaluationDataset
+from .data import ContrastLibrary
+from .metrics import EvaluationAccumulator, EvaluationReport, EvaluationStatistics
 from .results import PredictionRecord, PredictionStatus, TargetSignal
 from .sample_sets import (
     ALLOWED_DIAGNOSTIC_SPLITS,
@@ -26,30 +30,6 @@ from .sample_sets import (
     _validate_trust,
     compute_input_fingerprint,
 )
-
-
-class EvaluationReportLike(Protocol):
-    run_id: str
-    candidate_id: str
-    dataset_version: str | None
-    split: str
-    total_count: int
-    valid_count: int
-    invalid_count: int
-    targets: Mapping[str, Any]
-    records: tuple[PredictionRecord, ...] | None
-
-
-class ContrastGroupLike(Protocol):
-    group_id: str
-    target: str
-    examples: Sequence[dspy.Example]
-    tags: Sequence[str]
-
-
-class ContrastLibraryLike(Protocol):
-    groups: Sequence[ContrastGroupLike]
-    version: str | None
 
 
 class ReviewReason(StrEnum):
@@ -206,15 +186,17 @@ class DiagnosticPolicy:
 
 @dataclass(frozen=True)
 class EvidenceSource:
-    report: Any
+    report: EvaluationReport
     family_id: str
     records: Sequence[PredictionRecord] | None = None
     seen_sample_ids: frozenset[str] = field(default_factory=frozenset)
     source_ref: str | None = None
 
     def __post_init__(self) -> None:
-        if self.report is None:
-            raise ValueError("report is required")
+        if not isinstance(self.report, EvaluationReport):
+            raise TypeError(
+                f"report must be an EvaluationReport, got {type(self.report).__name__}"
+            )
         _require_nonblank(self.family_id, "family_id")
         if self.source_ref is not None:
             _require_nonblank(self.source_ref, "source_ref")
@@ -334,6 +316,95 @@ def _validate_policy_against_targets(
             raise ValueError(f"max_confidence references unknown target {target_name!r}")
 
 
+def _opt_float_close(a: float | None, b: float | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+
+
+def _verify_report_summary(
+    report: EvaluationReport,
+    recomputed: EvaluationStatistics,
+    report_key: tuple[str, str],
+) -> None:
+    if (
+        report.total_count != recomputed.total_count
+        or report.valid_count != recomputed.valid_count
+        or report.invalid_count != recomputed.invalid_count
+    ):
+        raise ValueError(
+            f"report {report_key!r} counts ({report.total_count}, {report.valid_count}, "
+            f"{report.invalid_count}) do not match records ({recomputed.total_count}, "
+            f"{recomputed.valid_count}, {recomputed.invalid_count})"
+        )
+    if not _opt_float_close(report.valid_output_rate, recomputed.valid_output_rate):
+        raise ValueError(f"report {report_key!r} valid_output_rate does not match records")
+    if not _opt_float_close(report.mean_score, recomputed.mean_score):
+        raise ValueError(f"report {report_key!r} mean_score does not match records")
+    if not _opt_float_close(report.exact_match_accuracy, recomputed.exact_match_accuracy):
+        raise ValueError(f"report {report_key!r} exact_match_accuracy does not match records")
+
+    for t_name, expected_tm in recomputed.targets.items():
+        actual_tm = report.targets[t_name]
+        expected_labels = set(expected_tm.label_metrics.keys())
+        if set(actual_tm.invalid_by_gold.keys()) != expected_labels:
+            raise ValueError(
+                f"report {report_key!r} target {t_name!r} invalid_by_gold keys mismatch"
+            )
+        if set(actual_tm.confusion_matrix.keys()) != expected_labels:
+            raise ValueError(
+                f"report {report_key!r} target {t_name!r} confusion_matrix rows mismatch"
+            )
+        for gold_lbl in expected_labels:
+            if actual_tm.invalid_by_gold[gold_lbl] != expected_tm.invalid_by_gold[gold_lbl]:
+                raise ValueError(
+                    f"report {report_key!r} target {t_name!r} invalid_by_gold[{gold_lbl!r}] "
+                    f"does not match records"
+                )
+            if set(actual_tm.confusion_matrix[gold_lbl].keys()) != expected_labels:
+                raise ValueError(
+                    f"report {report_key!r} target {t_name!r} confusion_matrix[{gold_lbl!r}] "
+                    f"keys mismatch"
+                )
+            for pred_lbl in expected_labels:
+                if (
+                    actual_tm.confusion_matrix[gold_lbl][pred_lbl]
+                    != expected_tm.confusion_matrix[gold_lbl][pred_lbl]
+                ):
+                    raise ValueError(
+                        f"report {report_key!r} target {t_name!r} "
+                        f"confusion_matrix[{gold_lbl!r}][{pred_lbl!r}] does not match records"
+                    )
+        if not _opt_float_close(actual_tm.accuracy, expected_tm.accuracy):
+            raise ValueError(
+                f"report {report_key!r} target {t_name!r} accuracy does not match records"
+            )
+        if not _opt_float_close(actual_tm.mean_score, expected_tm.mean_score):
+            raise ValueError(
+                f"report {report_key!r} target {t_name!r} mean_score does not match records"
+            )
+        if not _opt_float_close(actual_tm.macro_f1, expected_tm.macro_f1):
+            raise ValueError(
+                f"report {report_key!r} target {t_name!r} macro_f1 does not match records"
+            )
+        for lbl, expected_lm in expected_tm.label_metrics.items():
+            actual_lm = actual_tm.label_metrics[lbl]
+            if (
+                actual_lm.support != expected_lm.support
+                or actual_lm.predicted_count != expected_lm.predicted_count
+                or actual_lm.tp != expected_lm.tp
+                or actual_lm.fp != expected_lm.fp
+                or actual_lm.fn != expected_lm.fn
+                or not _opt_float_close(actual_lm.precision, expected_lm.precision)
+                or not _opt_float_close(actual_lm.recall, expected_lm.recall)
+                or not _opt_float_close(actual_lm.f1, expected_lm.f1)
+            ):
+                raise ValueError(
+                    f"report {report_key!r} target {t_name!r} label {lbl!r} metrics "
+                    f"do not match records"
+                )
+
+
 def _align_sources(
     dataset: EvaluationDataset,
     examples_by_id: Mapping[str, dspy.Example],
@@ -346,37 +417,43 @@ def _align_sources(
 
     for source in sources:
         report = source.report
-        run_id = _require_nonblank(getattr(report, "run_id", None), "report.run_id")
-        candidate_id = _require_nonblank(getattr(report, "candidate_id", None), "report.candidate_id")
+        run_id = _require_nonblank(report.run_id, "report.run_id")
+        candidate_id = _require_nonblank(report.candidate_id, "report.candidate_id")
         report_key = (run_id, candidate_id)
         if report_key in seen_report_keys:
             raise ValueError(f"duplicate evidence report: {report_key!r}")
         seen_report_keys.add(report_key)
 
-        if getattr(report, "dataset_version", None) != dataset.version:
+        if report.dataset_version != dataset.version:
             raise ValueError(
-                f"report {report_key!r} dataset_version {getattr(report, 'dataset_version', None)!r} "
+                f"report {report_key!r} dataset_version {report.dataset_version!r} "
                 f"does not match dataset version {dataset.version!r}"
             )
-        if getattr(report, "split", None) != dataset.split:
+        if report.split != dataset.split:
             raise ValueError(
-                f"report {report_key!r} split {getattr(report, 'split', None)!r} "
+                f"report {report_key!r} split {report.split!r} "
                 f"does not match dataset split {dataset.split!r}"
             )
-        if getattr(report, "total_count", None) != expected_count:
+        if report.total_count != expected_count:
             raise ValueError(
-                f"report {report_key!r} total_count {getattr(report, 'total_count', None)!r} "
+                f"report {report_key!r} total_count {report.total_count!r} "
                 f"does not match dataset size {expected_count}"
             )
 
-        report_targets = getattr(report, "targets", None)
+        report_targets = report.targets
         if not isinstance(report_targets, Mapping):
             raise TypeError(f"report {report_key!r} missing targets mapping")
         for target in targets:
             if target.name not in report_targets:
                 raise ValueError(f"report {report_key!r} missing required target {target.name!r}")
+            report_labels = set(report_targets[target.name].label_metrics.keys())
+            if report_labels != set(target.labels):
+                raise ValueError(
+                    f"report {report_key!r} target {target.name!r} labels {sorted(report_labels)} "
+                    f"do not match expected {sorted(target.labels)}"
+                )
 
-        report_records = getattr(report, "records", None)
+        report_records = report.records
         if source.records is not None:
             records = tuple(source.records)
             if report_records is not None and tuple(report_records) != records:
@@ -395,8 +472,28 @@ def _align_sources(
                 f"report {report_key!r} has {len(records)} records, expected {expected_count}"
             )
 
+        expected_digest = getattr(report, "records_digest", None)
+        if expected_digest is not None:
+            digest_fn = getattr(_metrics, "records_digest", None)
+            if not callable(digest_fn):
+                raise ValueError(
+                    f"report {report_key!r} specifies records_digest but "
+                    f"metrics.records_digest is unavailable"
+                )
+            actual_digest = digest_fn(records)
+            if actual_digest != expected_digest:
+                raise ValueError(
+                    f"report {report_key!r} records_digest mismatch: "
+                    f"expected {expected_digest!r}, got {actual_digest!r}"
+                )
+
+        synthetic_targets = tuple(
+            ClassificationTarget(name=t_name, labels=tuple(tm.label_metrics.keys()))
+            for t_name, tm in report_targets.items()
+        )
+        accumulator = EvaluationAccumulator(synthetic_targets)
+
         records_by_id: dict[str, PredictionRecord] = {}
-        valid_count = 0
         for rec in records:
             if rec.candidate_id != candidate_id:
                 raise ValueError(
@@ -432,19 +529,10 @@ def _align_sources(
                             f"{pred_label!r} for target {target.name!r}"
                         )
 
-            if rec.status == PredictionStatus.VALID:
-                valid_count += 1
+            accumulator.add(rec)
             records_by_id[rec.sample_id] = rec
 
-        invalid_count = expected_count - valid_count
-        if valid_count != getattr(report, "valid_count", None) or invalid_count != getattr(
-            report, "invalid_count", None
-        ):
-            raise ValueError(
-                f"report {report_key!r} valid/invalid counts "
-                f"({getattr(report, 'valid_count', None)}, {getattr(report, 'invalid_count', None)}) "
-                f"do not match records ({valid_count}, {invalid_count})"
-            )
+        _verify_report_summary(report, accumulator.finalize(), report_key)
 
         aligned.append(
             _AlignedSource(
@@ -489,10 +577,14 @@ def diagnose_dataset(
     targets: Sequence[ClassificationTarget],
     policy: DiagnosticPolicy,
     sources: Sequence[EvidenceSource] = (),
-    contrast_library: Any = None,
+    contrast_library: ContrastLibrary | None = None,
     reference: tuple[str, str] | None = None,
 ) -> DiagnosticReport:
     """Run pure offline diagnostics on a versioned development/train dataset."""
+    if contrast_library is not None and not isinstance(contrast_library, ContrastLibrary):
+        raise TypeError(
+            f"contrast_library must be a ContrastLibrary or None, got {type(contrast_library).__name__}"
+        )
     if dataset.split not in ALLOWED_DIAGNOSTIC_SPLITS:
         raise ValueError(
             f"diagnose_dataset only accepts {sorted(ALLOWED_DIAGNOSTIC_SPLITS)} splits, "

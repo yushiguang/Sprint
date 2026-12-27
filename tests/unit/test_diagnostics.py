@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import random
-from dataclasses import dataclass
 from math import isclose, log
 from typing import Any
 
 import dspy
 import pytest
 
+from classification_engine import metrics as metrics_mod
 from classification_engine._contracts import ClassificationTarget, EvaluationDataset
+from classification_engine.data import ContrastGroup, ContrastLibrary
 from classification_engine.diagnostics import (
     CollectionRequestKind,
     DiagnosticPolicy,
@@ -20,36 +23,14 @@ from classification_engine.diagnostics import (
     compute_margin_from_probabilities,
     diagnose_dataset,
 )
-from classification_engine.results import PredictionRecord, PredictionStatus, TargetSignal
+from classification_engine.metrics import EvaluationAccumulator, EvaluationReport
+from classification_engine.results import (
+    PredictionRecord,
+    PredictionStatus,
+    RuntimeStatistics,
+    TargetSignal,
+)
 from classification_engine.sample_sets import TrustStatus
-
-
-@dataclass(frozen=True)
-class FakeReport:
-    run_id: str
-    candidate_id: str
-    dataset_version: str | None
-    split: str
-    total_count: int
-    valid_count: int
-    invalid_count: int
-    targets: dict[str, Any]
-    records: tuple[PredictionRecord, ...] | None
-
-
-@dataclass(frozen=True)
-class FakeContrastGroup:
-    group_id: str
-    target: str
-    examples: list[dspy.Example]
-    tags: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class FakeContrastLibrary:
-    groups: list[FakeContrastGroup]
-    version: str | None = "contrast-v1"
-
 
 TARGET = ClassificationTarget(name="completeness", labels=("A", "B", "C"))
 
@@ -90,6 +71,7 @@ def _rec(
     status: PredictionStatus = PredictionStatus.VALID,
     signals: dict[str, TargetSignal] | None = None,
 ) -> PredictionRecord:
+    is_valid = status == PredictionStatus.VALID
     return PredictionRecord(
         candidate_id=candidate_id,
         sample_id=sample_id,
@@ -97,8 +79,10 @@ def _rec(
         gold=gold,
         predicted=predicted,
         status=status,
-        score=1.0 if status == PredictionStatus.VALID and gold == predicted else 0.0,
-        target_scores={k: (1.0 if predicted.get(k) == v else 0.0) for k, v in gold.items()},
+        score=1.0 if (is_valid and gold == predicted) else 0.0,
+        target_scores={
+            k: (1.0 if (is_valid and predicted.get(k) == v) else 0.0) for k, v in gold.items()
+        },
         signals=signals,
     )
 
@@ -110,19 +94,28 @@ def _report(
     *,
     dataset_version: str | None = "v1",
     split: str = "development",
-    targets: tuple[str, ...] = ("completeness",),
+    targets: tuple[ClassificationTarget, ...] = (TARGET,),
     external: bool = False,
-) -> FakeReport:
-    valid_count = sum(1 for r in records if r.status == PredictionStatus.VALID)
-    return FakeReport(
+) -> EvaluationReport:
+    acc = EvaluationAccumulator(targets)
+    acc.update(records)
+    stats = acc.finalize(records=None if external else tuple(records))
+    return EvaluationReport(
         run_id=run_id,
+        search_run_id=None,
         candidate_id=candidate_id,
+        prediction_source="program",
         dataset_version=dataset_version,
         split=split,
-        total_count=len(records),
-        valid_count=valid_count,
-        invalid_count=len(records) - valid_count,
-        targets={t: {} for t in targets},
+        total_count=stats.total_count,
+        valid_count=stats.valid_count,
+        invalid_count=stats.invalid_count,
+        valid_output_rate=stats.valid_output_rate,
+        mean_score=stats.mean_score,
+        exact_match_accuracy=stats.exact_match_accuracy,
+        targets=stats.targets,
+        custom_metrics={},
+        runtime_statistics=RuntimeStatistics(),
         records=None if external else tuple(records),
     )
 
@@ -141,7 +134,6 @@ def test_margin_helpers_match_documented_offline_experiment() -> None:
     gap, top2 = prob_res
     assert isclose(gap, 0.04, abs_tol=1e-9)
     assert top2 == ("A", "B")
-    # Unnormalized probabilities rejected
     assert compute_margin_from_probabilities({"A": 0.5, "B": 0.2, "C": 0.1}, labels) is None
 
 
@@ -164,11 +156,11 @@ def test_policy_validation() -> None:
         DiagnosticPolicy(version="p1", max_margin={("completeness", "prof"): 1.5})
 
 
-def test_gold_only_conflict_support_and_unavailable_checks() -> None:
+def test_gold_only_conflict_uses_shared_normalization_and_reports_unavailable() -> None:
     dataset = EvaluationDataset(
         examples=(
             _ex("s1", review="same", synopsis="one", label="B"),
-            _ex("s2", review="same", synopsis="one", label="C"),
+            _ex("s2", review=" same ", synopsis="one\r\n", label="C"),
             _ex("s3", review="same", synopsis="two", label="C"),
         ),
         split="development",
@@ -195,7 +187,6 @@ def test_gold_only_conflict_support_and_unavailable_checks() -> None:
     assert any("confusion_analysis" in msg for msg in report.unavailable_checks)
     assert any("contrast_gaps" in msg for msg in report.unavailable_checks)
 
-    # Support gap emitted, contrast gap NOT emitted as 0 because contrast_library is None.
     kinds = [req.kind for req in report.collection_requests]
     assert kinds == [CollectionRequestKind.SUPPORT_GAP]
     assert report.collection_requests[0].suggested_count == 2
@@ -218,7 +209,6 @@ def test_missing_inputs_not_grouped_and_verified_fingerprint_works() -> None:
     )
     report = diagnose_dataset(dataset=dataset, targets=(TARGET,), policy=DiagnosticPolicy("p1"))
 
-    # m1 and m2 have no inputs/fingerprint so they must NOT be grouped into a conflict.
     assert {item.sample_id for item in report.review_items} == {"f1", "f2"}
     assert report.sample_sets.coverage[("completeness", "same_input_conflict")] == (2, 2)
     assert any("same_input_conflict" in msg for msg in report.unavailable_checks)
@@ -242,7 +232,7 @@ def test_rejects_blind_and_heldout_splits_and_bad_versions() -> None:
         )
 
 
-def test_source_alignment_rejections() -> None:
+def test_source_alignment_and_summary_recomputation_rejections() -> None:
     dataset = EvaluationDataset(
         examples=(_ex("s1", label="A"), _ex("s2", label="B")),
         split="development",
@@ -252,6 +242,10 @@ def test_source_alignment_rejections() -> None:
     r1 = _rec("c1", "s1", {"completeness": "A"}, {"completeness": "A"})
     r2 = _rec("c1", "s2", {"completeness": "B"}, {"completeness": "B"})
     good = _report("run1", "c1", [r1, r2])
+
+    # Non-EvaluationReport rejected
+    with pytest.raises(TypeError, match="EvaluationReport"):
+        EvidenceSource(report=object(), family_id="f1")  # type: ignore[arg-type]
 
     # Duplicate report
     with pytest.raises(ValueError, match="duplicate evidence report"):
@@ -278,11 +272,25 @@ def test_source_alignment_rejections() -> None:
     with pytest.raises(ValueError, match="records=None"):
         diagnose_dataset(dataset, (TARGET,), policy, sources=(EvidenceSource(ext, "f1"),))
 
+    # External records with tampered predictions failing core summary recomputation
+    tampered_r2 = _rec("c1", "s2", {"completeness": "B"}, {"completeness": "C"})
+    with pytest.raises(ValueError, match="mean_score|exact_match_accuracy|confusion_matrix"):
+        diagnose_dataset(
+            dataset,
+            (TARGET,),
+            policy,
+            sources=(EvidenceSource(ext, "f1", records=[r1, tampered_r2]),),
+        )
+
     # Mixed candidate_id
     mixed = _rec("c2", "s2", {"completeness": "B"}, {"completeness": "B"})
-    bad_cand = _report("run1", "c1", [r1, mixed])
     with pytest.raises(ValueError, match="candidate_id"):
-        diagnose_dataset(dataset, (TARGET,), policy, sources=(EvidenceSource(bad_cand, "f1"),))
+        diagnose_dataset(
+            dataset,
+            (TARGET,),
+            policy,
+            sources=(EvidenceSource(ext, "f1", records=[r1, mixed]),),
+        )
 
     # Gold mismatch
     bad_gold = _rec("c1", "s2", {"completeness": "C"}, {"completeness": "B"})
@@ -291,10 +299,14 @@ def test_source_alignment_rejections() -> None:
         diagnose_dataset(dataset, (TARGET,), policy, sources=(EvidenceSource(bad_gold_rep, "f1"),))
 
     # Multi-source without reference
-    good2 = _report("run2", "c2", [
-        _rec("c2", "s1", {"completeness": "A"}, {"completeness": "A"}),
-        _rec("c2", "s2", {"completeness": "B"}, {"completeness": "B"}),
-    ])
+    good2 = _report(
+        "run2",
+        "c2",
+        [
+            _rec("c2", "s1", {"completeness": "A"}, {"completeness": "A"}),
+            _rec("c2", "s2", {"completeness": "B"}, {"completeness": "B"}),
+        ],
+    )
     with pytest.raises(ValueError, match="reference"):
         diagnose_dataset(
             dataset,
@@ -304,13 +316,65 @@ def test_source_alignment_rejections() -> None:
         )
 
 
+def test_external_records_digest_rejects_swapped_records_across_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even when two runs have identical aggregate counts, records_digest rejects swapped records."""
+    dataset = EvaluationDataset(
+        examples=(
+            _ex("s1", review="r1", synopsis="x", label="A"),
+            _ex("s2", review="r2", synopsis="y", label="A"),
+        ),
+        split="development",
+        version="v1",
+    )
+    # Run A gets s1 right and s2 wrong (A->B); Run B gets s1 wrong (A->B) and s2 right.
+    # Both have identical aggregate accuracy, confusion_matrix, mean_score, valid_count!
+    run_a_recs = [
+        _rec("c1", "s1", {"completeness": "A"}, {"completeness": "A"}),
+        _rec("c1", "s2", {"completeness": "A"}, {"completeness": "B"}),
+    ]
+    run_b_recs = [
+        _rec("c1", "s1", {"completeness": "A"}, {"completeness": "B"}),
+        _rec("c1", "s2", {"completeness": "A"}, {"completeness": "A"}),
+    ]
+
+    def fake_digest(recs: tuple[PredictionRecord, ...]) -> str:
+        payload = [
+            (r.candidate_id, r.sample_id, dict(r.gold), dict(r.predicted), r.status.value)
+            for r in recs
+        ]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    monkeypatch.setattr(metrics_mod, "records_digest", fake_digest, raising=False)
+
+    class DigestedReport(EvaluationReport):
+        pass
+
+    base = _report("run-a", "c1", run_a_recs, external=True)
+    digested = DigestedReport(**{f.name: getattr(base, f.name) for f in base.__dataclass_fields__.values()})
+    object.__setattr__(digested, "records_digest", fake_digest(tuple(run_a_recs)))
+
+    # Matching records succeed
+    ok = diagnose_dataset(
+        dataset,
+        (TARGET,),
+        DiagnosticPolicy("p1"),
+        sources=(EvidenceSource(digested, "f1", records=run_a_recs),),
+    )
+    assert [i.sample_id for i in ok.review_items] == ["s2"]
+
+    # Swapped records from run-b are rejected by records_digest
+    with pytest.raises(ValueError, match="records_digest mismatch"):
+        diagnose_dataset(
+            dataset,
+            (TARGET,),
+            DiagnosticPolicy("p1"),
+            sources=(EvidenceSource(digested, "f1", records=run_b_recs),),
+        )
+
+
 def test_family_voting_ranking_truncation_and_output_issues() -> None:
-    # s1: CONFLICT (same input as s2, different gold)
-    # s2: CONFLICT
-    # s3: CONSISTENT_DISAGREEMENT across 2 families (f1, f2 both predict C, gold B)
-    # s4: DISAGREEMENT (same family f1 repeated twice, f2 invalid/abstains -> only 1 family!)
-    # s5: DISAGREEMENT (f1 has internal conflict B & C; f2 predicts C)
-    # s6: clean agreement
     dataset = EvaluationDataset(
         examples=(
             _ex("s1", review="dup", synopsis="syn", label="B"),
@@ -354,7 +418,11 @@ def test_family_voting_ranking_truncation_and_output_issues() -> None:
         _rec("c3", "s6", {"completeness": "A"}, {"completeness": "A"}),
     ]
     sources = (
-        EvidenceSource(_report("r1", "c1", recs_f1_a), family_id="fam-a", seen_sample_ids=frozenset({"s3"})),
+        EvidenceSource(
+            _report("r1", "c1", recs_f1_a),
+            family_id="fam-a",
+            seen_sample_ids=frozenset({"s3"}),
+        ),
         EvidenceSource(_report("r1", "c2", recs_f1_b), family_id="fam-a"),
         EvidenceSource(_report("r2", "c3", recs_f2), family_id="fam-b"),
     )
@@ -367,20 +435,16 @@ def test_family_voting_ranking_truncation_and_output_issues() -> None:
         reference=("r1", "c1"),
     )
 
-    # Pre-truncation counts: 2 priority-1 (s1, s2), 1 priority-2 (s3), 2 priority-3 (s4, s5)
     assert report.review_counts_by_priority == {1: 2, 2: 1, 3: 2}
-    # Truncated to review_limit=3 -> s1, s2, s3
     assert [item.sample_id for item in report.review_items] == ["s1", "s2", "s3"]
     assert report.review_items[2].priority == 2
     assert report.review_items[2].supporting_family_count == 2
     assert any(v.seen_in_training for v in report.review_items[2].source_votes)
 
-    # Output issues captures s4 FORMAT_ERROR from fam-b
     assert len(report.output_issues) == 1
     assert report.output_issues[0].status == PredictionStatus.FORMAT_ERROR
     assert report.output_issues[0].sample_ids == ("s4",)
 
-    # Sample sets are NOT truncated by review_limit: all 5 flagged samples present
     assert report.sample_sets.counts == {
         ("completeness", "DISAGREEMENT"): 2,
         ("completeness", "SUSPECTED_LABEL"): 3,
@@ -450,7 +514,6 @@ def test_low_margin_low_confidence_and_boundary_recall() -> None:
         version="v1",
     )
     records = [
-        # s1: low margin (0.04) AND low confidence (0.51)
         _rec(
             "c1",
             "s1",
@@ -464,7 +527,6 @@ def test_low_margin_low_confidence_and_boundary_recall() -> None:
                 )
             },
         ),
-        # s2: far margin (0.26), low confidence (0.51) -> low_confidence_only
         _rec(
             "c1",
             "s2",
@@ -478,7 +540,6 @@ def test_low_margin_low_confidence_and_boundary_recall() -> None:
                 )
             },
         ),
-        # s3: profile mismatch -> unavailable
         _rec(
             "c1",
             "s3",
@@ -492,7 +553,6 @@ def test_low_margin_low_confidence_and_boundary_recall() -> None:
                 )
             },
         ),
-        # s4: invalid prediction -> excluded from signals
         _rec(
             "c1",
             "s4",
@@ -520,7 +580,6 @@ def test_low_margin_low_confidence_and_boundary_recall() -> None:
         sources=(EvidenceSource(_report("r1", "c1", records), "f1"),),
     )
 
-    # Low margin / low confidence never trigger SUSPECTED_LABEL or review_items
     assert report.review_items == ()
     assert report.signal_coverage == {
         ("completeness", "low_confidence"): (2, 2),
@@ -536,7 +595,9 @@ def test_low_margin_low_confidence_and_boundary_recall() -> None:
     assert members["s2"].tags == frozenset({"LOW_CONFIDENCE"})
     assert "s3" not in members and "s4" not in members
 
-    boundary_reqs = [r for r in report.collection_requests if r.kind == CollectionRequestKind.BOUNDARY_RECALL]
+    boundary_reqs = [
+        r for r in report.collection_requests if r.kind == CollectionRequestKind.BOUNDARY_RECALL
+    ]
     assert len(boundary_reqs) == 2
     lm_req = next(r for r in boundary_reqs if r.evidence["signal"] == "low_margin")
     lc_req = next(r for r in boundary_reqs if r.evidence["signal"] == "low_confidence_only")
@@ -545,7 +606,7 @@ def test_low_margin_low_confidence_and_boundary_recall() -> None:
     assert lc_req.sample_ids == ("s2",)
 
 
-def test_contrast_gaps_dedupe_untrusted_and_empty_vs_missing_library() -> None:
+def test_contrast_gaps_with_real_contrast_library_and_type_check() -> None:
     dataset = EvaluationDataset(examples=(_ex("s1", label="B"),), split="train", version="v1")
     policy = DiagnosticPolicy(
         version="p1",
@@ -555,9 +616,13 @@ def test_contrast_gaps_dedupe_untrusted_and_empty_vs_missing_library() -> None:
         },
     )
 
-    # Confirmed empty library -> reports missing 2 groups
+    # Non-ContrastLibrary rejected
+    with pytest.raises(TypeError, match="ContrastLibrary"):
+        diagnose_dataset(dataset, (TARGET,), policy, contrast_library=object())  # type: ignore[arg-type]
+
+    # Confirmed empty real ContrastLibrary -> reports missing 2 groups
     empty_rep = diagnose_dataset(
-        dataset, (TARGET,), policy, contrast_library=FakeContrastLibrary(groups=[], version="cl-0")
+        dataset, (TARGET,), policy, contrast_library=ContrastLibrary(groups=[], version="cl-0")
     )
     assert len(empty_rep.collection_requests) == 1
     req = empty_rep.collection_requests[0]
@@ -566,33 +631,41 @@ def test_contrast_gaps_dedupe_untrusted_and_empty_vs_missing_library() -> None:
     assert req.unit == "groups"
     assert req.action == "Keep review fixed; vary candidate books."
 
-    # Duplicate group g1 counted once; g2 incomplete (only B); g3 has untrusted C -> missing 1 group
-    g1 = FakeContrastGroup(
+    # Real ContrastGroup instances with source="train" / "derived" / "synthetic"
+    g1 = ContrastGroup(
         group_id="g1",
         target="completeness",
-        examples=[_ex("c1", label="B"), _ex("c2", label="C")],
+        examples=[_ex("s1", label="B"), _ex("c2", label="C")],
+        source="derived",
+        explanation="one book vs two books",
         tags=("唯一指代",),
     )
-    g2 = FakeContrastGroup(
+    g2 = ContrastGroup(
         group_id="g2",
         target="completeness",
         examples=[_ex("c3", label="B")],
+        source="synthetic",
         tags=("唯一指代",),
     )
-    g3 = FakeContrastGroup(
+    g3 = ContrastGroup(
         group_id="g3",
         target="completeness",
         examples=[
             _ex("c4", label="B"),
-            _ex("c5", label="C", metadata={"trust_by_target": {"completeness": TrustStatus.SUSPECT}}),
+            _ex(
+                "c5",
+                label="C",
+                metadata={"trust_by_target": {"completeness": TrustStatus.SUSPECT}},
+            ),
         ],
+        source="train",
         tags=("唯一指代",),
     )
     partial_rep = diagnose_dataset(
         dataset,
         (TARGET,),
         policy,
-        contrast_library=FakeContrastLibrary(groups=[g1, g1, g2, g3], version="cl-1"),
+        contrast_library=ContrastLibrary(groups=(g1, g1, g2, g3), version="cl-1"),
     )
     assert len(partial_rep.collection_requests) == 1
     assert partial_rep.collection_requests[0].suggested_count == 1
@@ -626,7 +699,6 @@ def test_empty_result_and_manual_vs_machine_tags() -> None:
     assert report.review_items == ()
     assert report.output_issues == ()
     assert report.collection_requests == ()
-    # Stale SUSPECTED_LABEL in metadata is NOT carried forward; HARD manual tag IS preserved.
     assert report.sample_sets.members is not None
     assert len(report.sample_sets.members) == 1
     assert report.sample_sets.members[0].tags == frozenset({"HARD"})
