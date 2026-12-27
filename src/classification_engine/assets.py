@@ -876,8 +876,14 @@ def restore_program(
                 raise AssetCompatibilityError(
                     f"factory_id mismatch: asset={factory_id!r}, definition={definition.factory_id!r}"
                 )
+            def_kwargs = validate_safe_config(definition.factory_kwargs, context="definition.factory_kwargs")
+            asset_kwargs = validate_safe_config(factory_kwargs, context="asset.contract.factory_kwargs")
+            if def_kwargs != asset_kwargs:
+                raise AssetCompatibilityError(
+                    f"factory_kwargs mismatch: asset={asset_kwargs!r}, definition={def_kwargs!r}"
+                )
             factory_id = definition.factory_id
-            factory_kwargs = dict(definition.factory_kwargs)
+            factory_kwargs = def_kwargs
         if not factory_id:
             raise AssetCompatibilityError("custom_factory asset is missing factory_id")
         factory = _lookup_factory(factory_id, factories)

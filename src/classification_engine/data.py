@@ -874,12 +874,20 @@ def validate_evaluation_dataset(
 
     forbid_ids = set(forbidden_sample_ids)
     forbid_fps = set(forbidden_fingerprints)
-    forbid_groups = {k: set(v) for k, v in (forbidden_groups or {}).items()}
+    forbid_groups: dict[str, set[str]] = {}
+    for raw_key, raw_vals in (forbidden_groups or {}).items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise DatasetValidationError(
+                f"forbidden_groups key must be a nonblank string, got {raw_key!r}"
+            )
+        forbid_groups[raw_key] = {str(v).strip() for v in raw_vals}
+
+    required_group_keys = tuple(dict.fromkeys((*group_by, *forbid_groups.keys())))
 
     seen_ids: set[str] = set()
     split_ids: list[str] = []
     split_fps: set[str] = set()
-    split_groups: dict[str, set[str]] = {k: set() for k in group_by}
+    split_groups: dict[str, set[str]] = {k: set() for k in required_group_keys}
     fp_to_gold: dict[str, list[tuple[str, dict[str, str]]]] = defaultdict(list)
     has_entity_ids = False
 
@@ -920,7 +928,7 @@ def validate_evaluation_dataset(
         if entity_ids:
             has_entity_ids = True
 
-        for key in group_by:
+        for key in required_group_keys:
             gval = _extract_group_value(ex, key, split=dataset.split, index=idx, required=True)
             assert gval is not None
             if gval in forbid_groups.get(key, set()):
@@ -936,7 +944,7 @@ def validate_evaluation_dataset(
         dataset.split,
         dataset.examples,
         validated_targets,
-        group_by,
+        required_group_keys,
         frozen_groups,
         expected_input_fields,
     )
@@ -946,7 +954,7 @@ def validate_evaluation_dataset(
         validated_targets,
         fp_to_gold,
         has_entity_ids,
-        group_by,
+        required_group_keys,
     )
     return DatasetValidationReport(
         warnings=tuple(warnings),

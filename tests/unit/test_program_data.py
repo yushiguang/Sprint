@@ -378,3 +378,46 @@ def test_validate_evaluation_dataset_and_manifest_isolation() -> None:
             (_target(),),
             forbidden_fingerprints=train_report.input_fingerprints_by_split["train"],
         )
+
+
+def test_validate_evaluation_dataset_enforces_forbidden_groups_without_dataset_group_by() -> None:
+    target = _target()
+
+    # Forbidden group value must be rejected even when EvaluationDataset.group_by is empty
+    overlapping = EvaluationDataset(
+        (_ex("e1", "Unique test text.", "", "A", entity_ids={"book": "shared"}),),
+        split="test",
+        group_by=(),
+    )
+    with pytest.raises(DatasetValidationError, match="isolation key 'book'='shared' overlaps"):
+        validate_evaluation_dataset(
+            overlapping,
+            (target,),
+            forbidden_groups={"book": {"shared"}},
+        )
+
+    # Missing manifest key must be rejected rather than bypassed
+    missing_key = EvaluationDataset(
+        (_ex("e2", "Another unique test text.", "", "B"),),
+        split="test",
+        group_by=(),
+    )
+    with pytest.raises(DatasetValidationError, match="missing required group_by isolation key 'book'"):
+        validate_evaluation_dataset(
+            missing_key,
+            (target,),
+            forbidden_groups={"book": {"shared"}},
+        )
+
+    # Distinct manifest key value passes and records group coverage
+    isolated = EvaluationDataset(
+        (_ex("e3", "Disjoint test text.", "", "C", entity_ids={"book": "distinct"}),),
+        split="test",
+        group_by=(),
+    )
+    report = validate_evaluation_dataset(
+        isolated,
+        (target,),
+        forbidden_groups={"book": {"shared"}},
+    )
+    assert report.group_values_by_split["test"]["book"] == frozenset({"distinct"})

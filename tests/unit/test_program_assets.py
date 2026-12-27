@@ -286,6 +286,49 @@ def test_custom_module_factory_registry_swapped_fields_and_information_isolation
     assert report.structure_verified is True and report.rendering_verified is True
 
 
+def test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory() -> None:
+    target = _target()
+
+    class BehavioralTwoStep(TwoStep):
+        def __init__(self, *, mode: str = "strict") -> None:
+            super().__init__(temperature=0.0)
+            self.mode = mode
+
+    orig_def = ProgramDefinition(
+        definition_id="behav-v1",
+        feature_version="review-fields-v2",
+        label_versions={target.name: "meaning-v1"},
+        targets=(target,),
+        factory_id="behav_two_step",
+        factory_kwargs={"mode": "strict"},
+    )
+    asset = export_program(
+        BehavioralTwoStep(mode="strict"),
+        program_id="prog-behav-1",
+        definition=orig_def,
+    )
+
+    conflicting_def = ProgramDefinition(
+        definition_id="behav-v1",
+        feature_version="review-fields-v2",
+        label_versions={target.name: "meaning-v1"},
+        targets=(target,),
+        factory_id="behav_two_step",
+        factory_kwargs={"mode": "lenient"},
+    )
+
+    invocations = 0
+
+    def tracked_factory(**kwargs):
+        nonlocal invocations
+        invocations += 1
+        return BehavioralTwoStep(**kwargs)
+
+    with pytest.raises(AssetCompatibilityError, match="factory_kwargs mismatch"):
+        restore_program(asset, definition=conflicting_def, factories={"behav_two_step": tracked_factory})
+    assert invocations == 0
+
+
 def test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials() -> None:
     p = dspy.Predict("review -> label")
     asset = export_program(p, program_id="prog-safe-0")
