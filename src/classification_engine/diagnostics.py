@@ -472,15 +472,11 @@ def _align_sources(
                 f"report {report_key!r} has {len(records)} records, expected {expected_count}"
             )
 
-        expected_digest = getattr(report, "records_digest", None)
+        expected_digest = report.records_digest
+        if report_records is None and not expected_digest:
+            raise ValueError(f"external report {report_key!r} requires records_digest")
         if expected_digest is not None:
-            digest_fn = getattr(_metrics, "records_digest", None)
-            if not callable(digest_fn):
-                raise ValueError(
-                    f"report {report_key!r} specifies records_digest but "
-                    f"metrics.records_digest is unavailable"
-                )
-            actual_digest = digest_fn(records)
+            actual_digest = _metrics.records_digest(records)
             if actual_digest != expected_digest:
                 raise ValueError(
                     f"report {report_key!r} records_digest mismatch: "

@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import random
+from dataclasses import replace
 from math import isclose, log
 from typing import Any
 
@@ -117,6 +116,7 @@ def _report(
         custom_metrics={},
         runtime_statistics=RuntimeStatistics(),
         records=None if external else tuple(records),
+        records_digest=metrics_mod.records_digest(records) if external else None,
     )
 
 
@@ -274,7 +274,7 @@ def test_source_alignment_and_summary_recomputation_rejections() -> None:
 
     # External records with tampered predictions failing core summary recomputation
     tampered_r2 = _rec("c1", "s2", {"completeness": "B"}, {"completeness": "C"})
-    with pytest.raises(ValueError, match="mean_score|exact_match_accuracy|confusion_matrix"):
+    with pytest.raises(ValueError, match="records_digest mismatch"):
         diagnose_dataset(
             dataset,
             (TARGET,),
@@ -284,7 +284,7 @@ def test_source_alignment_and_summary_recomputation_rejections() -> None:
 
     # Mixed candidate_id
     mixed = _rec("c2", "s2", {"completeness": "B"}, {"completeness": "B"})
-    with pytest.raises(ValueError, match="candidate_id"):
+    with pytest.raises(ValueError, match="records_digest mismatch"):
         diagnose_dataset(
             dataset,
             (TARGET,),
@@ -316,9 +316,7 @@ def test_source_alignment_and_summary_recomputation_rejections() -> None:
         )
 
 
-def test_external_records_digest_rejects_swapped_records_across_runs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_external_records_digest_rejects_swapped_records_across_runs() -> None:
     """Even when two runs have identical aggregate counts, records_digest rejects swapped records."""
     dataset = EvaluationDataset(
         examples=(
@@ -339,21 +337,12 @@ def test_external_records_digest_rejects_swapped_records_across_runs(
         _rec("c1", "s2", {"completeness": "A"}, {"completeness": "A"}),
     ]
 
-    def fake_digest(recs: tuple[PredictionRecord, ...]) -> str:
-        payload = [
-            (r.candidate_id, r.sample_id, dict(r.gold), dict(r.predicted), r.status.value)
-            for r in recs
-        ]
-        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-
-    monkeypatch.setattr(metrics_mod, "records_digest", fake_digest, raising=False)
-
-    class DigestedReport(EvaluationReport):
-        pass
-
-    base = _report("run-a", "c1", run_a_recs, external=True)
-    digested = DigestedReport(**{f.name: getattr(base, f.name) for f in base.__dataclass_fields__.values()})
-    object.__setattr__(digested, "records_digest", fake_digest(tuple(run_a_recs)))
+    digested = _report("run-a", "c1", run_a_recs, external=True)
+    with pytest.raises(ValueError, match="requires records_digest"):
+        diagnose_dataset(
+            dataset, (TARGET,), DiagnosticPolicy("p1"),
+            sources=(EvidenceSource(replace(digested, records_digest=None), "f1", records=run_b_recs),),
+        )
 
     # Matching records succeed
     ok = diagnose_dataset(
