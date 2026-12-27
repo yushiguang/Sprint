@@ -1,0 +1,117 @@
+---
+title: 10.3　预测明细、批次确认和幂等重送
+description: 把大批评价记录交给业务存储，区分写入后丢失确认、写入失败和需要重新推理的情况。
+---
+
+一批 100 条书评已经写进业务库，但 Worker 没等到确认。此时重新跑 100 次模型既增加费用，也可能得到另一批预测。需要重送的是**已经算好的同一批记录**。这与[允许丢失的进度事件](/docs/engine/event-delivery)不同：必需明细未确认，报告不能完成。
+
+## 先选交付方式
+
+| 用法 | 调用方拿到什么 | 内存与故障边界 |
+| --- | --- | --- |
+| 小规模，未传 `prediction_sink` | `EvaluationReport.records` 为有序记录元组 | 全部明细留在结果里，业务负责保存；进程丢失前未保存就没有持久化保证 |
+| 传入 `prediction_sink` | 报告中 `records=None`，按 `(run_id, candidate_id)` 去业务存储读取 | 每批确认后释放该批明细；任一批最终未确认，不返回该程序的完整报告 |
+
+两者都计算相同的[指标和原版比较](/docs/engine/evaluation)，不允许切成仅统计成功行。`records=None` 表示已另行交付，不是零条预测。`search` 不产生独立评价明细。大任务在启动前估算候选数与测试集大小，不能等内存耗尽再偷偷切换方式。
+
+接口草案。业务在创建 `OptimizationEngine` 或 `DatasetEvaluator` 时注入接收端，作用域是独立评价，和 `event_handler` 分开：
+
+```python
+@dataclass(frozen=True)
+class PredictionRecord:
+    candidate_id: str
+    sample_id: str
+    entity_ids: Mapping[str, str]
+    gold: Mapping[str, str]
+    predicted: Mapping[str, str | None]
+    status: PredictionStatus
+    score: float
+    target_scores: Mapping[str, float]
+    call_ids: tuple[str, ...]
+    rationale: str | None = None
+    confidence: float | None = None
+
+@dataclass(frozen=True)
+class PredictionBatch:
+    run_id: str
+    search_run_id: str | None
+    candidate_id: str
+    dataset_version: str | None
+    split: str
+    batch_index: int
+    records: tuple[PredictionRecord, ...]
+
+class PredictionSink(Protocol):
+    def write(self, batch: PredictionBatch) -> None: ...
+```
+
+`write` 正常返回即业务确认按约定保存成功，失败抛出异常；不是“刚放入一个可能丢失的内存队列”。业务接收端自行设置写入超时和有限重试，主控在锁外同步等待，不要求样本线程逐行写库。接收端确认期间会产生背压，不能无限缓存未确认的批次。多个执行共享接收端时按执行隔离，接收端须线程安全。
+
+### 一行是什么
+
+一条样本只产生一行，`gold`、`predicted` 和 `target_scores` 以 Target 名称为键。预测仅存可确认的合法标签，缺失或非法位置记 `None`，保留具体状态。多目标只要有一项必需输出失败，整行按[无效规则](/docs/engine/aggregation)计分；局部合法标签只供诊断。请求失败导致没跑完的行不能伪造为 `FORMAT_ERROR`。
+
+`call_ids` 关联本次正式预测可确认的调用，重试费用仍按[尝试账本](/docs/engine/usage)核算。辅助字段按授权留存，缺失不补造。默认不复制输入原文、原始响应、原生推理、凭据或完整异常。实体标识、真值、标签、短依据和调用关联均属于受控明细，不进进度缓存。
+
+## 确认单位和冲突规则
+
+1. 按冻结的测试集顺序分批。每个候选从 `batch_index=0` 开始；最后一批可以不足整批。样本并发完成后，先按 `sample_id` 检查并恢复批内顺序，不依赖线程返回顺序。一个批次不混合多个候选。
+2. 批次键为 `(run_id, candidate_id, batch_index)`，行键为 `(run_id, candidate_id, sample_id)`。这里用**本次评价**的 `run_id`，不是来源 `search_run_id`。同一执行固定分区、批次划分和序列化格式。嵌套数据冻结，重送时不得改写时间、调用 ID 或重算分数。
+3. 业务原子写入批次标记和全部记录，或使用能提供等价保证的提交清单。相同批次、相同内容再次提交直接确认；同键不同内容，或两个不同批次占用同一行，拒绝并排查。禁止用新结果覆盖旧结果。
+4. 主控只把首次确认的唯一行计入正式覆盖和[进度](/docs/engine/progress)。重送只发生在 `write` 内部，不重复调用模型、评分器或指标累加器。接收端无法确认时，执行报 `DELIVERY`，已写但未确认的行可能仍在业务库，按未完成处理。
+
+## 离线实验：提交成功，确认在返回前丢失
+
+下面用不可变元组模拟单 Target 明细，只保留样本 ID、状态和标签。字典模拟串行事务；生产存储还要验证并发和事务回滚。第二行是无效预测，也必须交付。
+
+```python
+batches, rows = {}, {}
+calls = []
+
+def infer():
+    calls.extend(["r1", "r2"])
+    return (("r1", "VALID", "A"), ("r2", "INVALID_LABEL", None))
+
+def commit(key, batch, lose_ack=False):
+    run, candidate, _ = key
+    if key in batches:
+        if batches[key] != batch:
+            raise ValueError("conflicting replay")
+        return
+    pending = {(run, candidate, row[0]): row for row in batch}
+    if not batch or len(pending) != len(batch) or rows.keys() & pending.keys():
+        raise ValueError("invalid row ownership")
+    rows.update(pending)
+    batches[key] = batch
+    if lose_ack:
+        raise TimeoutError("reply lost after commit")
+
+key = ("eval-1", "1", 0)
+payload = infer()
+try:
+    commit(key, payload, lose_ack=True)
+except TimeoutError:
+    commit(key, payload)
+
+assert calls == ["r1", "r2"] and len(rows) == 2 and len(batches) == 1
+assert rows["eval-1", "1", "r2"][1] == "INVALID_LABEL"
+for bad_key, bad_rows in [
+    (key, (("r1", "VALID", "B"),)),
+    (("eval-1", "1", 1), (("r3", "VALID", "B"), payload[0])),
+]:
+    try:
+        commit(bad_key, bad_rows)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("conflict accepted")
+assert len(rows) == 2 and len(batches) == 1
+```
+
+实验里有两次正常的批次提交尝试，但只执行两条样本，最终也只保存两行。若 Worker 已崩溃、未保存原批次，不能再声称能原样重送。先核对已提交记录，缺少完整报告时按[中断恢复规则](/docs/engine/result-delivery)处理。
+
+## 为什么批量交付后还需要内存
+
+例如 50 个程序各评 10,000 条，业务最终保存 50 万行。先评原版，按样本位置保留原版是否正确、分数和比较所需字段。之后逐个评价候选，逐批更新混淆矩阵、得分与修复、退化计数，完成一个候选就释放其临时明细。不必把 50 万条短依据都留在内存。
+
+批量写入只限制待交付明细的规模，不意味着额外内存为常数。覆盖检查、原版对齐和某些自定义指标仍需要逐样本信息。若某个指标必须一次读取全部记录，就在启动前明确内存要求，或交由业务基于已保存的完整明细离线计算，不能用分批指标的简单平均代替全量指标。

@@ -29,7 +29,7 @@ DatasetEvaluator             BatchLabeler（拟议）
 
 ### 离线实验：保存状态，重建教师
 
-以下模拟业务已选好教师后的步骤。使用与[接入实验](/docs/engine/integration)相同的版本，`DummyLM` 只验证数据通路。
+以下用不含运行连接或真实样本的合成程序演示原生文件接口，`DummyLM` 只验证数据通路。正式交付使用[第十章的受控资产格式](/docs/engine/assets)，另做[跨进程恢复验证](/docs/engine/restoration)。
 
 ```python
 from pathlib import Path

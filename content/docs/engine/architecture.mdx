@@ -5,7 +5,7 @@ description: 用一次教师提示词优化说明 Python 包、业务程序、DS
 
 业务程序交给引擎一份带人工标注的数据快照、一个分类程序和一套数学评价规则。只做搜索时，`engine.search` 交还**全部入池候选、可恢复的程序状态和搜索统计**。需要同时评价时，`engine.run` 还会在独立测试集上评价每个程序并与原版比较。业务程序决定哪些版本能用于生产学生模型的训练数据。没有版本合格也是正常结果。
 
-这是技术方案，覆盖 01–09.4 的设计决策，并附一项 SFT 数据生产提议。它不是已发布的 Python 包。标为“接口草案”的代码展示调用关系，省略导入和内部实现；标为“离线实验”的代码可单独运行。库行为以 [DSPy 3.5.1](https://pypi.org/project/dspy/3.5.1/) 和 [GEPA 0.1.4](https://pypi.org/project/gepa/0.1.4/) 为准。算法原理见[学习手册](/docs/optimization/gepa)。
+这是技术方案，覆盖 01–10.4 的设计决策，并附一项 SFT 数据生产提议。它不是已发布的 Python 包。标为“接口草案”的代码展示调用关系，省略导入和内部实现；标为“离线实验”的代码可单独运行。库行为以 [DSPy 3.5.1](https://pypi.org/project/dspy/3.5.1/) 和 [GEPA 0.1.4](https://pypi.org/project/gepa/0.1.4/) 为准。算法原理见[学习手册](/docs/optimization/gepa)。
 
 ## 为什么需要这个包
 
@@ -55,8 +55,10 @@ GEPA 能提出一份更好的指令，却不知道“把不可用的评论选作
 | 怎样管住并发和费用，哪些操作会省掉或增加请求？ | [8.3 限流与额度](/docs/engine/limits) · [8.4 缓存与采样](/docs/engine/cache) · [8.5 重试与回退](/docs/engine/retries) |
 | 哪些事件值得交给业务，怎样区分跳过、拒绝和接受？ | [9.1 事件协议](/docs/engine/events) · [9.2 搜索回调](/docs/engine/observers) |
 | 引擎怎样推送进度，业务如何缓存并处理乱序？ | [9.3 快照推送与业务查询](/docs/engine/progress) · [9.4 投递与日志](/docs/engine/event-delivery) |
+| 一段指令够不够，换进程后怎样确认还是同一个程序？ | [10.1 候选资产](/docs/engine/assets) · [10.2 恢复验证](/docs/engine/restoration) |
+| 预测明细怎样交付，失败时要补写还是补评？ | [10.3 明细与确认](/docs/engine/prediction-delivery) · [10.4 结果与恢复](/docs/engine/result-delivery) |
 | 无标签数据能否直接交给评价器？ | [扩展提议：批量标注与 SFT](/docs/engine/production) |
 
 ## 尚未定稿的章节
 
-后续依次讨论 10 候选状态恢复和结果交付，11 包结构、依赖与测试，12 版本规划。后文提及这些接口时只说明当前设计依赖的最小能力，不代表其余参数已确定。
+后续依次讨论 11 包结构、依赖与测试，12 版本规划。后文提及这些接口时只说明当前设计依赖的最小能力，不代表其余参数已确定。

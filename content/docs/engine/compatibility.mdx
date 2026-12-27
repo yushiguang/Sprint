@@ -123,7 +123,7 @@ def extract_candidates(details, validation):
 | `discovery_eval_counts` | 在计入该次全验前记录的预算位置，不是完成该候选后的累计量 |
 | `total_metric_calls`、`num_full_val_evals`、`seed` | 搜索结束时核对预算、全验次数和种子；不包含独立评价 |
 
-`details.to_dict()["candidates"]` 对普通组件只提取指令映射。业务应从 `candidate.program` 导出参数状态，并另存结构、字段、依赖与模型配置版本。恢复示例见[教师程序复用](/docs/engine/production)。不要把运行连接、凭据或带敏感材料的整个任务对象写入候选。
+`details.to_dict()["candidates"]` 对普通组件只提取指令映射。业务应从 `candidate.program` 导出[候选参数](/docs/engine/assets)，并另存结构、字段、依赖与模型配置版本。恢复示例见[跨进程恢复](/docs/engine/restoration)。不要把运行连接、凭据或带敏感材料的整个任务对象写入候选。
 
 ## 事件不能只按名字映射
 

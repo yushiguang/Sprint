@@ -102,6 +102,7 @@ class EvaluationReport:
     targets: Mapping[str, TargetMetrics]
     custom_metrics: Mapping[str, float | None]
     runtime_statistics: RuntimeStatistics
+    records: tuple[PredictionRecord, ...] | None
 ```
 
 `run_id` 标识本次评价执行。`run` 内部评价时 `search_run_id` 与它相同；独立评价历史候选时可传 `candidate_ref=(search.run_id, candidate.candidate_id)` 保留来源。直接评价没有搜索来源的程序时，`search_run_id=None`，`candidate_id="0"` 只在本次调用内有效。详见[执行标识](/docs/engine/lifecycle)。[运行统计](/docs/engine/usage)只包含这次评价此程序的耗时与用量，不混入搜索费用。
@@ -118,4 +119,4 @@ class EvaluationReport:
 
 净改善 30 条不代表只变了 30 条。`EvaluationComparison` 保留原版与候选 ID、指标差值（新减旧）、四类计数。任一侧指标未定义则差值也未定义。另记 Score 变化：两者都错也可能从高损失改成低损失。首版不做所有版本的两两比较。
 
-逐样本记录另带候选 ID、样本 ID、实体 ID、真值和预测映射、总分及分目标得分、状态、可选短依据和置信度、调用关联 ID。批量交给业务侧存储，不要求报告持有全量原文。有效与无效预测之和应等于应评数；服务中断造成未执行的行要明确报告未完成，不能删行后出一份看似正常的完成报告。
+逐样本记录另带候选 ID、样本 ID、实体 ID、真值和预测映射、总分及分目标得分、状态、可选短依据和置信度、调用关联 ID。默认由 `records` 返回，配置[批次接收端](/docs/engine/prediction-delivery)时由业务确认保存，`records=None`。两种方式都不要求报告持有全量原文。有效与无效预测之和应等于应评数；服务中断造成未执行的行要明确报告未完成，不能删行后出一份看似正常的完成报告。

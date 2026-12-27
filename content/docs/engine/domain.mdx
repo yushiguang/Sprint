@@ -75,11 +75,14 @@ task = ClassificationTask(
 engine = OptimizationEngine(task_lm=task_lm, reflection_lm=reflection_lm,
                             event_handler=on_event)
 search = engine.search(task)
-for candidate in search.candidates:
-    save_candidate(candidate)
+assets = tuple(
+    export_candidate(candidate, search_run_id=search.run_id, definition=definition)
+    for candidate in search.candidates
+)
+save_search(search, assets)
 ```
 
-矩阵见[5.1](/docs/engine/scoring)。若没有非对称代价和额外目标，单 Target 可使用 `EvaluationPolicy()` 加默认逐样本前沿。`frontier_type` 是包拟提供的参数，在 DSPy 调用时映射到 `gepa_kwargs`。
+矩阵见[5.1](/docs/engine/scoring)。若没有非对称代价和额外目标，单 Target 可使用 `EvaluationPolicy()` 加默认逐样本前沿。`frontier_type` 是包拟提供的参数，在 DSPy 调用时映射到 `gepa_kwargs`。示例中的 `definition` 是业务保留的程序构建定义，`save_search` 是业务保存[搜索清单和候选资产](/docs/engine/assets)的函数，不直接序列化 Python 对象。
 
 ## 三个入口，两个阶段
 
@@ -106,4 +109,4 @@ for candidate in search.candidates:
 | 完整运行结束 | `OptimizationResult` 组合搜索结果和独立评价结果，按 ID 比较修复与退化 |
 | 再使用 | `SearchCandidate` 的核心资产是可恢复的程序状态，另存候选 ID、父代、指令预览、程序版本、数据与评价策略版本。事件日志不能代替该资产 |
 
-需要重放时，还要知道派生特征、模型版本、解码参数、Adapter、依赖版本、种子与数据顺序。随机种子控制抽样，不保证远端生成逐字一致。具体恢复示例见[教师程序复用](/docs/engine/production)。
+需要重放时，还要知道派生特征、模型版本、解码参数、Adapter、依赖版本、种子与数据顺序。随机种子控制抽样，不保证远端生成逐字一致。具体示例见[跨进程恢复](/docs/engine/restoration)和[结果交付](/docs/engine/result-delivery)。
