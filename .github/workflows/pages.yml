@@ -2,9 +2,10 @@ name: Handbook Pages
 
 on:
   pull_request:
-    branches: [master]
+    paths: ['apps/docs/**', '.github/workflows/pages.yml']
   push:
     branches: [master]
+    paths: ['apps/docs/**', '.github/workflows/pages.yml']
   workflow_dispatch:
 
 permissions:
@@ -13,6 +14,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/docs
     env:
       NEXT_PUBLIC_BASE_PATH: /Sprint
       NEXT_TELEMETRY_DISABLED: 1
@@ -24,6 +28,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: apps/docs/package-lock.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
@@ -31,7 +36,7 @@ jobs:
       - uses: actions/upload-pages-artifact@v5.0.1
         if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
         with:
-          path: out
+          path: apps/docs/out
 
   deploy:
     if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'

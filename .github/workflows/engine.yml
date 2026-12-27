@@ -2,9 +2,10 @@ name: Classification Engine
 
 on:
   pull_request:
-    branches: [master]
+    paths: ['packages/engine/**', '.github/workflows/engine.yml']
   push:
     branches: [master]
+    paths: ['packages/engine/**', '.github/workflows/engine.yml']
   workflow_dispatch:
 
 permissions:
@@ -13,6 +14,9 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/engine
     env:
       HF_HUB_OFFLINE: "1"
       LITELLM_LOCAL_MODEL_COST_MAP: "True"
@@ -23,6 +27,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+          cache-dependency-glob: packages/engine/uv.lock
           python-version: "3.12"
       - name: Sync locked environment
         run: uv sync --locked
