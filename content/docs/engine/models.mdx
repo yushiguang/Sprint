@@ -1,0 +1,109 @@
+---
+title: 8.1　注入任务模型与反思模型
+description: 把两个自定义后端接进一次真实的 GEPA 搜索，检查请求、响应、模型角色和运行环境的边界。
+---
+
+判断“还是原来那本好”属于哪一类，是任务模型的工作。读完错例提出“先确认短评是否自足”，是反思模型的工作。即使二者使用同一个模型版本，也应该能分别回答：谁看到了人工标签、谁花了多少 Token、哪一侧的故障中断了搜索？
+
+## 复用 DSPy 的请求和响应
+
+[业务入口](/docs/engine/domain)仍然接收 `task_lm` 和 `reflection_lm`。它们是可供 DSPy 调用的 LM，不是两个返回业务标签的函数。首版生产接入使用 `dspy.LM(engine=...)`，自定义后端实现同步的 `complete(Request) -> Response`。这里的 `engine=` 是 DSPy 的模型后端参数，与负责整次任务的 `OptimizationEngine` 不同。
+
+```text
+分类程序 → Predict → 任务 Adapter → task_lm ──────────┐
+                                                      ├→ 各自绑定的后端 → 业务网关
+GEPA → InstructionProposer → 提案 Adapter → reflection_lm ┘
+```
+
+| 边界 | 传什么 | 不做什么 |
+| --- | --- | --- |
+| DSPy Adapter → LM | `dspy.lm15.Request`，含 `model`、`system`、`messages`、`config` 等 | 不把整个 Example 或人工真值当作任务输入 |
+| 后端 → 网关 | 按供应商协议映射请求，保留消息次序、图片等类型、结构化输出和解码要求；运行信息走旁路 | 不重新拼一份业务提示词，不把运行 ID 写进正文 |
+| 网关 → 后端 | `dspy.lm15.Response`，含助手消息、模型、结束原因、`Usage`、可选 ID 和概率 | 不在网关判定 A/B/C 是否正确，不用空标签代替服务异常 |
+| Adapter → 程序 | 按 Signature 解析为 `Prediction`，由程序检查必需字段 | 不把 `Usage`、原生推理正文或调用凭据声明为分类输出 |
+
+网关对返回消息做最小化投影：保留需要解析的可见答案、允许的诊断和计数，不复制供应商原始响应、推理正文、摘要正文到业务日志或反思材料。显式短 `rationale` 仍是可见输出。`Response.id` 可为空，不能用它代替调用前生成的关联 ID。详细字段见[用量与对账](/docs/engine/usage)。
+
+## 一份模板，每次执行独立绑定
+
+业务负责创建连接、选择路由、读取凭据并提供限流与重试。包的接入层负责把本次执行的身份、控制信号和观测函数绑定到后端。接口草案：
+
+```python
+def bind_lm(template, context, *, phase, role, candidate_id=None):
+    stats = context.statistics.for_scope(phase, role, candidate_id)
+    backend = template.engine.bind(
+        run_id=context.run_id, phase=phase, role=role,
+        candidate_id=candidate_id, cancelled=context.is_cancel_requested,
+        on_attempt=stats.record_attempt,
+        on_failure=context.errors.record,
+    )
+    return template.copy(engine=backend, cache=False, num_retries=0)
+
+task_lm = bind_lm(task_template, ctx, phase="SEARCHING", role="task")
+reflection_lm = bind_lm(reflection_template, ctx, phase="SEARCHING", role="reflection")
+```
+
+`bind` 是本包与业务网关约定的接入方法，**不是 DSPy 要求的接口**。它返回一个新的轻量后端，仍然只暴露 `complete(request)` 给 DSPy。它可以借用同一连接池，但不能修改共享模板上的“当前任务”。`cancelled()` 是只读取消检查，`on_attempt` 接收每次真实尝试的统计，`on_failure` 只登记最终致命异常。普通 `dspy.LM` 或 `DummyLM` 可用于本地实验；不具备旁路上报能力时不能承诺逐次请求对账或硬配额，要求这些能力的任务在启动前拒绝。
+
+DSPy 3.5.1 的 `lm.copy()` 默认共享原后端；只有显式替换 `engine` 才会改绑。使用自定义后端时，`api_key`、`api_base`、`timeout` 等客户端参数交给后端持有，不传给 `dspy.LM`，也不塞进 `Config.extensions`。执行结束只释放本次绑定，借来的连接由业务管理。
+
+## 离线实验：4 次样本评价，5 次后端调用
+
+以下按[固定版本](/docs/engine/integration)直接向 DSPy 注入两个脚本后端，不依赖拟议的 `bind`。特意使用相同模型名，区分角色靠绑定而非字符串。种子答对验证题，父代答错训练题，反思改写后子代答对，再做全验。
+
+```python
+import json
+import dspy
+from dspy.lm15 import Message, Request, Response, Usage
+from dspy.teleprompt.gepa import InstructionProposer
+
+calls = []
+
+class Script:
+    def __init__(self, role, answers):
+        self.role, self.answers = role, iter(answers)
+
+    def complete(self, request: Request) -> Response:
+        calls.append((self.role, request))
+        text = json.dumps(next(self.answers), ensure_ascii=False)
+        return Response(id=None, model=request.model,
+                        message=Message.assistant(text), finish_reason="stop",
+                        usage=Usage(input_tokens=20, output_tokens=5))
+
+task = dspy.LM("offline/review", cache=False, num_retries=0,
+               engine=Script("task", [{"label": x} for x in "AACA"]))
+edit = "先确认短评是否自足。"
+reflection = task.copy(engine=Script("reflection", [{"new_instruction": edit}]))
+
+def row(text, label):
+    return dspy.Example(review=text, label=label).with_inputs("review")
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    return dspy.Prediction(score=float(pred.label == gold.label),
+                           feedback=f"Expected {gold.label}")
+
+optimizer = dspy.GEPA(
+    metric=metric, reflection_lm=reflection, instruction_proposer=InstructionProposer(),
+    use_merge=False, num_threads=1, track_stats=True,
+    max_metric_calls=4, reflection_minibatch_size=1,
+)
+with dspy.context(lm=task, adapter=dspy.JSONAdapter(), disable_history=True):
+    best = optimizer.compile(
+        student=dspy.Predict("review -> label"),
+        trainset=[row("还是原来那本好。", "C")],
+        valset=[row("《新雪》篇幅短。", "A")],
+    )
+assert best.detailed_results.total_metric_calls == 4
+assert [role for role, _ in calls] == ["task", "task", "reflection", "task", "task"]
+assert all(isinstance(req, Request) for _, req in calls)
+assert edit in calls[-1][1].system
+assert not task.history and not reflection.history
+```
+
+最终任务请求里已经出现新指令。角色切换发生在 DSPy 的 `DspyAdapter.propose_new_texts`，它在反思 LM 的上下文里调用提案器；提案器又使用自己的 Adapter。生产用[带过滤的提案器](/docs/engine/reflection)。进入 `EVALUATING` 时按候选 ID 逐个重新绑定任务 LM，模型版本、解码策略和 Adapter 保持一致；独立评价不需要反思 LM。
+
+## 启动前检查
+
+- **模型与能力**：固定可追溯的模型版本、请求配置和 Adapter。自定义后端按真实能力声明 `supported_params`、`supports_response_schema` 等提示。`JSONAdapter` 能要求文本按 JSON 回答，不代表供应商提供原生约束解码。必需的图片、输出约束或参数不受支持就报错。
+- **调用路径**：检查 `named_predictors()` 的 LM 绑定和生成配置。`Predict` 可以用调用参数或自身的 LM 覆盖上下文。标准程序不允许私自切换模型、重开响应缓存或一次取多份答案。自定义 `forward` 仍须受信，静态扫描不能证明它不会绕开网关。
+- **数据留存**：默认 `disable_history=True`、[响应缓存关闭](/docs/engine/cache)。这两个开关不能关闭上游日志、第三方回调或所有轨迹。要分别审查失败日志、观测插件和外部网关；临时反思材料不成为执行日志。

@@ -53,7 +53,7 @@ class OptimizerRunner(Protocol):
 | 引擎固定 | `metric`、`failure_score=0`、`perfect_score=1`、`warn_on_score_mismatch=True` | 复用同一评价函数，反馈不得改变总分 |
 | 引擎固定 | `track_stats=True`、`track_best_outputs=False` | 保留候选和谱系；每题最佳输出不能代替每个版本的完整明细 |
 | 引擎固定 | 满分跳过、严格改善、按 epoch 打乱、全量验证、单父代单提案 | 明确首次实现的比较口径 |
-| 运行环境 | 两个 LM、`num_threads`、提案器、事件与停止适配器 | 每次执行独立绑定；线程数不是模型服务的限流器 |
+| 运行环境 | 两个 LM、`num_threads`、提案器、事件与停止适配器 | [每次执行独立绑定](/docs/engine/models)；线程数不是模型服务的限流器 |
 | 不开放 | 原始 `gepa_kwargs`、Flex 代码优化、任意提案器、W&B / MLflow 配置及凭据 | 避免绕过校验或直接把业务材料发往外部系统 |
 
 例如业务只写 `frontier_type="objective"`，Runner 才把它放入 `gepa_kwargs`。`component_selector` 则是 DSPy 直接参数。不要传两次。运行目录也不作为任务自由参数：DSPy 复用相同 `log_dir` 可能恢复旧检查点，跨任务复用会混入其他状态。
@@ -71,7 +71,10 @@ def run(self, task, *, stop_condition=None, control=None):
     ctx.seal_search(search)
     ctx.enter_evaluation()
     evaluation = self.evaluate_candidates(search, dataset=task.dataset.test, context=ctx)
-    return ctx.succeed(OptimizationResult(search=search, evaluation=evaluation))
+    return ctx.succeed(OptimizationResult(
+        search=search, evaluation=evaluation,
+        runtime_statistics=ctx.statistics.snapshot(),
+    ))
 ```
 
 上面是外层 `OptimizationEngine.run`。内层 `GEPARunner.run` 只负责配置转换、官方 `compile` 和结果提取，返回公共 `SearchResult`。单独调用 `engine.search` 封存搜索结果后即可返回。两者复用内部 Runner；`run` 不嵌套调用公共 `search`，以免提前写入成功终态。阶段切换时检查错误与取消，见[生命周期](/docs/engine/lifecycle)。三种业务调用方式见[任务与结果](/docs/engine/domain)，Runner 草案见[6.5](/docs/engine/compatibility)。

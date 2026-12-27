@@ -15,7 +15,7 @@ description: 一次官方 compile 如何交付全部程序、还原样本 ID、�
 
 ## 从配置到官方调用
 
-接口草案。按任务新建优化器、停止器、回调和错误状态。每个任务绑定自己的 `dspy.context`，不在并发任务间反复修改全局 `dspy.configure`。先检查 Predictor 是否显式绑定了其他 LM，以免绕过注入的网关。第一版只优化普通指令，拒绝带 Flex 代码优化的任务。
+接口草案。按任务新建优化器、停止器、回调和错误状态。每个任务绑定自己的 `dspy.context`，不在并发任务间反复修改全局 `dspy.configure`。先检查 Predictor 是否显式绑定了其他 LM，以免绕过注入的网关。下面两个 LM 已按[模型接入约定](/docs/engine/models)绑定，关闭 DSPy 响应缓存与网络重试。第一版只优化普通指令，拒绝带 Flex 代码优化的任务。
 
 ```python
 class GEPARunner:
@@ -45,12 +45,13 @@ class GEPARunner:
                 "frontier_type": config.frontier_type,
                 "acceptance_criterion": "strict_improvement",
                 "val_evaluation_policy": "full_eval",
+                "cache_evaluation": False,
                 "callbacks": [observer], "stop_callbacks": [stopper],
             },
         )
         context.check_not_cancelled()
         with dspy.context(lm=context.task_lm, adapter=context.task_adapter,
-                          callbacks=context.dspy_callbacks):
+                          callbacks=context.dspy_callbacks, disable_history=True):
             optimized = optimizer.compile(
                 student=task.program, trainset=task.dataset.train,
                 valset=task.dataset.validation,

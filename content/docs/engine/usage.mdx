@@ -1,0 +1,136 @@
+---
+title: 8.2　请求身份、Token 用量与对账
+description: 区分样本评价、模型调用和真实尝试，复用 lm15.Usage，并让缺失用量在汇总后仍然可见。
+---
+
+假设[上一节](/docs/engine/models)的 5 次模型调用中，第一次反思遇到限流，网关再试一次成功。搜索仍消耗 4 次样本评价，任务模型调用 4 次、反思模型调用 1 次，网关则发出 6 次请求。限流那次有没有扣费？仅凭最终成功的 5 份响应无法判断。
+
+## 三种计数，不相加
+
+| 要回答的问题 | 权威来源 | 标识与口径 |
+| --- | --- | --- |
+| 优化用了多少预算 | GEPA 的 `total_metric_calls` | 按[样本评价](/docs/engine/budget)计，不加反馈回调和独立评价 |
+| 程序触发了多少次模型调用 | DSPy 的 LM 开始、结束回调 | 一次 LM 调用一个 `call_id`，格式回退可产生新调用 |
+| 发出了多少真实请求、消耗多少 Token | 外部网关的尝试记录 | 每次实际发出有独立 `attempt_id`；同一次逻辑请求的重试共享 `request_id` |
+
+`call_id` 是 DSPy 回调身份。`request_id` 是接入层在调用网关前创建的逻辑请求身份，不是供应商响应里的 ID。首版关闭 DSPy 层重试和响应缓存，正常单输出路径中一次 LM 调用对应一次网关调用。网关仍可能在准入前拒绝它，因而产生零次真实尝试。
+
+## 上报协议
+
+接口草案。`AttemptRecord` 是内部计量记录，既不是分类 `Prediction`，也不包含完整请求或响应。对每次发送，网关在发送前分配唯一 ID 并登记在途，结束时调用 [8.1 的 `on_attempt`](/docs/engine/models)。
+
+```python
+from dspy.lm15 import Usage
+
+@dataclass(frozen=True)
+class AttemptRecord:
+    run_id: str
+    phase: Literal["SEARCHING", "EVALUATING"]
+    role: Literal["task", "reflection"]
+    model: str
+    request_id: str
+    attempt_id: str
+    attempt_no: int
+    outcome: Literal["ok", "error", "unknown"]
+    usage: Usage
+    elapsed_seconds: float
+    provider_request_id: str | None = None
+    call_id: str | None = None
+    candidate_id: str | None = None
+    sample_id: str | None = None
+    error_code: str | None = None
+```
+
+- `attempt_no` 从 1 开始。一次超时后重试用新的 `attempt_id`；供应商可另有用于幂等或查询的标识。没有可靠响应时 `outcome="unknown"`，没有用量时传 `Usage()`，不能伪造全零。明确失败但返回部分用量，仍按原值记录。
+- `phase` 和 `role` 在提交时绑定，不能用返回时的全局阶段回填。搜索中提案尚未入池，可能没有候选 ID；一次反思可能涉及多题。关联不了就留空，不从文本猜 ID，也不要把 `sample_id` 塞进模型输入。能在同一调用链上配对时，才用 DSPy 回调的 `call_id` 关联。
+- 按 `(run_id, attempt_id)` 线程安全去重。同一记录重复投递只算一次；同键不同内容进入对账异常，不覆盖原值。迟到结算通过有版本的更正记录替换原贡献，不能再加一笔。不可恢复的上报缺口显式标记统计不完整；硬限额依赖网关的预留账，不依赖事件一定送达。
+
+排队、退避、缓存命中和发送前拒绝是请求级信息，不能各造一条发送记录。`elapsed_seconds` 只覆盖单次尝试。多线程尝试耗时之和不是任务墙钟耗时，后者用本次执行的单调时钟单独测量。
+
+## 计数语义沿用 `dspy.lm15.Usage`
+
+不要定义另一个供应商无关的 Token 响应类。网关把供应商数据转换为当前版本的 `Usage`；包按字段累计并保留覆盖情况。DSPy 自带汇总使用另一套键名，可以交叉检查。
+
+| `Usage` | `dspy.track_usage()` 中的路径 | 关系 |
+| --- | --- | --- |
+| `input_tokens` | `prompt_tokens` | 模型读入总量，包含缓存读、写 |
+| `cache_read_tokens` | `prompt_tokens_details.cached_tokens` | 输入子项，不等于响应缓存命中次数 |
+| `cache_write_tokens` | `prompt_tokens_details.cache_creation_tokens` | 输入子项，可能有单独价格 |
+| `output_tokens` | `completion_tokens` | 生成总量，包含推理 Token |
+| `reasoning_tokens` | `completion_tokens_details.reasoning_tokens` | 输出子项，不需要采集推理正文 |
+| `total_tokens` | `total_tokens` | 输入与输出都已知时为两者之和 |
+
+供应商若只报非缓存输入，必须根据该供应商的明确口径补齐总量；不能确定时留空。`None` 表示未报告，`0` 表示确认没有。也不能把缓存读、写和推理子项加到 `total_tokens` 上。用量不等于价格：不同路由、缓存写入、存储和折扣分别由业务定价。
+
+### 离线实验：两个成功响应，一次用量未知的超时
+
+只用 DSPy 的实际 `Usage` 对象和本地汇总函数。第三次已知输入输出，但供应商没有返回缓存读数。
+
+```python
+from dspy.lm15 import Usage
+
+rows = [
+    ("a1", Usage(input_tokens=100, output_tokens=30,
+                 cache_read_tokens=40, cache_write_tokens=10, reasoning_tokens=12)),
+    ("a2", Usage()),
+    ("a3", Usage(input_tokens=80, output_tokens=20, reasoning_tokens=0)),
+]
+
+def summarize(records, name):
+    unique = {}
+    for key, usage in records:
+        if key in unique and unique[key] != usage:
+            raise ValueError("conflicting attempt")
+        unique[key] = usage
+    values = [getattr(u, name) for u in unique.values()]
+    known = [x for x in values if x is not None]
+    return sum(known), len(known), len(values)
+
+assert rows[0][1].total_tokens == 130
+assert rows[1][1].total_tokens is None
+assert summarize(rows + rows[:1], "total_tokens") == (230, 2, 3)
+assert summarize(rows, "cache_read_tokens") == (40, 1, 3)
+assert summarize(rows, "reasoning_tokens") == (12, 2, 3)
+try:
+    summarize(rows + [("a1", Usage())], "input_tokens")
+except ValueError:
+    pass
+else:
+    raise AssertionError("a duplicate must not silently change usage")
+```
+
+结论是“已知 230 Token，覆盖 2/3 次尝试”，不是“总计 230 Token”。推理报告了两次，其中一次明确为零。每个字段都要独立维护 `known_sum`、`reported_count` 与 `attempt_count`；覆盖不全时精确总值为 `None`，不能凭其他字段的覆盖推断完整。
+
+## `RuntimeStatistics` 如何交付
+
+接口草案。`Usage` 复用现有类型，包只增加覆盖和分组信息。若仅有结束记录，`attempt_count` 表示已观察到的尝试数；没有证据证明所有发送都被观察到时，即使当前各字段都已上报，也不能宣称账单完整。
+
+```python
+@dataclass(frozen=True)
+class TokenCount:
+    known_sum: int
+    reported_count: int
+
+@dataclass(frozen=True)
+class ModelStatistics:
+    lm_call_count: int | None
+    attempt_count: int
+    retry_count: int
+    outcomes: Mapping[str, int]
+    in_flight: int | None
+    tokens: Mapping[str, TokenCount]
+    queue_seconds: float | None
+    attempt_seconds: float
+    accounting_complete: bool
+
+@dataclass(frozen=True)
+class RuntimeStatistics:
+    elapsed_seconds: float
+    groups: Mapping[tuple[str, str, str], ModelStatistics]
+```
+
+分组键是 `(phase, role, model)`，计数按来源去重。`retry_count` 只统计已发送且 `attempt_no > 1` 的尝试。`outcomes` 分别统计 `ok`、`error`、`unknown`，在途单列。若网关不暴露在途或排队信息，对应值为 `None`；若缺少整个请求链的记录，`accounting_complete=False`。快照需要复制并冻结嵌套映射，不持有可变累加器。
+
+`SearchSnapshot.usage` 是检查时的副本。`SearchResult.runtime_statistics` 只到搜索封存；`EvaluationReport.runtime_statistics` 只计当前程序的评价，按候选绑定独立计数器，不按完成时间切割；`OptimizationResult.runtime_statistics` 是本次 `run` 全程汇总。不能把全程汇总与局部报告相加。[中断快照](/docs/engine/cancellation)可能早于最终结算。
+
+`dspy.track_usage()` 按模型名汇总，两个角色用同一个模型时会混合；DSPy 并行线程还有独立的跟踪上下文。它适合单条探针，不替代网关账本。`lm.history` 可能关闭、含敏感内容，且[缓存响应可能保留旧用量](/docs/engine/cache)。禁止将回调、历史和网关的 Token 三份相加。

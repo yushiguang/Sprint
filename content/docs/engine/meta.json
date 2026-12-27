@@ -24,6 +24,12 @@
     "execution",
     "cancellation",
     "failures",
+    "---08　模型接入与请求控制---",
+    "models",
+    "usage",
+    "limits",
+    "cache",
+    "retries",
     "---扩展讨论---",
     "production"
   ]
