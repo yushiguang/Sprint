@@ -125,7 +125,7 @@ class EvaluationReport:
 
 ### 分开执行也能比较
 
-接口草案。`run` 与[中断补评](/docs/engine/result-delivery)共用 `compare_reports` 的对齐和统计规则。`baseline_records`、`candidate_records` 缺省时取报告内的记录；外存模式下由调用方提供按冻结顺序读回的已确认记录迭代器，不给只写的 `PredictionSink` 强加读取职责。
+接口草案。`run` 与[中断补评](/docs/engine/result-delivery)共用 `compare_reports` 的对齐和统计规则。`baseline_records`、`candidate_records` 缺省时取报告内的记录。按任务主键调用 `engine.compare_results` 时，引擎自动从存储按冻结顺序读取已确认明细。只有直接调用下面的纯函数且使用外存时，才需要提供迭代器，不给只写的 `PredictionSink` 强加读取职责。
 
 ```python
 @dataclass(frozen=True)

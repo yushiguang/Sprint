@@ -18,7 +18,8 @@ example = dspy.Example(
     review="这本的译文更好。",
     synopsis="",
     label="C",
-    metadata={"language": "zh", "tags": ["boundary"], "annotation_reason": None},
+    metadata={"language": "zh", "tags_by_target": {"completeness": ["BOUNDARY"]},
+              "trust_by_target": {"completeness": "TRUSTED"}, "annotation_reason": None},
 ).with_inputs("review", "synopsis")
 assert set(example.inputs().keys()) == {"review", "synopsis"}
 assert "sample_id" in example.labels()
@@ -66,9 +67,9 @@ testset = EvaluationDataset(tuple(test), "test", dataset.version, dataset.group_
 
 ## 第一次模型调用前的检查
 
-- **按入口校验**：`search` 要求非空 `train`、`validation`，允许 `test=None`；`run` 在搜索前还要检查 `test` 非空。独立评价要求所评数据非空且有真值。执行程序还要检查程序输入；[回放已有预测](/docs/engine/replay)则检查预测覆盖和评分所需字段。分开调度时，业务需保留训练、对照和验证的样本及分组清单，后续对照清单检查隔离，不能仅凭一份测试集证明无泄漏。
+- **按入口校验**：`search` 要求非空 `train`、`validation`，允许 `test=None`；`run` 在搜索前还要检查 `test` 非空。独立评价要求所评数据非空且有真值。执行程序还要检查程序输入；[回放已有预测](/docs/engine/replay)则检查预测覆盖和评分所需字段。按任务主键执行时引擎保留训练、对照和验证的样本及分组清单，后续自动核对；临时评价需调用方另行验证隔离，不能仅凭一份测试集证明无泄漏。
 - **拒绝启动**：必需分区缺失或为空、样本 ID 缺失或在快照内重复、指定的隔离 ID 缺失或跨区、输入缺失或类型错误、人工标签进入输入、必需 Target 缺标或越界。DSPy 3.5.1 中 `valset = valset or trainset`，尤其不能用空验证集悄悄回退。
-- **隔离检查**：比较全部任务输入的规范化内容（包括上下文和特征版本，不含 ID、真值和历史预测；媒体按稳定内容引用）。训练或对照与验证或测试、验证与测试之间同输入即拒绝，不因 ID 不同或标签相同而豁免。分开执行时在业务隔离清单中保留这些受控指纹；无法验证的材料不能宣称通过独立验收。
+- **隔离检查**：比较全部任务输入的规范化内容（包括上下文和特征版本，不含 ID、真值和历史预测；媒体按稳定内容引用）。训练或对照与验证或测试、验证与测试之间同输入即拒绝，不因 ID 不同或标签相同而豁免。分开执行时在任务隔离清单中保留这些受控指纹；无法验证的材料不能宣称通过独立验收。
 - **搜索预检**：若配置的 Recall 所指类别在验证集无真实支持，发请求前拒绝。Precision 的预测数不能预知，按[实际目标贡献](/docs/engine/objectives)处理。
 - **允许但提示**：同分区重复输入、同输入异标、已有实体标识但未指定 `group_by`、标签或语言分布偏斜、关键类支持数不足。异标送[人工复核](/docs/engine/diagnostics)，不擅自改标。字段不存在与值为空是两件事。允许无摘要的任务应保留合法空字符串。
 - **输出统计**：各分区的数量、类别支持数与比例、分组数、字段空值、可用的语言和长度分布。五个真 A 只能观察到 0、20%、40% 等离散召回率，提示风险但不替业务设门槛。
@@ -111,4 +112,4 @@ class ContrastLibrary:
 
 首版使用官方默认采样，预留 `next_minibatch_ids(loader, state)` 扩展。自定义采样时，GEPA 0.1.4 要求将 `reflection_minibatch_size` 设为 `None`，由采样器控制批大小。同轮可能多次取批，重放需记录实际 ID，不能只记迭代编号。任务内动态调权和按需加载重型媒体留待验证。
 
-[多样本集](/docs/engine/sample-sets)不等于多份评分分区。引擎定义成员、标签、可信状态和历史恢复规则；业务注入存储并负责复核、冷却和跨轮调度。只有可信且输入充分的行可进入训练与对照。启用样本集计划时按每个必需 Target 核验状态；没有计划时由业务在提交前保证资格。同一条训练样本命中多个集合也只出现一次，不增加权重。
+[多样本集](/docs/engine/sample-sets)不等于多份评分分区。引擎定义成员、标签、可信状态和历史恢复规则；业务注入存储并负责复核、冷却和跨轮调度。只有可信且输入充分的行可进入训练与对照。按任务主键执行时，无论是否请求新诊断，都核验每个必需 Target 的可信状态和未决疑点。临时执行由调用方保证资格。同一条训练样本命中多个集合也只出现一次，不增加权重。

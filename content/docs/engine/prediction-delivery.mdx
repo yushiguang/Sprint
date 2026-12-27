@@ -9,12 +9,13 @@ description: 把大批评价记录交给业务存储，区分写入后丢失确�
 
 | 用法 | 调用方拿到什么 | 内存与故障边界 |
 | --- | --- | --- |
-| 小规模，未传 `prediction_sink` | `EvaluationReport.records` 为有序记录元组 | 全部明细留在结果里，业务负责保存；进程丢失前未保存就没有持久化保证 |
-| 传入 `prediction_sink` | 报告中 `records=None`，按 `(run_id, candidate_id)` 去业务存储读取 | 每批确认后释放该批明细；任一批最终未确认，不返回该程序的完整报告 |
+| 临时评价，未传 `prediction_sink` | `EvaluationReport.records` 为有序记录元组 | 全部明细留在结果里；不保证跨进程恢复 |
+| 临时评价，传入 `prediction_sink` | 报告中 `records=None`，按 `(run_id, candidate_id)` 由外部接收端读取 | 每批确认后释放该批明细；任一批最终未确认，不返回该程序的完整报告 |
+| 按任务主键执行 | 引擎在 `TaskStorage` 上绑定内部接收端，`records=None`，从 `task.results.get(run_id).records(...)` 分页读取 | 不要求再注入只写接收端；禁止用外部接收端替代可读历史 |
 
-两者都计算相同的[指标和原版比较](/docs/engine/evaluation)，不允许切成仅统计成功行。`records=None` 表示已另行交付，不是零条预测。`search` 不产生独立评价明细。大任务在启动前估算候选数与测试集大小，不能等内存耗尽再偷偷切换方式。
+三种方式都计算相同的[指标和原版比较](/docs/engine/evaluation)，不允许切成仅统计成功行。`records=None` 表示已另行交付，不是零条预测。`search` 不产生独立评价明细。大任务在启动前估算候选数与测试集大小，不能等内存耗尽再偷偷切换方式。
 
-接口草案。业务在创建 `OptimizationEngine` 或 `DatasetEvaluator` 时注入接收端，作用域是独立评价，和 `event_handler` 分开：
+接口草案。临时执行可由业务在创建 `OptimizationEngine` 或 `DatasetEvaluator` 时注入接收端，作用域是独立评价，和 `event_handler` 分开。按主键执行时引擎内部使用同样的批次确认规则：
 
 ```python
 @dataclass(frozen=True)

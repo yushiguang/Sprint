@@ -9,6 +9,8 @@ description: 引擎通过事件发送完整快照，业务缓存后提供查询�
 
 引擎负责计算进度，只通过现有的 `event_handler` 推送 `kind="PROGRESS"` 的事件。业务从 `event.payload` 取得完整的只读 `OptimizationProgress`，不需要重放轮次或累加预算。包不提供独立的进度查询方法，也不为进度再增加一个回调。
 
+这是实时进度的通道。[`engine.load_task(task_id)`](/docs/engine/task-storage) 查询的是持久化的执行历史、已确认阶段和结果，并非每个时刻的进度缓存。客户端刷新或 Worker 重启后，以任务视图核对执行 ID 和正式结果，缓存不能覆盖已提交终态。
+
 ```text
 执行 Worker：引擎 → event_handler → 业务消费者 → 按 run_id 缓存最新快照
 客户端：查询任务进度 → 业务 API → 确认当前 run_id 与任务状态 → 读取缓存

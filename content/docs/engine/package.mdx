@@ -11,6 +11,21 @@ description: 从搜索、独立评价和程序复用三条调用路径确定包�
 
 以下用 `classification_engine` 作为示例导入名。目录和代码均为待实现方案，不表示这个名字已在包索引注册。常用入口从包顶层导出，其余按能力从有文档的子模块导入。不要要求业务了解 `GEPARunner` 所在的文件。
 
+已登记的任务走[主键入口](/docs/engine/task-storage)。读取时只注入一个存储适配器，执行时再绑定模型。例中的 `program_id` 是从任务程序列表选出的稳定标识。
+
+```python
+from classification_engine import OptimizationEngine
+
+task = OptimizationEngine(storage=storage).load_task(task_id)
+programs = task.programs.list()
+history = task.runs.list()
+engine = OptimizationEngine(storage=storage, task_lm=task_lm)
+report = engine.evaluate_program(task_id, program_id=program_id, split="test",
+                                 expected_revision=task.revision)
+```
+
+如果只是一次临时评价，没有已登记的任务，也可以独立使用下层接口：
+
 ```python
 from classification_engine import (
     ClassificationTarget, DatasetEvaluator, EvaluationPolicy, RuntimeConfig,
@@ -37,17 +52,18 @@ report = evaluator.evaluate(
 
 | 公共入口 | 对外承诺的内容（节选） |
 | --- | --- |
-| 包顶层 | `ClassificationTarget`、`ClassificationTask`、`Dataset`、`EvaluationDataset`、`EvaluationPolicy`、`GEPAConfig`、`RuntimeConfig`、`ExecutionControl`、`OptimizationEngine`、`DatasetEvaluator`、`ExecutionFailed`、`ExecutionCancelled` |
+| 包顶层 | `ClassificationTarget`、`ClassificationTask`、`TaskView`、`TaskStorage`、`Dataset`、`EvaluationDataset`、`EvaluationPolicy`、`GEPAConfig`、`RuntimeConfig`、`ExecutionControl`、`OptimizationEngine`、`DatasetEvaluator`、`ExecutionFailed`、`ExecutionCancelled`、`CommitUnconfirmed` |
 | `program`、`assets` | 标准构建器、输入、`ProgramDefinition`、`ProgramContract`、受控资产的导出、恢复和验证 |
 | `scoring`、`metrics`、`feedback` | 内置策略、扩展协议及传给可信业务函数的上下文 |
 | `events`、`results` | 事件和进度负载、停止快照、[回放输入 `PredictionInput`](/docs/engine/replay)、`TargetSignal`、搜索与评价结果、`SearchIterationRecord`、`EvaluationComparison`、`compare_reports`、运行统计、部分结果、明细交付协议 |
 | `gateway` | 业务后端的 [bind 协议](/docs/engine/models)、`AttemptRecord`、`ModelRequestCancelled` |
 | `diagnostics` | `diagnose_dataset`、`DiagnosticPolicy`、`EvidenceSource`、`DiagnosticReport`、复核项和补样建议 |
-| `sample_sets` | [样本集协议](/docs/engine/sample-sets) `SampleSetStore`、`SampleSnapshot`、`SampleSetPlan`、`SampleSetResult`、`SampleMembership`、`TagEvidence`、`SamplePage`、`prepare_next_snapshot` |
+| `sample_sets` | [样本集视图](/docs/engine/sample-sets) `TaskSamples`、`SampleSnapshot`、`SampleSetPlan`、`SampleSetResult`、`SampleMembership`、`TagEvidence`、`SamplePage` |
+| `tasks`、`storage` | `TaskView` 和各类分页视图、`TaskStorage` 协议、提交核对和版本错误 |
 
 `OptimizationEngine` 与 `DatasetEvaluator` 构造时都可传 `task_adapter`、`runtime`、`event_handler` 和 `prediction_sink`。默认使用[分类解析器](/docs/engine/program)，自定义 Adapter 必须通过同一契约。评价的两个方法都接受 `dataset: EvaluationDataset`、可选 `candidate_ref` 和 `control`；`evaluate` 另传 `program`，`evaluate_predictions` 另传 `predictions`，后者不绑定 LM 或 Adapter。
 
-`OptimizationEngine` 另可注入 `sample_store`，仅在 `search` 或 `run` 显式传 `sample_plan` 时使用。独立评价不依赖样本库。
+`OptimizationEngine(storage=…)` 提供 `create_task`、`load_task`、`optimize`、`evaluate_program`、`replay_predictions`、`compare_results`、`diagnose`、`add_samples` 和 `apply_reviews`。任务历史、样本集和明细共享一套存储；`prediction_sink` 只用于临时执行。独立评价不依赖任务库。
 
 同一类型只定义一次，公开模块可以重新导出，不另建转换对象。用 `__all__` 列明支持的名称，并在文档中列出可供业务实现的协议。下划线目录、原始回调载荷、框架私有方法和诊断探针不属于公共接口。
 
@@ -61,7 +77,9 @@ src/classification_engine/
   scoring.py  metrics.py       分类评分与报告指标
   feedback.py                  反馈与对照召回
   diagnostics.py               开发集复核与补样建议
-  sample_sets.py               样本集、存储协议与下一版快照
+  sample_sets.py               样本集视图与下一版快照
+  tasks.py    storage.py       任务视图、查询与存储协议
+  _persistence.py              版本化编码、索引、条件提交与恢复
   gateway.py                   网关绑定与中断协议
   events.py   results.py       业务可见的数据和接收协议
   _contracts.py                任务、配置与内部执行协议

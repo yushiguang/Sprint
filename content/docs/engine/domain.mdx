@@ -18,7 +18,9 @@ description: 用一个多语言分类案例区分 Predictor、Target 和 Objecti
 
 第一版允许多个独立的**单标签** Target。一个 Target 一次返回多个标签的数组不在本次评分范围内，启动时拒绝该配置。后续再研究集合去重、数量上下限、Jaccard、Hamming Loss、样本级 F1、逐标签成本和反馈。
 
-## 任务只描述要做什么
+## 任务定义和任务历史是两个对象
+
+`ClassificationTask` 只描述要做什么。首次创建时引擎冻结这份定义；以后 `load_task(task_id)` 返回的 `TaskView` 是[持久化任务的只读视图](/docs/engine/task-storage)，还包括历次数据集、程序、执行和结果。业务不需要自己给 `ClassificationTask` 加历史列表，也不直接操作存储里的对象。
 
 接口草案，类型按用途展示：
 
@@ -76,19 +78,27 @@ task = ClassificationTask(
     optimizer=GEPAConfig(max_metric_calls=10_000, seed=42,
                          candidate_selection_strategy="pareto", frontier_type="objective"),
 )
-engine = OptimizationEngine(task_lm=task_lm, reflection_lm=reflection_lm,
-                            event_handler=on_event)
-search = engine.search(task)
-assets = tuple(
-    export_candidate(candidate, search_run_id=search.run_id, definition=definition)
-    for candidate in search.candidates
-)
-save_search(search, assets)
+engine = OptimizationEngine(storage=storage, task_lm=task_lm,
+                            reflection_lm=reflection_lm, event_handler=on_event)
+created = engine.create_task(task_id=task_id, task=task, definition=definition,
+                             profile=profile)
+search = engine.optimize(task_id=task_id, expected_revision=created.revision)
+
+# 另一个进程，只读查询
+reader = OptimizationEngine(storage=storage)
+view = reader.load_task(task_id)
+history = view.runs.list()
+for run in history.items:
+    if run.status == "SUCCEEDED":
+        result = view.results.get(run.run_id)
+        break
 ```
 
-矩阵见[5.1](/docs/engine/scoring)。若没有非对称代价和额外目标，单 Target 可使用 `EvaluationPolicy()` 加默认逐样本前沿。`frontier_type` 是包拟提供的参数，在 DSPy 调用时映射到 `gepa_kwargs`。示例中的 `definition` 是业务保留的程序构建定义，`save_search` 是业务保存[搜索清单和候选资产](/docs/engine/assets)的函数，不直接序列化 Python 对象。
+矩阵见[5.1](/docs/engine/scoring)。若没有非对称代价和额外目标，单 Target 可使用 `EvaluationPolicy()` 加默认逐样本前沿。`frontier_type` 是包拟提供的参数，在 DSPy 调用时映射到 `gepa_kwargs`。`profile` 是不含凭据的执行配置，`definition` 描述程序构建方式。引擎自动保存[清单与全部资产](/docs/engine/assets)。查询时可直接从历史列表取得 `run_id`，不依赖活着的搜索进程。
 
 ## 三种执行模式，两个阶段
+
+按任务主键执行时，`engine.optimize` 选择 `search` 或 `run`，`engine.evaluate_program` 和 `engine.replay_predictions` 选择独立评价。引擎在同一个执行上下文里登记、运行并提交结果。下表是对应的**临时执行接口**，适合无需保存历史的实验；直接传对象不会猜测其所属任务。
 
 | 调用 | 必需数据 | 交付 |
 | --- | --- | --- |
@@ -97,19 +107,19 @@ save_search(search, assets)
 | `evaluator.evaluate_predictions(dataset=gold_snapshot, predictions=historical_outputs)` | 一份金标快照及按 ID 对齐的历史预测 | 同一评价模式的[离线回放](/docs/engine/replay)，不执行程序或请求模型 |
 | `engine.run(task, stop_condition=should_stop)` | `train`、`validation`、`test` | `OptimizationResult`，含 `search` 和 `evaluation`（各版本报告与原版对比） |
 
-业务可以先保存搜索结果，另行安排评价；需要一站执行则直接选 `run`。**已经执行过 `search` 后不要再调用 `run` 接续**，它会从头搜索。停止函数可省略，作用域仅限搜索；[预算与取消](/docs/engine/budget)说明何时还会产生独立评价费用。
+业务可以先搜索，另行安排评价；需要一站执行则直接选 `run`。**已经执行过 `search` 后不要再调用 `run` 接续**，它会从头搜索。停止函数可省略，作用域仅限搜索；[预算与取消](/docs/engine/budget)说明何时还会产生独立评价费用。
 
-`search.baseline` 指向 `search.candidates[0]`，不是第二份拷贝。业务存储按 `(search.run_id, candidate_id)` 关联，种子只写一次，避免重试覆盖原候选。完整任务通过 `result.search.baseline` 访问同一份原版。独立评价前重新绑定运行环境，不要求业务持久化 Python 进程。
+`search.baseline` 指向 `search.candidates[0]`，不是第二份拷贝。引擎按 `(search.run_id, candidate_id)` 关联候选和程序资产。完整任务通过 `result.search.baseline` 访问同一份原版。独立评价前重新绑定运行环境，不要求业务持久化 Python 进程。
 
 另有两个不创建模型执行的纯计算入口：`compare_reports` 对齐原版和候选，`diagnose_dataset` 基于已取得的开发集证据输出[复核清单与补样建议](/docs/engine/diagnostics)。它们不是第四种搜索模式，也不由 `run` 自动读取测试集来改进下一轮。
 
-业务也可在构造引擎时注入 `sample_store`，向 `search` 或 `run` 传 `sample_plan`。引擎用指定开发快照和已有证据计算并保存[样本集](/docs/engine/sample-sets)。两种结果都通过 `.sample_sets` 提供可查询的版本引用、各标签计数和信号缺失情况。`prepare_next_snapshot` 根据历史集合和人工裁决准备下一版数据，不负责发起新搜索。
+向 `engine.optimize` 传 `sample_plan` 时，引擎用指定开发快照和已有证据计算并保存[样本集](/docs/engine/sample-sets)。两种搜索结果都通过 `.sample_sets` 提供可查询的版本引用、各标签计数和信号缺失情况。业务通过 `engine.apply_reviews` 提交裁决，下一版快照由引擎生成，不自动发起搜索。
 
 表中的执行入口都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程请求取消。需要实时进度时，业务通过 `event_handler` 接收并缓存[完整快照](/docs/engine/progress)。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
 
-## 不要求整个 Task 可以序列化
+## 持久化领域数据，不保存运行中的 Python 对象
 
-业务端将 JSON/YAML 转换为对象，按受控注册表绑定可信函数。客户端 Agent 可以提出数学定义，包不执行来自配置的任意源码。任务用户、连接、队列、路径和凭据不进入任务语义。
+业务端可以用 JSON/YAML 提供配置，按受控注册表绑定可信函数。引擎保存配置值和有版本的注册标识，拒绝持久化无法恢复的匿名函数。客户端 Agent 可以提出数学定义，包不执行来自配置的任意源码。连接、队列和凭据不进入任务语义。
 
 | 生命周期 | 对象和保留内容 |
 | --- | --- |

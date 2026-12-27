@@ -60,13 +60,12 @@ class OptimizerRunner(Protocol):
 
 ## 搜索结束不等于任务完成
 
-接口草案，省略失败与资源清理分支：
+接口草案。临时 `run(task)` 和持久化的 `optimize(task_id=…, mode="run")` 共用这个内部流程。后者已在 `ctx` 绑定任务存储和可选的样本集计划，前者只在内存中封存。省略失败与资源清理分支：
 
 ```python
-def run(self, task, *, sample_plan=None, stop_condition=None, control=None):
-    ctx = self.begin_run(control=control, stop_condition=stop_condition)
+def _run(self, task, ctx):
     task = self.validate_for_run(task, ctx)  # 固定快照并在搜索前检查 test
-    sets = self.prepare_sample_sets(task, sample_plan, ctx)  # 未请求则返回 None
+    sets = self.prepare_sample_sets(task, ctx.sample_plan, ctx)  # 未请求则返回 None
     ctx.enter_search()
     search = replace(self.runner.run(task, ctx), sample_sets=sets)
     ctx.seal_search(search)
@@ -78,4 +77,4 @@ def run(self, task, *, sample_plan=None, stop_condition=None, control=None):
     ))
 ```
 
-上面是外层 `OptimizationEngine.run`。内层 `GEPARunner.run` 只负责配置转换、官方 `compile` 和结果提取，返回公共 `SearchResult`。单独调用 `engine.search` 封存搜索结果后即可返回。两者复用内部 Runner；`run` 不嵌套调用公共 `search`，以免提前写入成功终态。阶段切换时检查错误与取消，见[生命周期](/docs/engine/lifecycle)。三种执行模式见[任务与结果](/docs/engine/domain)，Runner 草案见[6.5](/docs/engine/compatibility)。
+内层 `GEPARunner.run` 只负责配置转换、官方 `compile` 和结果提取，返回公共 `SearchResult`。搜索模式封存后即可提交结果；完整模式不嵌套调用公共 `search`，以免提前写入成功终态。按主键执行时 `ctx.seal_search` 要在测试前确认搜索清单已提交，`ctx.succeed` 要确认[最终目录](/docs/engine/task-storage)可读。阶段切换时检查错误与取消，见[生命周期](/docs/engine/lifecycle)。三种执行模式见[任务与结果](/docs/engine/domain)，Runner 草案见[6.5](/docs/engine/compatibility)。
