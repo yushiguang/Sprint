@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "classification-engine"
+version = "0.1.0"
+description = "Classification prompt optimization, evaluation and dataset diagnostics"
+requires-python = ">=3.12,<3.13"
+dependencies = ["dspy==3.5.1", "gepa==0.1.4"]
+
+[dependency-groups]
+dev = ["build", "mypy", "pytest", "ruff"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src/classification_engine", "/pyproject.toml"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/classification_engine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+follow_imports = "silent"
+check_untyped_defs = true
+
+[tool.ruff]
+line-length = 100
