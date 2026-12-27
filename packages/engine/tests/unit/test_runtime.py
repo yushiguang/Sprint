@@ -65,7 +65,7 @@ class SpyDummyLM(DummyLM):
 
     def __init__(
         self,
-        answers: list[dict[str, Any]],
+        answers: list[dict[str, Any]] | dict[str, dict[str, Any]],
         *,
         calls: list[tuple[str, Request]],
         role: str,
@@ -520,16 +520,25 @@ def test_real_dataset_evaluator_live_eval_sink_error_and_cancellation() -> None:
     target = ClassificationTarget("completeness", ("A", "B", "C"))
     dataset = EvaluationDataset(
         examples=(
-            _row("t1", "one", "A"),
-            _row("t2", "two", "B"),
-            _row("t3", "three", "C"),
+            _row("t1", "review-alpha", "A"),
+            _row("t2", "review-beta", "B"),
+            _row("t3", "review-gamma", "C"),
         ),
         split="test",
         version="v1",
     )
 
     calls: list[tuple[str, Request]] = []
-    lm = SpyDummyLM([{"label": x} for x in "ABC"], calls=calls, role="task")
+    # Workers may reach the model in either order. Bind answers to inputs.
+    lm = SpyDummyLM(
+        {
+            "review-alpha": {"label": "A"},
+            "review-beta": {"label": "B"},
+            "review-gamma": {"label": "C"},
+        },
+        calls=calls,
+        role="task",
+    )
     events: list[OptimizationEvent] = []
     evaluator = DatasetEvaluator(
         targets=(target,),
@@ -545,6 +554,8 @@ def test_real_dataset_evaluator_live_eval_sink_error_and_cancellation() -> None:
         candidate_ref=("search-1", "1"),
     )
     assert math.isclose(report.exact_match_accuracy, 1.0)
+    assert report.records is not None
+    assert [record.sample_id for record in report.records] == ["t1", "t2", "t3"]
     assert len(calls) == 3
     assert report.runtime_statistics.task_requests == 3
     assert report.runtime_statistics.reflection_requests == 0
