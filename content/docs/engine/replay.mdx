@@ -23,7 +23,7 @@ report = evaluator.evaluate_predictions(
 )
 ```
 
-`dataset` 是一份非空、带真值的评价集。`predictions` 是同一个版本、同一次来源的 `PredictionInput` 序列，输入的是预测值而非已经算好的分数。预测字段按 Target 的 `prediction_field` 读取。导入 CSV、选择哪一列作金标、解析外部状态码和保留来源版本都由业务负责。将标识读作字符串，避免前导零丢失或长整数精度变化。
+`dataset` 是非空、带真值的 [EvaluationDataset](/docs/engine/data)。`predictions` 是同一个版本、同一次来源的 `PredictionInput` 序列，输入的是预测值而非已经算好的分数。预测字段按 Target 的 `prediction_field` 读取。导入 CSV、选择哪一列作金标、解析外部状态码和保留来源版本都由业务负责。将标识读作字符串，避免前导零丢失或长整数精度变化。
 
 对只看标签的策略，样本 ID、金标和预测结果就够了。若自定义评分依赖其他特征、概率或短依据，必须一并提供并验证，不能用缺省值冒充历史输出。在线 `evaluate` 仍需要程序、模型和全部必需输入。
 
@@ -49,6 +49,58 @@ evaluate_predictions → 对齐并校验历史预测 ─┘
 校验金标 ID 与预测 ID 各自唯一、集合完全一致，再按金标顺序处理。拒绝未知状态、越界金标、同一行声称 `VALID` 却缺少合法预测等矛盾。对多目标，沿用[整体失败优先](/docs/engine/aggregation)。历史无效行没有可用预测时允许 `prediction=None`，不能把无效状态当成新的业务类别。
 
 报告中**覆盖齐全不代表输出全部有效**。无效行占真实类别的支持数，影响召回率、准确率和平均效用；它没有合法的预测类别，不会增加任一类别的预测数。只看有效行的指标可以用于诊断，不能替换正式指标。
+
+### 五种状态如何往返
+
+`PredictionInput.from_record(record, targets)` 按 Target 名把 `predicted` 映射回 `prediction_field`，保留 `status`，不拷贝历史得分或调用 ID。外部原始非法值也先由导入方置为 `None`，仅在已知原因时填具体状态。包入口只接收这样的规范记录：
+
+| 声明状态 | 全部必需标签合法 | 部分合法，其余缺省或 `None` | 无可用预测 |
+| --- | --- | --- | --- |
+| `VALID` | 重新评分 | 拒绝 | 拒绝 |
+| `MISSING_LABEL` | 拒绝 | 缺失，零分 | 缺失，零分 |
+| `INVALID_LABEL` | 拒绝 | 越界，零分 | 越界，零分 |
+| `FORMAT_ERROR` | 拒绝 | 格式失败，零分 | 格式失败，零分 |
+| `INVALID_OUTPUT` | 拒绝 | 原因未知，零分 | 原因未知，零分 |
+
+逐项拒绝仍携带越界值或自相矛盾的状态。这里的“无可用预测”必须有已执行且模型回答无效的来源证据。`SampleEvaluator.evaluate(gold, item.prediction, status=item.status)` 保留已确认原因；不能看到 `None` 就把越界重写成缺失。若自定义策略还需明细未保存的字段，拒绝复算该策略。
+
+### 离线实验：一个业务标签也叫 INVALID
+
+```python
+from collections import Counter
+from itertools import product
+
+labels = {"VALID", "INVALID"}
+states = ("VALID", "MISSING_LABEL", "INVALID_LABEL", "FORMAT_ERROR", "INVALID_OUTPUT")
+
+def check(status, values):
+    if status not in states or any(v is not None and v not in labels for v in values):
+        raise ValueError("not normalized")
+    if (status == "VALID") != all(v in labels for v in values):
+        raise ValueError("status mismatch")
+    return status, values
+
+for size in (1, 2):
+    for values in product(("VALID", "INVALID", None), repeat=size):
+        for state in states:
+            try:
+                restored = check(state, values)
+            except ValueError:
+                assert (state == "VALID") == (None in values)
+            else:
+                assert restored == (state, values)
+                assert (state == "VALID") == (None not in values)
+
+cells, invalid = Counter(), Counter()
+for state, value in (("VALID", "INVALID"), ("FORMAT_ERROR", None)):
+    check(state, (value,))
+    if state == "VALID":
+        cells["VALID", value] += 1
+    else:
+        invalid["VALID"] += 1
+assert cells["VALID", "INVALID"] == invalid["VALID"] == 1
+assert sum(cells.values()) + sum(invalid.values()) == 2
+```
 
 ## 离线实验：同一份预测，两种效用
 

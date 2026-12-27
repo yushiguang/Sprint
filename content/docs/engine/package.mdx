@@ -24,11 +24,12 @@ program = restore_program(asset, definition=definition)
 verify_program(program, asset=asset, profile=profile, cases=fixture_cases)
 evaluator = DatasetEvaluator(
     targets=(target,), evaluation=policy, task_lm=task_lm,
+    task_adapter=task_adapter, event_handler=on_event,
     runtime=RuntimeConfig(num_threads=4), prediction_sink=sink,
 )
 report = evaluator.evaluate(
     program=program, dataset=testset,
-    candidate_ref=(asset.search_run_id, asset.candidate_id),
+    candidate_ref=(asset.search_run_id, asset.candidate_id), control=control,
 )
 ```
 
@@ -36,10 +37,14 @@ report = evaluator.evaluate(
 
 | 公共入口 | 对外承诺的内容（节选） |
 | --- | --- |
-| 包顶层 | `ClassificationTarget`、`ClassificationTask`、`Dataset`、`EvaluationPolicy`、`GEPAConfig`、`RuntimeConfig`、`ExecutionControl`、`OptimizationEngine`、`DatasetEvaluator`、`ExecutionFailed`、`ExecutionCancelled` |
-| `program`、`assets` | 标准构建器、输入与程序定义、受控资产的导出、恢复和验证 |
+| 包顶层 | `ClassificationTarget`、`ClassificationTask`、`Dataset`、`EvaluationDataset`、`EvaluationPolicy`、`GEPAConfig`、`RuntimeConfig`、`ExecutionControl`、`OptimizationEngine`、`DatasetEvaluator`、`ExecutionFailed`、`ExecutionCancelled` |
+| `program`、`assets` | 标准构建器、输入、`ProgramDefinition`、`ProgramContract`、受控资产的导出、恢复和验证 |
 | `scoring`、`metrics`、`feedback` | 内置策略、扩展协议及传给可信业务函数的上下文 |
-| `events`、`results` | 事件和进度负载、停止快照、[回放输入 `PredictionInput`](/docs/engine/replay)、搜索与评价结果、运行统计、部分结果、明细交付协议 |
+| `events`、`results` | 事件和进度负载、停止快照、[回放输入 `PredictionInput`](/docs/engine/replay)、搜索与评价结果、`SearchIterationRecord`、`EvaluationComparison`、`compare_reports`、运行统计、部分结果、明细交付协议 |
+| `gateway` | 业务后端的 [bind 协议](/docs/engine/models)、`AttemptRecord`、`ModelRequestCancelled` |
+| `diagnostics` | `diagnose_dataset`、`DiagnosticPolicy`、`EvidenceSource`、`DiagnosticReport`、复核项和补样建议 |
+
+`OptimizationEngine` 与 `DatasetEvaluator` 构造时都可传 `task_adapter`、`runtime`、`event_handler` 和 `prediction_sink`。默认使用[分类解析器](/docs/engine/program)，自定义 Adapter 必须通过同一契约。评价的两个方法都接受 `dataset: EvaluationDataset`、可选 `candidate_ref` 和 `control`；`evaluate` 另传 `program`，`evaluate_predictions` 另传 `predictions`，后者不绑定 LM 或 Adapter。
 
 同一类型只定义一次，公开模块可以重新导出，不另建转换对象。用 `__all__` 列明支持的名称，并在文档中列出可供业务实现的协议。下划线目录、原始回调载荷、框架私有方法和诊断探针不属于公共接口。
 
@@ -52,6 +57,8 @@ src/classification_engine/
   program.py  assets.py        程序构建与恢复入口
   scoring.py  metrics.py       分类评分与报告指标
   feedback.py                  反馈与对照召回
+  diagnostics.py               开发集复核与补样建议
+  gateway.py                   网关绑定与中断协议
   events.py   results.py       业务可见的数据和接收协议
   _contracts.py                任务、配置与内部执行协议
   _runtime.py                  本次执行的控制、状态、统计与错误

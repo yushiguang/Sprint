@@ -60,6 +60,29 @@ assert render(restored) == render(original)
 
 ```python
 @dataclass(frozen=True)
+class ProgramDefinition:
+    definition_id: str
+    feature_version: str
+    label_versions: Mapping[str, str]
+    targets: tuple[ClassificationTarget, ...]
+    spec: ClassificationProgramSpec | None = None
+    factory_id: str | None = None
+
+@dataclass(frozen=True)
+class PredictorContract:
+    name: str
+    kind: str
+    fields: tuple[Mapping[str, JsonValue], ...]
+    config: Mapping[str, JsonValue]
+
+@dataclass(frozen=True)
+class ProgramContract:
+    feature_version: str
+    label_versions: Mapping[str, str]
+    targets: tuple[ClassificationTarget, ...]
+    predictors: tuple[PredictorContract, ...]
+
+@dataclass(frozen=True)
 class PredictorAsset:
     name: str
     instructions: str
@@ -80,7 +103,7 @@ assets = tuple(
 )
 ```
 
-- **定义**：标准程序保存[构建配置](/docs/engine/program)的值，类型用受支持的类型标识表示，不序列化 Python 类型对象。自定义程序由业务把 `definition_id` 映射到可信、带版本的工厂及初始化参数。不得从资产里的任意导入路径加载代码。
+- **定义**：`spec` 与 `factory_id` 恰选一项。标准程序保存[构建配置](/docs/engine/program)的值，类型用受支持的类型标识表示，不序列化 Python 类型对象。自定义程序由业务把 `factory_id` 映射到可信、带版本的工厂及初始化参数。`definition_id` 标识整份定义，`label_versions` 覆盖全部 Target。构建和导出时校验目标、字段与定义一致。不得从资产里的任意导入路径加载代码。
 - **结构契约**：记录有序的预测器名、类型、每个字段的输入或输出方向、名称、类型与约束、默认值、前缀和说明；另记每个 Target 的字段映射、有序标签和语义版本、特征版本、预测器固定配置。区分无默认值与默认 `None`。以构建定义为准核对固定部分，不从 `signature.dump_state()` 猜类型。
 - **可变参数**：保存每个预测器的完整指令和有序演示，不只保存相对父代的差异。演示仅允许经授权、与输入输出契约匹配且能无损往返的值。指令本身也可能包含样本内容，按受控资产管理。不能留存某个必要演示时，拒绝该导出，不静默删除。
 - **运行时对象**：不导出 LM、网关地址、密钥、回调、历史、`train`、`traces` 或任意 Python 对象。任务模型及其版本、Adapter、解码参数与[缓存策略](/docs/engine/cache)由清单引用的执行配置记录，恢复时重新注入。
@@ -105,6 +128,8 @@ search_run_id = search-7
     {id: "1", parents: ["0"], asset: asset-71, validation: scores-71}
   ]
   statistics = stats-7
+  iterations = sampling-7            受控抽样与轮次决策记录
+  verification = fixtures-7          分候选的合成验证基准
 ```
 
 引用必须解析到不可变版本，并能核对所读内容与写入时一致。版本未知要明确标记，不用当前最新配置补齐。评价策略是解释分数的依据，不是预测器的参数。若只为部署恢复候选 1，不必读取种子、训练集或反思模型；若要解释它为什么入池，才需要搜索清单和相应证据。

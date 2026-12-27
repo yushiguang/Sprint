@@ -39,9 +39,19 @@ class Dataset:
     version: str | None = None
     group_by: tuple[str, ...] = ()
 
+@dataclass(frozen=True)
+class EvaluationDataset:
+    examples: tuple[dspy.Example, ...]
+    split: str
+    version: str | None = None
+    group_by: tuple[str, ...] = ()
+
 dataset = Dataset(train, validation, test, version="reviews-v3",
                   group_by=("collection_id",))
+testset = EvaluationDataset(tuple(test), "test", dataset.version, dataset.group_by)
 ```
+
+`EvaluationDataset` 是 `evaluate` 和 `evaluate_predictions` 的单分区输入，不需要空的训练集。`split` 非空，原样写入报告和批次；`run` 从冻结的 `Dataset.test` 建立同样的 `test` 视图。允许单次临时评价不填版本；跨执行比较、复核和补样必须有可核验的不可变版本。版本标识不能代替成员与真值核对。
 
 业务层决定划分及采样配比，包不自动切分。一次运行固定成员、顺序、输入与特征版本、真值、分区、规则和对照库版本。运行中发现错标，裁决后发布新快照，不修改已经计入前沿的样本。对象带可变列表，单靠 `frozen=True` 不能保证深层不可变；执行前需固定副本或保证调用方不再修改。
 
@@ -58,7 +68,9 @@ dataset = Dataset(train, validation, test, version="reviews-v3",
 
 - **按入口校验**：`search` 要求非空 `train`、`validation`，允许 `test=None`；`run` 在搜索前还要检查 `test` 非空。独立评价要求所评数据非空且有真值。执行程序还要检查程序输入；[回放已有预测](/docs/engine/replay)则检查预测覆盖和评分所需字段。分开调度时，业务需保留训练、对照和验证的样本及分组清单，后续对照清单检查隔离，不能仅凭一份测试集证明无泄漏。
 - **拒绝启动**：必需分区缺失或为空、样本 ID 缺失或在快照内重复、指定的隔离 ID 缺失或跨区、输入缺失或类型错误、人工标签进入输入、必需 Target 缺标或越界。DSPy 3.5.1 中 `valset = valset or trainset`，尤其不能用空验证集悄悄回退。
-- **允许但提示**：完全相同输入、相同输入异标、标签或语言分布偏斜、关键类支持数不足。字段不存在与值为空是两件事。允许无摘要的任务应保留合法空字符串。
+- **隔离检查**：比较全部任务输入的规范化内容（包括上下文和特征版本，不含 ID、真值和历史预测；媒体按稳定内容引用）。训练或对照与验证或测试、验证与测试之间同输入即拒绝，不因 ID 不同或标签相同而豁免。分开执行时在业务隔离清单中保留这些受控指纹；无法验证的材料不能宣称通过独立验收。
+- **搜索预检**：若配置的 Recall 所指类别在验证集无真实支持，发请求前拒绝。Precision 的预测数不能预知，按[实际目标贡献](/docs/engine/objectives)处理。
+- **允许但提示**：同分区重复输入、同输入异标、已有实体标识但未指定 `group_by`、标签或语言分布偏斜、关键类支持数不足。异标送[人工复核](/docs/engine/diagnostics)，不擅自改标。字段不存在与值为空是两件事。允许无摘要的任务应保留合法空字符串。
 - **输出统计**：各分区的数量、类别支持数与比例、分组数、字段空值、可用的语言和长度分布。五个真 A 只能观察到 0、20%、40% 等离散召回率，提示风险但不替业务设门槛。
 
 多 Target 表按业务键和预测时刻对齐到同一行，每个正式 Target 都需要人工真值。只有上游或下游单独标注的材料应先分任务使用，不能靠空值补出端到端得分。
@@ -73,6 +85,7 @@ class ContrastGroup:
     group_id: str
     target: str
     examples: list[dspy.Example]
+    source: Literal["train", "derived", "synthetic"]
     explanation: str | None = None
     tags: tuple[str, ...] = ()
 
@@ -88,12 +101,12 @@ class ContrastLibrary:
 | 这本的新版译文更好。 | 书单只介绍《渡口》 | B |
 | 这本的新版译文更好。 | 书单同时介绍《渡口》和《旧城》，未指明哪本 | C |
 
-三条合成一组，说明原文已指明、依赖摘要唯一补足、摘要也有歧义的区别。允许同一条训练样本出现在多组，按 ID 校验内容与标注一致。对照不得与验证或测试共享样本及受隔离实体。参与修复后不能再当盲测。
+三条合成一组，说明原文已指明、依赖摘要唯一补足、摘要也有歧义的区别。`train` 引用训练行，按 ID 校验内容、标注和所有隔离键，可跨组复用。`derived` 从训练行派生，使用新 ID、记录来源并继承隔离键。`synthetic` 只指独立构造的对照，使用独立样本 ID，允许没有真实实体。三类都检查输入指纹及已知实体，不能与验证或测试重合。参与修复后不能再当盲测。
 
 首版按 Target 和真值、预测标签对筛组，用方向组织反馈。按组去重和限制长度见[5.4](/docs/engine/feedback)。标签相同不等于原因相同，未来再比较规则标签、语义检索和人工最小对照；第一版不在线调用嵌入模型。
 
 ## 训练采样是另一个问题
 
-先由业务层选择稳定、边界、困难和回归样本组成训练快照。GEPA 默认按 epoch 打乱，尾批用历史抽取次数较少的 ID 补齐。传入列表时，底层 Loader ID 是位置，不等于 `sample_id`，日志和结果需保存映射。
+先由业务层选择稳定、边界、困难和回归样本组成训练快照。GEPA 默认按 epoch 打乱，尾批用历史抽取次数较少的 ID 补齐。传入列表时，底层 Loader ID 是位置，不等于 `sample_id`，受控清单保存映射，[搜索结果](/docs/engine/compatibility)按抽样顺序保存实际 ID，公共日志只发数量。
 
 首版使用官方默认采样，预留 `next_minibatch_ids(loader, state)` 扩展。自定义采样时，GEPA 0.1.4 要求将 `reflection_minibatch_size` 设为 `None`，由采样器控制批大小。同轮可能多次取批，重放需记录实际 ID，不能只记迭代编号。任务内动态调权和按需加载重型媒体留待验证；长期样本池、复核冷却与跨任务更新始终由业务负责。

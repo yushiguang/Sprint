@@ -17,7 +17,7 @@ description: 区分样本评价、模型调用和真实尝试，复用 lm15.Usag
 
 ## 上报协议
 
-接口草案。`AttemptRecord` 是内部计量记录，既不是分类 `Prediction`，也不包含完整请求或响应。对每次发送，网关在发送前分配唯一 ID 并登记在途，结束时调用 [8.1 的 `on_attempt`](/docs/engine/models)。
+接口草案。`AttemptRecord` 是 `gateway` 模块公开给网关实现方的计量记录，不是公共事件或分类 `Prediction`，也不包含完整请求或响应。对每次发送，网关在发送前分配唯一 ID 并登记在途，结束时调用 [8.1 的 `on_attempt`](/docs/engine/models)。
 
 ```python
 from dspy.lm15 import Usage
