@@ -35,7 +35,7 @@ assert "sample_id" in example.labels()
 class Dataset:
     train: list[dspy.Example]
     validation: list[dspy.Example]
-    test: list[dspy.Example]
+    test: list[dspy.Example] | None = None
     version: str | None = None
     group_by: tuple[str, ...] = ()
 
@@ -49,14 +49,15 @@ dataset = Dataset(train, validation, test, version="reviews-v3",
 | --- | --- | --- |
 | `train` | 小批反思、父子同批复测 | 可与对照库共享 |
 | `validation` | 全验、前沿、合并比较 | 不直接提供题面用于改写，禁止从中召回反例 |
-| `test` | 完全不进 `compile`；结束后独立评价 | 与训练、对照、验证隔离 |
+| `test` | 不进 `compile`；仅 `run` 要求提供，供搜索结束后独立评价 | 与训练、对照、验证隔离 |
 | `ContrastLibrary` | 只供反思阅读，不因召回新增任务预测或得分 | 独立、可选；不是第四个评分分区 |
 
 先按业务实体和语义组隔离，再检查各类覆盖。同一书单下的短评共享摘要，按评论随机切分会泄漏背景。配置 `group_by` 时，明确各隔离键的取值来源；若要求多个实体分别隔离，应逐键检查，不能只查复合元组。
 
 ## 第一次模型调用前的检查
 
-- **拒绝启动**：分区空、样本 ID 缺失或跨三个分区重复、指定的隔离 ID 缺失或跨区、输入缺失或类型错误、人工标签进入输入、必需 Target 缺标或越界。DSPy 3.5.1 中 `valset = valset or trainset`，尤其不能用空验证集悄悄回退。
+- **按入口校验**：`search` 要求非空 `train`、`validation`，允许 `test=None`；`run` 在搜索前还要检查 `test` 非空。单独调用 `DatasetEvaluator` 只要求所评数据非空且有真值。分开调度时，业务需保留训练、对照和验证的样本及分组清单，后续对照清单检查隔离，不能仅凭一份测试集证明无泄漏。
+- **拒绝启动**：必需分区缺失或为空、样本 ID 缺失或在快照内重复、指定的隔离 ID 缺失或跨区、输入缺失或类型错误、人工标签进入输入、必需 Target 缺标或越界。DSPy 3.5.1 中 `valset = valset or trainset`，尤其不能用空验证集悄悄回退。
 - **允许但提示**：完全相同输入、相同输入异标、标签或语言分布偏斜、关键类支持数不足。字段不存在与值为空是两件事。允许无摘要的任务应保留合法空字符串。
 - **输出统计**：各分区的数量、类别支持数与比例、分组数、字段空值、可用的语言和长度分布。五个真 A 只能观察到 0、20%、40% 等离散召回率，提示风险但不替业务设门槛。
 

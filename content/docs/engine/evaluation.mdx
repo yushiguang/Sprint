@@ -7,7 +7,9 @@ description: 按统一分母计算核心指标，逐条保留失败和退化证�
 
 ## 先对齐，再统计
 
-独立评价同一份 `test` 上的原版和全部入池程序。每条预测经过同一个 `SampleEvaluator`，一边累计 `EvaluationStatistics`，一边输出 `PredictionRecord`。如果 50 个版本各跑 10,000 条，就有 50 万次样本执行，不能用搜索预算代替这个开销，也不能为了节省成本擅自截取验证均分 Top-K。
+`engine.run` 在同一份 `test` 上独立评价全部入池程序，包括索引 0 的原版，不能再次单独执行一遍原版。每条预测经过同一个 `SampleEvaluator`，一边累计 `EvaluationStatistics`，一边输出 `PredictionRecord`。如果 50 个版本各跑 10,000 条，就有 50 万次样本执行，不能用搜索预算代替这个开销，也不能为了节省成本擅自截取验证均分 Top-K。
+
+若需另行安排这笔开销，改用 [`engine.search`](/docs/engine/domain) 并保存候选。业务随后可逐个恢复程序，用同一评价策略和快照调用 `DatasetEvaluator`。只评价部分程序时报告必须说明覆盖范围。不能从 `validation_sample_scores` 逆推预测和理由，更不能把验证得分填入独立报告。
 
 沿用[六条预测](/docs/engine/objectives)。行是真值，列是预测，K 个业务标签外再加一个内部无效列：
 

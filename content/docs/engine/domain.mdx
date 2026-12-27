@@ -74,13 +74,24 @@ task = ClassificationTask(
 )
 engine = OptimizationEngine(task_lm=task_lm, reflection_lm=reflection_lm,
                             event_handler=on_event)
-result = engine.run(task)
-save_baseline(result.baseline)
-for candidate in result.candidates:
+search = engine.search(task)
+for candidate in search.candidates:
     save_candidate(candidate)
 ```
 
 矩阵见[5.1](/docs/engine/scoring)。若没有非对称代价和额外目标，单 Target 可使用 `EvaluationPolicy()` 加默认逐样本前沿。`frontier_type` 是包拟提供的参数，在 DSPy 调用时映射到 `gepa_kwargs`。
+
+## 三个入口，两个阶段
+
+| 调用 | 必需数据 | 交付 |
+| --- | --- | --- |
+| `engine.search(task, stop_condition=should_stop)` | `train`、`validation` | 公共 `SearchResult`，不启动独立评价 |
+| `evaluator.evaluate(program=restored, dataset=testset)` | 一个带真值的评价集 | 单程序 `EvaluationReport` 及逐条明细，不需要优化任务 |
+| `engine.run(task, stop_condition=should_stop)` | `train`、`validation`、`test` | `OptimizationResult`，含 `search` 和 `evaluation`（各版本报告与原版对比） |
+
+业务可以先保存搜索结果，另行安排评价；需要一站执行则直接选 `run`。**已经执行过 `search` 后不要再调用 `run` 接续**，它会从头搜索。停止函数可省略，作用域仅限搜索；[预算与取消](/docs/engine/budget)说明何时还会产生独立评价费用。
+
+`search.baseline` 指向 `search.candidates[0]`，不是第二份拷贝。业务存储按 `(task_id, candidate_id)` 关联，种子只写一次。完整任务通过 `result.search.baseline` 访问同一份原版。独立评价前重新绑定运行环境，不要求业务持久化 Python 进程。
 
 ## 不要求整个 Task 可以序列化
 
@@ -89,7 +100,8 @@ for candidate in result.candidates:
 | 生命周期 | 对象和保留内容 |
 | --- | --- |
 | 运行中 | `OptimizationEvent` 记录阶段变化，`OptimizationProgress` 是临时快照，`RuntimeStatistics` 统计请求、用量和耗时。搜索预算比例不等于全任务进度 |
-| 完成后 | `OptimizationResult` 区分原始 Baseline 与入池候选，保留评价、对比和统计。种子只评价一次，仍可按原始编号追溯谱系 |
-| 再使用 | `Candidate` 的核心资产是可恢复的程序状态，另存候选 ID、父代、指令预览、程序版本、数据与评价策略版本。事件日志不能代替该资产 |
+| 搜索结束 | `SearchResult` 含全部入池程序、谱系、验证均分、逐样本分数、目标与运行统计；验证分数不是独立报告 |
+| 完整运行结束 | `OptimizationResult` 组合搜索结果和独立评价结果，按 ID 比较修复与退化 |
+| 再使用 | `SearchCandidate` 的核心资产是可恢复的程序状态，另存候选 ID、父代、指令预览、程序版本、数据与评价策略版本。事件日志不能代替该资产 |
 
 需要重放时，还要知道派生特征、模型版本、解码参数、Adapter、依赖版本、种子与数据顺序。随机种子控制抽样，不保证远端生成逐字一致。具体恢复示例见[教师程序复用](/docs/engine/production)。

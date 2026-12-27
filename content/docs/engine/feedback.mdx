@@ -70,6 +70,31 @@ Boundary: 判断原文是否自足时，不能借用摘要中的书名。
 
 `Boundary` 必须来自已确认的组说明。没有该信息就省略。`B → A` 表示真值到预测方向，不意味着已证明错误原因。若要强调全局业务偏好，考虑在提案器统一说明，避免每条重复。
 
+## 可选：只说明这对标签的代价
+
+`ErrorCostFeedback` 默认不启用。业务可以把它放在 `ClassificationFeedback` 之后，使用与 `MatrixScorer` 同源的已校验矩阵。只比较当前 Target 上的两个方向，不向反思模型发送完整矩阵、Objectives 或准出条件。
+
+离线实验，提取其中的纯计算部分：
+
+```python
+def cost_feedback(matrix, gold, pred, *, valid=True):
+    if not valid or matrix is None or gold == pred:
+        return None
+    loss = 1 - matrix[gold][pred]
+    reverse = 1 - matrix[pred][gold]
+    if loss == reverse:
+        return None
+    return f"Target loss: {gold} → {pred}: {loss:g}; {pred} → {gold}: {reverse:g}."
+
+m = {"A": {"A": 1, "B": 0.6}, "B": {"A": 0, "B": 1}}
+assert cost_feedback(m, "B", "A") == "Target loss: B → A: 1; A → B: 0.4."
+assert cost_feedback(m, "A", "A") is None
+assert cost_feedback(m, "B", None, valid=False) is None
+assert cost_feedback(None, "A", "B") is None
+```
+
+精确匹配、无可解释矩阵的自定义函数和对称代价都不额外说明。`1` 与 `0.4` 是两次局部损失，不是概率，也不代表聚合后的程序损失。不能据此自动生成“全面收紧 A 类”之类的业务规则。是否比仅给当前分数更有效，留作[反思对照实验](/docs/engine/reflection)。
+
 ## 何时召回，何时不召回
 
 - **正确**：给简短正向反馈，保护原来答对的场景。整批满分时官方搜索可能直接跳过。不能把“得分非零”当成分类正确。
