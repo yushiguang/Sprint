@@ -1,0 +1,238 @@
+---
+title: 6.5　接入 DSPy、提取候选与验证兼容性
+description: 一次官方 compile 如何交付全部程序、还原样本 ID、核对回调语义，并识别被框架容错隐藏的评分异常。
+---
+
+`compile()` 正常返回只能说明框架交回了一个程序，不能证明引擎已经取得所有候选、每条评分都有效，或业务任务已经完成。首版在官方入口两侧做校验与转换，不复制 GEPA 搜索循环。
+
+## 哪些对象可以传给业务
+
+| 归属 | 对象 | 边界 |
+| --- | --- | --- |
+| DSPy 原生 | `Example`、`Module`、`Signature`、`Predict`、`Prediction`、`Image`、兼容 LM 与 Adapter | 调用方可直接构建和使用，不另包一层同义对象 |
+| 分类引擎 | Target、Dataset、评价策略、报告、`SearchCandidate`、`SearchResult`、运行统计与事件 | 对外承诺分类语义和交付格式 |
+| GEPA 接入层内部 | `GEPAState`、`GEPAResult`、`DspyGEPAResult`、`CandidateProposal`、`EvaluationBatch`、原始事件和停止器 | 仅在适配器中读取，不传给业务停止函数或事件处理器 |
+
+## 从配置到官方调用
+
+接口草案。按任务新建优化器、停止器、回调和错误状态。每个任务绑定自己的 `dspy.context`，不在并发任务间反复修改全局 `dspy.configure`。先检查 Predictor 是否显式绑定了其他 LM，以免绕过注入的网关。下面两个 LM 已按[模型接入约定](/docs/engine/models)绑定，关闭 DSPy 响应缓存与网络重试。第一版只优化普通指令，拒绝带 Flex 代码优化的任务。
+
+```python
+class GEPARunner:
+    def run(self, task: ClassificationTask, context: OptimizationContext) -> SearchResult:
+        config = task.optimizer
+        # 包装 5.7 的纯评分适配器，发生未预期异常时先记录再抛出
+        metric = guard_metric(
+            GEPAMetricAdapter(context.sample_evaluator, task.evaluation,
+                              task.contrast_library),
+            context.errors,
+        )
+        observer = GEPACallbackAdapter(context)
+        stopper = GEPAStopAdapter(context)
+        optimizer = dspy.GEPA(
+            metric=metric, failure_score=0.0, perfect_score=1.0,
+            warn_on_score_mismatch=True, track_stats=True, track_best_outputs=False,
+            max_metric_calls=config.max_metric_calls,
+            reflection_lm=context.reflection_lm,
+            instruction_proposer=build_guarded_proposer(task, config.reflection, context),
+            reflection_minibatch_size=config.reflection_minibatch_size,
+            skip_perfect_score=True, add_format_failure_as_feedback=False,
+            candidate_selection_strategy=config.candidate_selection_strategy,
+            component_selector=config.component_selector,
+            use_merge=config.use_merge, max_merge_invocations=config.max_merge_invocations,
+            num_threads=context.runtime.num_threads, seed=config.seed,
+            gepa_kwargs={
+                "frontier_type": config.frontier_type,
+                "acceptance_criterion": "strict_improvement",
+                "val_evaluation_policy": "full_eval",
+                "cache_evaluation": False,
+                "callbacks": [observer], "stop_callbacks": [stopper],
+            },
+        )
+        context.check_not_cancelled()
+        with dspy.context(lm=context.task_lm, adapter=context.task_adapter,
+                          callbacks=context.dspy_callbacks, disable_history=True):
+            try:
+                optimized = optimizer.compile(
+                    student=context.checked_program(task.program),
+                    trainset=task.dataset.train, valset=task.dataset.validation,
+                )
+            except Exception as exc:
+                context.check_search_exit(cause=exc)  # 优先抛出已登记的根因或确认的取消
+                raise
+        context.check_search_exit()
+        return extract_gepa_result(optimized.detailed_results, context)
+```
+
+`GEPAStopAdapter` 检查错误、取消与搜索停止请求，并把[状态快照](/docs/engine/budget)交给可选业务函数。预算停止器由官方追加，不要重复创建。`check_search_exit` 同时处理正常返回和异常出口，按[已确认的中断证据](/docs/engine/retries)、致命错误和实际覆盖裁决。`test` 不传入 `compile`。
+
+`checked_program` 校验[任务解析与轨迹契约](/docs/engine/program)，保留原预测器名称和复制语义。`build_guarded_proposer` 返回 [InstructionProposer 子类](/docs/engine/reflection)，在每次进入及每个组件请求前检查错误和取消。首个非取消异常（包括过滤、解析和空白指令）先登记再抛；GEPA 再次进入时直接抛出已登记原因，不再请求模型。返回前校验应更新组件与非空指令。没有执行的分支不强求改写。
+
+保护不能只包住提案器：上游构建反思材料时也可能吞错。按轮记录抽样、实际执行的组件、材料构建、提案开始与结束。只有明确的满分或未执行目标组件等才算正常跳过。应有材料却无轨迹、提案开始却无结果也无跳过证据时，登记 `INTEGRATION`，停止下一轮并拒绝封存；不靠 `on_error` 一项判断。[11.5](/docs/engine/adapter-tests)给出可重复的反例。
+
+## 把候选变为可复用的结果
+
+`track_stats=True` 时，`optimized.detailed_results.candidates` 中是按索引排列的 `dspy.Module`。例如父代为 `[[None], [0], [0], [1], [1, 2]]`，则 0 是种子，3 来自 1，4 由 1、2 合并。被拒绝的草稿不在其中。`best_idx` 只表示验证均分最高的索引，平分取首个，不能替业务准出。
+
+接口草案：
+
+```python
+@dataclass(frozen=True)
+class SearchCandidate:
+    candidate_id: str
+    program: dspy.Module
+    parent_ids: tuple[str, ...]
+    validation_score: float | None
+    objective_scores: Mapping[str, float]
+    validation_sample_scores: Mapping[str, float]
+    discovery_metric_calls: int | None
+
+@dataclass(frozen=True)
+class SearchIterationRecord:
+    iteration: int
+    branch: str
+    parent_ids: tuple[str, ...]
+    minibatches: tuple[tuple[str, ...], ...]
+    outcome: str
+    candidate_id: str | None
+
+@dataclass(frozen=True)
+class SearchResult:
+    run_id: str
+    candidates: tuple[SearchCandidate, ...]
+    baseline_id: str
+    optimizer_best_id: str | None
+    seed: int
+    iterations: tuple[SearchIterationRecord, ...]
+    statistics: SearchStatistics
+    runtime_statistics: RuntimeStatistics
+    sample_sets: SampleSetResult | None = None
+
+    @property
+    def baseline(self) -> SearchCandidate:
+        return self.candidates[0]
+
+def extract_candidates(details, validation):
+    sample_ids = tuple(row.sample_id for row in validation)
+    positions = set(range(len(sample_ids)))
+    objectives = details.val_aggregate_subscores
+    result = []
+    for i, program in enumerate(details.candidates):
+        scores = details.val_subscores[i]
+        if set(scores) != positions:
+            raise ValueError(f"Incomplete validation coverage for candidate {i}")
+        result.append(SearchCandidate(
+            candidate_id=str(i), program=program,
+            parent_ids=tuple(str(p) for p in details.parents[i] if p is not None),
+            validation_score=details.val_aggregate_scores[i],
+            objective_scores={} if objectives is None else dict(objectives[i]),
+            validation_sample_scores={sample_ids[j]: s for j, s in scores.items()},
+            discovery_metric_calls=details.discovery_eval_counts[i],
+        ))
+    return tuple(result)
+```
+
+转换前校验非空候选、各数组长度、种子标记、父代引用和验证集样本 ID 唯一性。`baseline_id="0"`，`optimizer_best_id=str(details.best_idx)`。跨运行存储时加上[本次搜索的 `run_id`](/docs/engine/lifecycle)。按启动时冻结的验证集将列表位置映射回样本 ID，不依赖并发返回顺序。目标缺键保留缺失，不补零。
+
+`iterations` 属于受控结果，不是公共事件副本。按每次 `on_minibatch_sampled` 的顺序把位置转换成训练 `sample_id`，保留批次边界、顺序和重复，不从 `seed` 反推。跳过、拒绝也保留，未入池的 `candidate_id=None`；没有反思抽样的合并轮用空元组。将合并比较用的验证样本与训练批次区分开。公共事件仍然只发计数。
+
+| 官方字段 | 使用注意 |
+| --- | --- |
+| `val_subscores` | 默认保留逐题标量，不能还原完整标签、依据或置信度 |
+| `val_aggregate_subscores` | 按候选记录的目标均值，不是逐题分数 |
+| `per_val_instance_best_candidates`、`per_objective_best_candidates`、`objective_pareto_front` | 逐题或逐指标胜者与最高值，不等于最终抽样概率 |
+| `discovery_eval_counts` | 在计入该次全验前记录的预算位置，不是完成该候选后的累计量 |
+| `total_metric_calls`、`num_full_val_evals`、`seed` | 搜索结束时核对预算、全验次数和种子；不包含独立评价 |
+
+`details.to_dict()["candidates"]` 对普通组件只提取指令映射。业务应从 `candidate.program` 导出[候选参数](/docs/engine/assets)，并另存结构、字段、依赖与模型配置版本。恢复示例见[跨进程恢复](/docs/engine/restoration)。不要把运行连接、凭据或带敏感材料的整个任务对象写入候选。
+
+## 事件不能只按名字映射
+
+重跑 [6.4 的探针](/docs/engine/budget)，用下表检查真实含义。示例预算 3、实际 6，有一轮搜索和两个版本。表格省略了部分事件。
+
+| 官方回调 | 本例观察 | 引擎处理 |
+| --- | --- | --- |
+| `on_optimization_start` → `on_valset_evaluated` | 种子 0，均分 0.5 | 记录种子覆盖；此时预算 Hook 尚未注册 |
+| `on_iteration_start`、`on_candidate_selected`、`on_minibatch_sampled` | 第 1 轮选中 0 | 记录父代和实际样本 ID；不向业务传 `state` |
+| `on_evaluation_start/end`、`on_budget_updated` | 预算依次到 3、4、6 | 读累计量，不把每个值相加；种子不能重复记账 |
+| `on_reflective_dataset_built`、`on_proposal_start/end` | 材料可能含原文、诊断信息 | 仅投影必要元数据；草稿不等于入池候选 |
+| `on_valset_evaluated` → `on_candidate_accepted` | C1 的 `average_score=0.5`，随后 `new_score=1.0` | 前者是验证均分，后者是接受判断的小批总分 |
+| `on_iteration_end` → `on_optimization_end` | 一轮时 `total_iterations=0`，仅种子时为 -1 | 这个版本使用从 -1 起算的内部索引；统计实际迭代事件，单独记录中断 |
+
+实际顺序中反思位于父代、子代两次小批评价之间。`on_evaluation_skipped`、`on_candidate_rejected` 和 `on_merge_*` 分开统计。通过 `callbacks` 观察搜索，不解析进度条。预算进度、程序调用和真实请求分别来自 GEPA、DSPy 上下文、注入的模型网关。以调用 ID 关联，以网关为实际请求和 Token 权威来源，不重复相加。
+
+## 离线实验：评分函数抛错，为什么仍有结果？
+
+种子全验走 `Evaluate`，普通变异子代全验走默认采集轨迹的 `batch_evaluate`。两条路径都可能把失败转换成零分。以下实验故意使第二条的评分函数失败；控制台出现异常日志是预期现象。这里直接使用官方接口，只跑种子，不走引擎预算校验。
+
+```python
+from threading import Lock
+import dspy
+from dspy.utils import DummyLM
+
+class ExecutionErrorTracker:
+    def __init__(self):
+        self.lock = Lock()
+        self.first = None
+
+    def record(self, error):
+        with self.lock:
+            if self.first is None:
+                self.first = error
+
+    def raise_if_failed(self):
+        with self.lock:
+            error = self.first
+        if error is not None:
+            raise error
+
+def guard_metric(metric, errors):
+    def guarded(gold, pred, trace=None, pred_name=None, pred_trace=None):
+        try:
+            return metric(gold, pred, trace, pred_name, pred_trace)
+        except Exception as exc:
+            errors.record(exc)
+            raise
+    return guarded
+
+def broken(gold, pred, trace, pred_name, pred_trace):
+    if gold.text == "second":
+        raise ValueError("scorer bug")
+    return float(gold.label == pred.label)
+
+errors = ExecutionErrorTracker()
+optimizer = dspy.GEPA(
+    metric=guard_metric(broken, errors), reflection_lm=DummyLM([]),
+    max_metric_calls=2, track_stats=True, use_merge=False, num_threads=1,
+)
+def case(text):
+    return dspy.Example(text=text, label="A").with_inputs("text")
+
+with dspy.context(lm=DummyLM([{"label": "A"}, {"label": "A"}]),
+                  adapter=dspy.JSONAdapter()):
+    program = optimizer.compile(student=dspy.Predict("text -> label"),
+                                trainset=[case("train")],
+                                valset=[case("first"), case("second")])
+assert program.detailed_results.val_subscores == [{0: 1.0, 1: 0.0}]
+try:
+    errors.raise_if_failed()
+except ValueError as exc:
+    assert str(exc) == "scorer bug"
+else:
+    raise AssertionError("An invalid search must not be reported as successful")
+```
+
+两个预测其实都正确。只有在边界先记录错误，返回后才能区分“评分代码坏了”和“模型错了一题”。标准程序已识别的格式失败按[整体零分](/docs/engine/aggregation)处理，不把所有异常改写为格式问题。
+
+每次任务独立、线程安全地保存首个致命原因。模型网关重试耗尽、策略函数和关键适配器同样要在可控边界记录。停止器检查失败标记，`compile` 返回后和独立评价前再次检查。GEPA 的 `notify_callbacks` 可能只记录回调异常，不要通过在观察事件里 `raise` 实现取消。错误记录不能覆盖所有框架内部路径，仍须核对样本覆盖与事件完整性。
+
+`context.dspy_callbacks` 用于跟踪程序执行，和 `gepa_kwargs["callbacks"]` 观察搜索过程的职责不同。尤其当模块在评分前抛错时，评分保护根本没有机会运行。[7.4 的并行实验](/docs/engine/failures)演示如何识别这一类失败。
+
+## 版本升级的验收清单
+
+首版先精确锁定通过验证的 `dspy==3.5.1`、`gepa==0.1.4`，记录 Engine、DSPy、GEPA、Python 版本。业务可能有依赖冲突，只有验证过多个组合才放宽范围，见[依赖锁定与兼容范围](/docs/engine/dependencies)。接入代码集中处理运行、Metric、提案、事件、停止与结果转换，不把版本判断散布在业务策略里。
+
+1. **评分**：复跑[缺键和零分](/docs/engine/objectives)、[五参数回调](/docs/engine/integration)及上面的异常实验。另测并行评分和下游故障。
+2. **搜索**：检查种子、跳过、等分拒绝、接受、双父代合并、预算超量和自定义停止组合。
+3. **事件**：核对顺序、计数基准、全验分与接受分、种子预算和拒绝原因。字段仍存在不代表语义没变。
+4. **材料与资产**：检查[最终反思请求](/docs/engine/reflection)、辅助字段缺失、多模态透传、状态导出和同结构恢复。真实网关的计费、上下文限制与效果不能由 `DummyLM` 证明。

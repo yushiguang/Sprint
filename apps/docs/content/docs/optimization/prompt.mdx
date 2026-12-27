@@ -1,0 +1,42 @@
+---
+title: 指令、演示与最终模型请求
+description: 拆开一个真实的预测调用，辨认 GEPA 可以替换的文本与反思模型实际看到的内容。
+---
+
+如果一份提示词包含角色、任务、规则、输入模板和输出约束，`current_instruction` 是其中哪一部分？答案取决于这些内容**存在哪里**。同一句“订单已结束”，写在指令里是固定先验，放在输入字段中则是每个订单可能不同的事实。
+
+## 从一个字段跟到模型请求
+
+沿用[分类程序](/docs/optimization/program)中的 `student` 和 `case`。以下只渲染提示，不发请求：
+
+```python
+demo = dspy.Example(text="只问办理条件", label="CONSULT").with_inputs("text")
+student.demos = [demo]
+rendered = dspy.ChatAdapter().format(
+    student.signature, student.demos, dict(case.inputs())
+)
+print(rendered)
+
+child = student.deepcopy()
+child.signature = child.signature.with_instructions(
+    "先区分历史事件与当前要求，再按当前要求分流。"
+)
+assert child.signature.instructions != student.signature.instructions
+assert child.demos == student.demos
+```
+
+查看渲染结果时，找出三处不同来源的信息：
+
+| 来源 | 例子 | 普通 GEPA 指令变异是否直接改它 |
+| --- | --- | --- |
+| `signature.instructions` | 角色、判别规则、写在文档字符串里的格式要求 | 会，按整个预测器替换 |
+| 字段定义与 Adapter | `label` 的合法类型、字段说明、响应组织方式 | 不会 |
+| `demos` 与本次 `inputs` | 一条已知答案的示范、当前待分类消息 | 不会 |
+
+`Predict` 解析 LM、配置、签名和演示，Adapter 处理模型原生能力、渲染提示、构造请求并解析答案。手动 `format()` 只能检查这一层的表示；工具、媒体和供应商协议可能进一步改变请求。调试可在隔离的示例上用 `dspy.inspect_history(n=1)` 检查最近调用。并发任务不要靠“最后一次”推断某个样本发过什么，也不要把含隐私的历史写入公开日志。
+
+## “让反思模型看完整 Prompt”有两种含义
+
+默认[提案器](/docs/optimization/reflection)读到目标预测器的**完整当前指令**和选中执行记录中的输入、生成输出、反馈。它不自动拿到所有模块的指令、所有演示或发送给供应商的原始请求。要让它判断某个固定演示是否误导模型，需另提供那条演示和来源，不能从输出猜测。
+
+若把 `Role`、`Task`、`Rules` 都写在文档字符串里，Markdown 标题并不会产生三个可冻结的组件。`component_selector` 选择的是预测器。当前教程沿用完整指令；只有确实需要逐段写权限时，才值得做[固定段与结构化改写实验](/docs/optimization/research)。

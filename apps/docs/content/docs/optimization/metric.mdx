@@ -1,0 +1,48 @@
+---
+title: Metric 为什么可能被调用两次
+description: 跟踪同一条工单，从全局评分走到预测器级反馈，分清 trace、pred_trace 和真实调用次数。
+---
+
+“退款已到账，我要投诉。”上游提取了“退款”，下游据此输出 `REFUND`。最终标签错了，应该给哪个模块写反馈？先确认本轮 GEPA 在问什么。
+
+## 五个参数分别来自哪一层
+
+| 参数 | 这个例子中的内容 |
+| --- | --- |
+| `gold` | 完整 Example，含原文、`COMPLAINT` 和人工理由 |
+| `pred` | 整个程序最终返回的 Prediction，即便正为上游写反馈也是如此 |
+| `trace` | 请求反馈时可见的执行记录，例如先提取再分类 |
+| `pred_name` | 本轮选中的预测器名；普通评分为 `None` |
+| `pred_trace` | 针对该预测器选中的一次调用，列表元素为 `(predictor, inputs, outputs)` |
+
+以下函数兼容普通 DSPy 评分和 GEPA 五参数反馈。使用 `is None` 判断阶段，不依赖预测器名字是否为非空字符串。
+
+```python
+import dspy
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    score = float(pred.label == gold.label)
+    if pred_name is None:
+        return score
+    evidence = f"预测 {pred.label}，标注 {gold.label}。{gold.reason}"
+    if pred_name == "extract" and pred_trace:
+        _, inputs, outputs = pred_trace[0]
+        evidence += f" 原文：{inputs['text']}；提取：{outputs.intent}。检查时间状态和当前请求。"
+    return dspy.Prediction(score=score, feedback=evidence)
+```
+
+`extract` 分支假设模块输出 `intent`。如果目标改为路由器，证据应包括它真正收到的上游特征，而非假设它看到了全文。模块反馈可以不同，程序总分应一致；适配器发现反馈分与原评分不同会沿用原评分，默认给出警告。另设独立目标见[多目标评价](/docs/optimization/objectives)。
+
+## 一次预测，两次询问
+
+1. `DspyAdapter.evaluate` 在普通程序上执行预测并评分。即使启用了轨迹采集，评分时的 `trace` 仍可能是 `None`。
+2. 若需要反思，`make_reflective_dataset` 从已有记录选择目标调用。`GEPA.compile` 构造的反馈函数带五个参数再问一次 Metric，复用之前的程序输出，不重新请求分类模型。
+3. 对应样本进入 `Inputs`、`Generated Outputs`、`Feedback`。如果只返回数字，默认反馈只有分数。普通全验、整批满分跳过或没有匹配轨迹时，不会按相同路径再请求一次诊断。
+
+所以不要在每次判分时写入一份“新预测”，也不要无条件向外部模型请求诊断。一次程序执行可以有两个预测器、两次评分函数调用，却只有一个样本评估预算单位。详见[预算算例](/docs/optimization/budget)。
+
+## 两个容易误归因的地方
+
+DSPy 3.5.1 在轨迹里按签名匹配，多个成功调用可能随机选一条，`pred_trace` 并不是完整调用历史。两个同签名预测器应分别制造明显不同的输出，检查样本是否串位。要复原当前指令，优先查当轮候选字典；反馈封装器中的预测器引用不等于当轮指令快照。
+
+默认 `add_format_failure_as_feedback=False`。若开启，解析失败可以走单独的格式提示路径，未必进入自定义反馈分支。用同一条合法和非法输出分别检查分数与轨迹；不要把缺图、超时和标签错误都解释成业务定义错误。

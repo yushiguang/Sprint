@@ -1,0 +1,98 @@
+---
+title: 9.1　执行事件、临时进度与正式结果
+description: 将调用方需要的事实、最新状态、运行统计和交付物分开，定义一个可版本化的事件接口。
+---
+
+业务端希望在优化期间显示“新指令已通过小批比较”，刷新页面后看到“正在评价第 2 个程序”，执行结束后还能下载各条书评的预测结果。这三件事需要不同的数据。首版不要求业务从几千行日志里重建任何一份正式报告。
+
+## 先决定读哪个对象
+
+| 问题 | 入口 | 语义 |
+| --- | --- | --- |
+| 刚刚发生了什么？ | `event_handler(event)` | `OptimizationEvent` 是一次已观察到的变化，可用于执行时间线 |
+| 现在执行到哪里？ | 同一回调中的 `PROGRESS` 事件 | 引擎推送完整的 `OptimizationProgress` 快照，客户端查询业务缓存 |
+| 请求了多少次、花了多少 Token？ | 快照和结果内的 `RuntimeStatistics` | 按[网关尝试记录](/docs/engine/usage)汇总，附覆盖信息，不按事件条数计费 |
+| 哪些版本可以恢复，哪些报告完整？ | 同步调用的返回值或中断异常 | 以已校验的[搜索结果](/docs/engine/compatibility)、[评价报告](/docs/engine/evaluation)和[部分结果](/docs/engine/cancellation)为准 |
+| 如何复查每条预测？ | 评价明细批次 | 受控交付 `PredictionRecord`，不走可丢失的进度通知 |
+
+`event_handler` 可省略。不注册时没有实时进度推送，但统计、停止条件、错误保护和正式结果不受影响。包不提供进度查询、数据库、WebSocket 或日志服务。需要跨进程展示时，由持有本次执行的 Worker 把事件交给业务层。
+
+## 一个公共事件信封
+
+接口草案。`mode` 表示执行模式，[已有预测回放](/docs/engine/replay)同属 `evaluate`。`state` 是产生该事件时的任务状态。下例给出两个有明确类型的负载，完整集合见下表。
+
+```python
+@dataclass(frozen=True)
+class StateChanged:
+    previous: str | None
+    error_code: str | None = None
+
+@dataclass(frozen=True)
+class SearchStopped:
+    reason: Literal["BUDGET", "CONDITION", "REQUESTED"]
+    metric_calls: int
+    candidate_count: int
+
+@dataclass(frozen=True)
+class OptimizationEvent:
+    schema_version: int
+    run_id: str
+    seq: int
+    mode: Literal["search", "run", "evaluate"]
+    state: str
+    elapsed_seconds: float
+    kind: str
+    payload: EventPayload
+
+class EventHandler(Protocol):
+    def __call__(self, event: OptimizationEvent) -> None: ...
+```
+
+`EventPayload` 是固定负载类型的联合，不是 `dict[str, Any]`。用 `kind` 校验负载类型和合法状态。`STATE_CHANGED` 的目标状态就是信封的 `state`；失败阶段由 `previous` 标识。其他事件不会隐式改变生命周期。`elapsed_seconds` 用单调时钟从入口起算，业务需要绝对时间可另存 Worker 的启动时间与接收时间。
+
+`PROGRESS` 的信封和快照取自同一次采样，`run_id`、`mode`、`state` 和 `elapsed_seconds` 一致。直接用信封的 `seq` 判断同一次执行内快照的新旧，无需第二套版本号。
+
+## 第一版发送哪些事件
+
+| `kind` | 发出时机 | 最小负载 |
+| --- | --- | --- |
+| `STATE_CHANGED` | [状态机](/docs/engine/lifecycle)每次完成迁移，含首次进入校验和唯一终态 | 前态、可选错误码 |
+| `CANDIDATE_VALIDATED` | 观察到种子或新程序完成全验 | 轮次、候选 ID、父代 ID 元组、验证均分、覆盖数与应评数 |
+| `ITERATION_FINISHED` | 搜索轮次关闭，汇总本轮证据 | 轮次、分支、结果、可选原因码、父代与新候选 ID、可用的小批分数和累计预算 |
+| `SEARCH_STOPPED` | 主控校验并封存搜索结果 | 停止原因、实际样本评价数、含种子的候选数 |
+| `EVALUATION_FINISHED` | 一个独立评价程序的覆盖、指标及约定的明细交付均通过 | 来源搜索 ID（可空）、候选 ID、应评数、有效数、无效数、均分 |
+| `PROGRESS` | 有变化且达到[快照发布条件](/docs/engine/progress) | 一份完整的最新 `OptimizationProgress`，不是需要累加的增量 |
+
+`CANDIDATE_VALIDATED` 说明上游已报告全验，**不意味着程序已经导出或可以发布**。若后续查出评分代码故障，搜索仍会失败。`EVALUATION_FINISHED` 也不能代替 `run` 对所有报告的最终对齐。单独 `evaluate` 不产生搜索事件；只调 `search` 不产生独立评价事件。
+
+## 业务侧看见的时间线
+
+一次书评 `run` 中，种子和改写版都答对唯一的验证题。改写版只在训练小批上改善。以下只列出每份快照的部分字段，实际发送的是完整快照：
+
+```text
+ 1  STATE_CHANGED         VALIDATING
+ 2  PROGRESS              VALIDATING
+ 3  STATE_CHANGED         SEARCHING
+ 4  PROGRESS              SEARCHING   candidate_count=0
+ 5  CANDIDATE_VALIDATED   id=0  validation_mean=1.0  coverage=1/1
+ 6  PROGRESS              SEARCHING   candidate_count=1
+ 7  CANDIDATE_VALIDATED   id=1  validation_mean=1.0  coverage=1/1
+ 8  PROGRESS              SEARCHING   candidate_count=2
+ 9  ITERATION_FINISHED    iteration=1  ACCEPTED  minibatch_new_sum=1.0
+10  SEARCH_STOPPED        reason=BUDGET  metric_calls=4  candidate_count=2
+11  STATE_CHANGED         EVALUATING
+12  PROGRESS              EVALUATING  completed_rows=0     expected_rows=2000
+13  EVALUATION_FINISHED   id=0  valid=990  invalid=10  total=1000
+14  PROGRESS              EVALUATING  completed_rows=1200  expected_rows=2000
+15  EVALUATION_FINISHED   id=1  valid=997  invalid=3   total=1000
+16  PROGRESS              SUCCEEDED   completed_rows=2000  expected_rows=2000
+17  STATE_CHANGED         SUCCEEDED
+```
+
+`valid` 指输出可评分，不表示分类正确。真实测试精确率、召回率及原版退化要从报告读取。以上为拟议事件示例，下一节用[官方回调实验](/docs/engine/observers)核对前半段的实际顺序。
+
+## 版本和顺序
+
+同一 `run_id` 的公共事件从 `seq=1` 开始递增，按主控提交顺序分配；重试另开执行，不能跨执行比较序号。`seq` 不代表模型发送顺序、样本下标或 GEPA 轮次。每个负载在提交时复制必要值，列表改元组，嵌套映射冻结。业务不能通过事件修改程序或搜索状态。
+
+首版 `schema_version=1`。同版本只增可选字段，改变已有单位、含义或必填字段需升级版本。消费端遇到未知事件类型可跳过并标记观测不完整；未知版本不得按旧语义解释。执行日志如何去重、处理缺口和隐藏敏感材料，见[9.4](/docs/engine/event-delivery)。

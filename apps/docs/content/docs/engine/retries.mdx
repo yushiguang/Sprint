@@ -1,0 +1,98 @@
+---
+title: 8.5　超时、重试与格式回退
+description: 用脚本后端复现 DSPy 的重试次数及 Adapter 回退，定义何时可以重发、何时必须停止。
+---
+
+`num_retries=0` 不保证一次样本执行只发一个模型请求。多模块、[多回答](/docs/engine/cache)、Adapter 解析失败后换格式重问，以及[并行慢项重投](/docs/engine/failures)都能增加调用。要控制费用，必须先识别谁做出了“再发一次”的决定。
+
+## 网络重试只交给一方
+
+DSPy 3.5.1 的 `dspy.LM` 默认 `num_retries=3`，即初次尝试之外最多再试三次。若网关每次又允许三次尝试，持续出现可重试错误时，一次 LM 调用就可能产生 `4 × 3 = 12` 次实际发送。SDK 若另有重试，还会继续放大。
+
+首版生产路径显式设 `num_retries=0`，SDK 的隐式重试也由业务关闭或纳入同一尝试预算。自定义 DSPy 后端的 `complete` 只向业务网关发起一次逻辑调用；网关负责外部尝试、准入、超时、退避和逐次上报。若网关不开放这些能力，默认不在包里再包一层重试循环。
+
+## 离线实验：两次请求的两种原因
+
+在固定版本中，真实 `dspy.LM` 调用受控后端。`retry_after=0` 仅用于快速模拟限流；最后两组故意让第一份文本缺少输出字段。
+
+```python
+import dspy
+from dspy.lm15 import AuthError, Message, RateLimitError, Response, Usage
+from dspy.utils.exceptions import AdapterParseError, LMAuthError, LMRateLimitError
+
+class Script:
+    def __init__(self, answers):
+        self.answers, self.calls = iter(answers), []
+
+    def complete(self, request):
+        self.calls.append(request)
+        answer = next(self.answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return Response(id=None, model=request.model, finish_reason="stop",
+                        message=Message.assistant(answer), usage=Usage())
+
+def probe(answers, adapter, **options):
+    backend = Script(answers)
+    lm = dspy.LM("offline/review", engine=backend, cache=False, **options)
+    with dspy.context(lm=lm, adapter=adapter, disable_history=True):
+        try:
+            outcome = dspy.Predict("review -> label")(review="《渡口》好读。").label
+        except (LMAuthError, LMRateLimitError, AdapterParseError) as exc:
+            outcome = type(exc)
+    return outcome, backend.calls
+
+def busy():
+    return RateLimitError("busy", retry_after=0)
+
+answer = '{"label":"A"}'
+out, calls = probe([busy() for _ in range(4)], dspy.JSONAdapter())
+assert out is LMRateLimitError and len(calls) == 4
+out, calls = probe([busy(), answer], dspy.JSONAdapter(), num_retries=1)
+assert out == "A" and len(calls) == 2 and calls[0] == calls[1]
+out, calls = probe([busy(), answer], dspy.JSONAdapter(), num_retries=0)
+assert out is LMRateLimitError and len(calls) == 1
+out, calls = probe([AuthError("unauthorized"), answer], dspy.JSONAdapter())
+assert out is LMAuthError and len(calls) == 1
+out, calls = probe(["bad", answer], dspy.ChatAdapter(), num_retries=0)
+assert out == "A" and len(calls) == 2 and calls[0] != calls[1]
+out, calls = probe(["bad", answer], dspy.JSONAdapter(), num_retries=0)
+assert out is AdapterParseError and len(calls) == 1
+```
+
+限流重试时，两次使用同一份 `Request`。`ChatAdapter` 默认在本例的 `AdapterParseError` 后调用 `JSONAdapter`，请求已经不同。这是一次重新生成，不能只记成同一请求的传输重试。`JSONAdapter` 可能在发请求前选择较宽松的响应格式，也可能在本地修复文本，这些操作本身不等于再次调用模型。
+
+标准程序用[分类专用 JSONAdapter](/docs/engine/program)，不启用自动换格式重问。若选 `ChatAdapter`，需显式 `use_json_adapter_fallback=False`、通过等价的状态与轨迹测试，并在教师复用时保持一致。分类输出可识别的格式失败交给[整体零分规则](/docs/engine/aggregation)；反思提案没有合法新指令则按[提案失败](/docs/engine/failures)处理。GEPA 的批量提案失败还会触发逐项重调，即使单提案也须在[提案器入口](/docs/engine/compatibility)阻止第二次请求。
+
+## 网关怎样决定能否重发
+
+| 本次观察 | 首版建议 |
+| --- | --- |
+| 本地尚未发送，等待超时或取消 | 释放未发送的预留；取消不重试，排队超时不伪造一次模型调用 |
+| 供应商明确限流且允许稍后重发 | 遵守有效的 `Retry-After`、剩余时限和尝试预算，重新申请配额 |
+| 已确认请求没有送达的临时传输故障 | 可在同一逻辑请求内有限重试 |
+| 发送后断开、读取超时、服务端错误，是否完成未知 | 先查询状态；只有可验证的幂等保证或明确允许重复费用的业务政策才重发，否则按未知结果失败 |
+| 鉴权、账单、非法参数、上下文过长、模型不支持必需特性 | 不原样重试，不切换凭据、模型或偷偷截短内容 |
+| 已获得完成响应，后续解析、统计或保存失败 | 不重放模型；分别走输出校验、计量对账或结果重送 |
+
+网关把可识别的供应商异常转成 `dspy.lm15` 的错误类型，保留可用的状态码、请求 ID 和重试提示。DSPy 的 `dspy/clients/errors.py` 再映射成 `LMRateLimitError`、`LMAuthError` 等公开异常。不要靠匹配字符串判断可重试。DSPy 将某些超时和服务错误归为可重试，不证明原请求没有执行或计费。
+
+## 一个逻辑请求共用截止时间
+
+在网关入口用单调时钟计算截止点。排队、获取连接、传输、读取、退避和后续尝试共用剩余时间，不能每次重试都把总时限重置。跨进程传剩余期限或明确的绝对时限，不直接传另一台机器的单调时钟值。
+
+例如总时限 20 秒，排队用了 3 秒、首次请求用了 9 秒，只剩 8 秒。限流提示至少再等 10 秒，就直接结束；不能把提示截短为 8 秒再发。没有提示时可采用带随机抖动的有上限指数退避。等待期间可响应整次任务取消；尝试号、时限和次数都满足才能再次[申请配额](/docs/engine/limits)。
+
+每次发送都登记[用量与结果](/docs/engine/usage)，仅最后无法完成时向运行上下文登记致命错误并继续抛出。不要把首次可恢复的限流写入 `ExecutionErrorTracker`，否则第二次已成功，主控仍会判整个任务失败。进度回调出错也不得触发模型重试。
+
+### 取消请求不等于已经截断样本
+
+1. 网关在排队、发送与退避边界检查 `cancelled()`。确实放弃本次请求时，先调[绑定的 `on_cancel(request_id)`](/docs/engine/models)，再抛包公开的 `ModelRequestCancelled(request_id)`，不调 `on_failure`。发出过的尝试仍记账。只有主控能抛带部分结果的 `ExecutionCancelled`。
+2. 运行层按执行、阶段、批次与调用身份登记拦截，记录当时的原因。模块回调遇到包装异常时，沿异常链核对信号与本次拦截记录。不能把来自其他执行的信号或普通超时认作取消。已封闭阶段的迟到请求另行对账。
+3. [上游可能吃掉信号](/docs/engine/adapter-tests)。在受影响批次禁止发布新的全验成功事件或增加候选数。若已登记用户取消、同批确有拦截，且已核实该批没有产出有效评价，后续缺目标等**已知派生错误**可按取消收口，即使外层异常链为空。只凭取消标记、异常文案或 `ValueError` 类型均不足以归因；无法证明的独立异常照常登记，真实致命错误优先。
+
+正常取消若没有触发网关拦截，仍按[阶段与终态规则](/docs/engine/cancellation)处理，不要求额外制造一次失败请求。
+
+## 接入验收
+
+以上实验只验证 DSPy 的本地调用路径。真实网关还需验证：不同 Worker 共享限额，排队取消不会发送，超时后晚到的用量只结算一次，SDK 不会暗中重试，`Retry-After` 不会突破截止时间，任务与反思模型的记录可分别对账。没有这些证据时，不声称已经实现硬额度或恰好一次计费。
