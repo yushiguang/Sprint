@@ -63,12 +63,15 @@ class OptimizerRunner(Protocol):
 接口草案，省略失败与资源清理分支：
 
 ```python
-def run(self, task, *, stop_condition=None):
-    self.validate_for_run(task)  # 先检查 test，避免搜索完成后才发现缺数据
-    search = self.search(task, stop_condition=stop_condition)
-    self.check_not_cancelled()
-    evaluation = self.evaluate_candidates(search, dataset=task.dataset.test)
-    return OptimizationResult(search=search, evaluation=evaluation)
+def run(self, task, *, stop_condition=None, control=None):
+    ctx = self.begin_run(control=control, stop_condition=stop_condition)
+    task = self.validate_for_run(task, ctx)  # 固定快照并在搜索前检查 test
+    ctx.enter_search()
+    search = self.runner.run(task, ctx)
+    ctx.seal_search(search)
+    ctx.enter_evaluation()
+    evaluation = self.evaluate_candidates(search, dataset=task.dataset.test, context=ctx)
+    return ctx.succeed(OptimizationResult(search=search, evaluation=evaluation))
 ```
 
-上面是外层 `OptimizationEngine.run`。内层 `GEPARunner.run` 只负责配置转换、官方 `compile` 和结果提取，返回公共 `SearchResult`。单独调用 `engine.search` 正好在这个边界返回；后续不强制启动测试集推理。三种业务调用方式见[任务与结果](/docs/engine/domain)，实际 Runner 见[6.5](/docs/engine/compatibility)。
+上面是外层 `OptimizationEngine.run`。内层 `GEPARunner.run` 只负责配置转换、官方 `compile` 和结果提取，返回公共 `SearchResult`。单独调用 `engine.search` 封存搜索结果后即可返回。两者复用内部 Runner；`run` 不嵌套调用公共 `search`，以免提前写入成功终态。阶段切换时检查错误与取消，见[生命周期](/docs/engine/lifecycle)。三种业务调用方式见[任务与结果](/docs/engine/domain)，Runner 草案见[6.5](/docs/engine/compatibility)。

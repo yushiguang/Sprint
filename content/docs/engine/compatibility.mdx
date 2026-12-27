@@ -49,7 +49,8 @@ class GEPARunner:
             },
         )
         context.check_not_cancelled()
-        with dspy.context(lm=context.task_lm, adapter=context.task_adapter):
+        with dspy.context(lm=context.task_lm, adapter=context.task_adapter,
+                          callbacks=context.dspy_callbacks):
             optimized = optimizer.compile(
                 student=task.program, trainset=task.dataset.train,
                 valset=task.dataset.validation,
@@ -80,6 +81,7 @@ class SearchCandidate:
 
 @dataclass(frozen=True)
 class SearchResult:
+    run_id: str
     candidates: tuple[SearchCandidate, ...]
     baseline_id: str
     optimizer_best_id: str | None
@@ -110,7 +112,7 @@ def extract_candidates(details, validation):
     return tuple(result)
 ```
 
-转换前校验非空候选、各数组长度、种子标记、父代引用和验证集样本 ID 唯一性。`baseline_id="0"`，`optimizer_best_id=str(details.best_idx)`。任务内候选 ID 足够，跨任务存储时加任务 ID。按启动时冻结的验证集将列表位置映射回样本 ID，不依赖并发返回顺序。目标缺键保留缺失，不补零。
+转换前校验非空候选、各数组长度、种子标记、父代引用和验证集样本 ID 唯一性。`baseline_id="0"`，`optimizer_best_id=str(details.best_idx)`。跨运行存储时加上[本次搜索的 `run_id`](/docs/engine/lifecycle)。按启动时冻结的验证集将列表位置映射回样本 ID，不依赖并发返回顺序。目标缺键保留缺失，不补零。
 
 | 官方字段 | 使用注意 |
 | --- | --- |
@@ -201,6 +203,8 @@ else:
 两个预测其实都正确。只有在边界先记录错误，返回后才能区分“评分代码坏了”和“模型错了一题”。标准程序已识别的格式失败按[整体零分](/docs/engine/aggregation)处理，不把所有异常改写为格式问题。
 
 每次任务独立、线程安全地保存首个致命原因。模型网关重试耗尽、策略函数和关键适配器同样要在可控边界记录。停止器检查失败标记，`compile` 返回后和独立评价前再次检查。GEPA 的 `notify_callbacks` 可能只记录回调异常，不要通过在观察事件里 `raise` 实现取消。错误记录不能覆盖所有框架内部路径，仍须核对样本覆盖与事件完整性。
+
+`context.dspy_callbacks` 用于跟踪程序执行，和 `gepa_kwargs["callbacks"]` 观察搜索过程的职责不同。尤其当模块在评分前抛错时，评分保护根本没有机会运行。[7.4 的并行实验](/docs/engine/failures)演示如何识别这一类失败。
 
 ## 版本升级的验收清单
 

@@ -91,7 +91,9 @@ for candidate in search.candidates:
 
 业务可以先保存搜索结果，另行安排评价；需要一站执行则直接选 `run`。**已经执行过 `search` 后不要再调用 `run` 接续**，它会从头搜索。停止函数可省略，作用域仅限搜索；[预算与取消](/docs/engine/budget)说明何时还会产生独立评价费用。
 
-`search.baseline` 指向 `search.candidates[0]`，不是第二份拷贝。业务存储按 `(task_id, candidate_id)` 关联，种子只写一次。完整任务通过 `result.search.baseline` 访问同一份原版。独立评价前重新绑定运行环境，不要求业务持久化 Python 进程。
+`search.baseline` 指向 `search.candidates[0]`，不是第二份拷贝。业务存储按 `(search.run_id, candidate_id)` 关联，种子只写一次，避免重试覆盖原候选。完整任务通过 `result.search.baseline` 访问同一份原版。独立评价前重新绑定运行环境，不要求业务持久化 Python 进程。
+
+三个入口都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程请求取消。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
 
 ## 不要求整个 Task 可以序列化
 

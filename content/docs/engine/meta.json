@@ -19,6 +19,11 @@
     "reflection",
     "budget",
     "compatibility",
+    "---07　任务生命周期与执行控制---",
+    "lifecycle",
+    "execution",
+    "cancellation",
+    "failures",
     "---扩展讨论---",
     "production"
   ]

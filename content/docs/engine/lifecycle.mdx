@@ -1,0 +1,91 @@
+---
+title: 7.1　一次调用的生命周期与状态机
+description: 用三条执行路径说明何时算成功、哪些状态由业务持有，以及为什么搜索停止不等于任务结束。
+---
+
+书评搜索得到原版和两份新指令。第一个业务程序只想把这三个版本存起来，第二个还要求把它们在同一千条测试短评上各跑一遍。两者收到同一个 GEPA `on_optimization_end`，此刻谁能报成功？**都还不能。** 前者还要取出并核对程序，后者还差 3,000 次独立评价。
+
+## 状态属于一次执行，不属于任务定义
+
+[ClassificationTask](/docs/engine/domain) 是可复用的定义。业务可以把同一份定义提交两次；两次调用各有自己的 `OptimizationContext`、控制信号、时钟、错误记录和统计。不能把 `task.status` 或 `engine.current_run` 当作共享变量。
+
+| 标识 | 谁创建 | 例子与作用 |
+| --- | --- | --- |
+| `task_id` | 业务，可选 | 一次业务委托；排队、领取、重试和保存都归它管理 |
+| `run_id` | 每次执行一个；业务可预分配，否则包生成 | 一次 `search`、`run` 或独立 `evaluate` 调用，重试换新值 |
+| `candidate_id` | 搜索结果内分配 | `"0"` 总是该次搜索的种子；跨运行引用用 `(search_run_id, candidate_id)` |
+
+`run` 内部的搜索和逐个评价共用一个 `run_id`，不会为每个候选再启动一次顶层任务。另行评价历史候选才产生新的评价 `run_id`，保留原搜索引用。业务若习惯用 `(task_id, candidate_id)` 存储，必须保证一个任务只对应一次搜索，或补上搜索执行标识。
+
+## 三条正常路径
+
+```text
+search    VALIDATING → SEARCHING ─────────────→ SUCCEEDED
+run       VALIDATING → SEARCHING → EVALUATING → SUCCEEDED
+evaluate  VALIDATING ────────────→ EVALUATING → SUCCEEDED
+
+任一活动状态 → FAILED 或 CANCELLED
+```
+
+`PENDING`、排队重试、Worker 租约、结果入库和发布状态只存在于[业务调度层](/docs/engine/execution)。没有开始调用的排队任务可以被业务直接撤销，没有引擎事件。已经进入包的调用先登记 `VALIDATING`，若预先收到取消则立即结束，不发请求。
+
+| 状态 | 本阶段必须完成什么 | 可以接受的控制 |
+| --- | --- | --- |
+| `VALIDATING` | 固定[数据快照](/docs/engine/data)，按入口检查程序、评价策略和依赖；`run` 在这里检查 `test` | 取消；含搜索的入口可预先请求停止搜索 |
+| `SEARCHING` | 种子全验、搜索、核对错误、提取并校验候选与谱系，封存 `SearchResult` | 封存前可请求停止搜索或取消任务 |
+| `EVALUATING` | 单独调用只评一个程序；`run` 逐个评完全部候选，核对样本覆盖并与原版对齐 | 只接受取消，结束搜索的信号不再生效 |
+| `SUCCEEDED` | 返回所选入口承诺的完整结果 | 无；没有新版本或业务准出为零也可以成功 |
+| `FAILED`、`CANCELLED` | 分别抛出执行错误或取消异常，可携带[已完成的部分](/docs/engine/cancellation) | 无；不能原地恢复或改写终态 |
+
+### 搜索停止是事件
+
+`SEARCH_STOPPED` 只表示**搜索结果已通过校验并被本次执行保留**。其中带停止原因、实际消耗和候选数。它不是等待业务确认的新状态，也不是 GEPA 结束回调的别名。取消或失败发生在封存前，不发这个事件。封存后评价失败，搜索事实仍然成立。
+
+例如，用户在第一轮请求结束搜索，随后在第二个程序评价期间取消整次 `run`。省略中间进度，按执行内递增的 `seq` 可以看到：
+
+```text
+1 STATE_CHANGED   ∅ → VALIDATING
+2 STATE_CHANGED   VALIDATING → SEARCHING
+3 SEARCH_STOPPED  reason=REQUESTED  candidates=2
+4 STATE_CHANGED   SEARCHING → EVALUATING
+5 STATE_CHANGED   EVALUATING → CANCELLED
+```
+
+业务可以保留两份程序；不能把这五条事件拼成一份完整评价报告。只调用 `search` 时，第 4 条通常就是 `SEARCHING → SUCCEEDED`。单独 `evaluate` 既没有 `SEARCHING`，也没有 `SEARCH_STOPPED`。
+
+## 离线实验：检查状态轨迹
+
+下面是用来验收设计的纯 Python 模型，不依赖 GEPA。只检查状态变化和搜索封存；轮次、样本和用量事件要先过滤。除了正常路径，也要拒绝“搜索中途报成功”和“取消之后改成成功”。
+
+```python
+paths = {
+    "search":   ("VALIDATING", "SEARCHING", "SEARCH_STOPPED", "SUCCEEDED"),
+    "run":      ("VALIDATING", "SEARCHING", "SEARCH_STOPPED", "EVALUATING", "SUCCEEDED"),
+    "evaluate": ("VALIDATING", "EVALUATING", "SUCCEEDED"),
+}
+
+def complete_trace(mode, events):
+    path = paths[mode]
+    if events == path:
+        return True
+    return (2 <= len(events) <= len(path)
+            and events[-1] in ("FAILED", "CANCELLED")
+            and events[:-1] == path[:len(events) - 1])
+
+for mode, path in paths.items():
+    assert complete_trace(mode, path)
+    for i in range(1, len(path)):
+        for end in ("FAILED", "CANCELLED"):
+            assert complete_trace(mode, path[:i] + (end,))
+    assert not complete_trace(mode, path + ("FAILED",))
+
+assert not complete_trace("run", paths["search"])
+assert not complete_trace("search", ("VALIDATING", "SEARCHING", "SUCCEEDED"))
+assert not complete_trace("evaluate", ("VALIDATING", "CANCELLED", "SUCCEEDED"))
+```
+
+## 谁能写终态
+
+只有本次执行的主控流程能推进状态。并发评分线程只记录错误和用量，其他线程只提交控制请求。主控在同一把运行级锁下检查错误、取消和当前状态，决定是否封存结果、进入下一阶段或写入唯一终态。锁内只更新内存、分配序号，不运行用户函数、不等待网络。具体冲突规则见[7.3](/docs/engine/cancellation)。
+
+每次状态变化产生一条 `OptimizationEvent`。终态在结果或异常准备好、必要清理完成后提交；状态变化与事件投递分开，不能因通知失败而再写一次终态。业务以函数返回或抛出作为执行结果，按 `(run_id, seq)` 去重事件。进程被强杀时可能没有终态事件，交给[宿主确认与恢复](/docs/engine/failures)，不能推断成功。

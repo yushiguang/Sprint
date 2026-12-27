@@ -88,6 +88,8 @@ class TargetMetrics:
 
 @dataclass(frozen=True)
 class EvaluationReport:
+    run_id: str
+    search_run_id: str | None
     candidate_id: str
     dataset_version: str | None
     split: str
@@ -100,6 +102,8 @@ class EvaluationReport:
     targets: Mapping[str, TargetMetrics]
     custom_metrics: Mapping[str, float | None]
 ```
+
+`run_id` 标识本次评价执行。`run` 内部评价时 `search_run_id` 与它相同；独立评价历史候选时可传 `candidate_ref=(search.run_id, candidate.candidate_id)` 保留来源。直接评价没有搜索来源的程序时，`search_run_id=None`，`candidate_id="0"` 只在本次调用内有效。详见[执行标识](/docs/engine/lifecycle)。
 
 程序级 `mean_score` 是聚合后的平均分，目标级的是该目标分数平均值。`exact_match_accuracy` 要求所有 Target 同时合法且正确，不能由多个目标各自的混淆矩阵反推，必须逐条累计。自定义 `additional_metrics` 允许基于已有统计和预测计算，不允许额外模型推理。复杂切片或小众指标可在包外计算；没有记录概率就无法事后重建概率校准曲线。
 
