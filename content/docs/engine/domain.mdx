@@ -93,7 +93,7 @@ for candidate in search.candidates:
 
 `search.baseline` 指向 `search.candidates[0]`，不是第二份拷贝。业务存储按 `(search.run_id, candidate_id)` 关联，种子只写一次，避免重试覆盖原候选。完整任务通过 `result.search.baseline` 访问同一份原版。独立评价前重新绑定运行环境，不要求业务持久化 Python 进程。
 
-三个入口都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程[查询进度](/docs/engine/progress)或请求取消。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
+三个入口都是[同步调用](/docs/engine/execution)，可传 `control=` 从另一线程请求取消。需要实时进度时，业务通过引擎的 `event_handler` 接收并缓存[完整快照](/docs/engine/progress)。每次顶层调用有独立的[执行标识与状态](/docs/engine/lifecycle)。只有成功才返回表中的结果，取消和执行失败通过异常携带[部分结果](/docs/engine/cancellation)。
 
 ## 不要求整个 Task 可以序列化
 

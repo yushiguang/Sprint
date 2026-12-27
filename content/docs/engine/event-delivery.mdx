@@ -28,16 +28,36 @@ engine = OptimizationEngine(task_lm=task_lm, reflection_lm=reflection_lm,
                             runtime=runtime, event_handler=on_event)
 ```
 
-队列大小是示例，不是引擎配置。这里队满就丢通知，连终态通知也可能丢失。业务可进一步将高频快照按执行 ID 合并，只保留最新版本，给阶段变化预留容量。日志系统不可用时记录本地丢弃计数，不再通过同一个失败处理器报告它自己的失败。
+队列大小是示例，不是引擎配置。这里队满就丢通知，连终态通知也可能丢失。业务可进一步将高频快照按执行 ID 合并，只保留序号最大的一份，给阶段变化预留容量。日志系统不可用时记录本地丢弃计数，不再通过同一个失败处理器报告它自己的失败。
 
 | 通道 | 调用方如何判断成功 | 出错时 |
 | --- | --- | --- |
 | 事件与展示日志 | 尽力通知，无持久化确认 | 隔离普通 `Exception`，只记脱敏诊断，不自动重发同一次通知 |
-| 临时快照 | 读到最新的进程内版本 | 可补当前状态，不能补齐历史或替代 Worker 心跳 |
+| 事件中的 `PROGRESS` | 业务缓存最近收到的完整快照 | 下一份快照可恢复展示，不能补齐历史或替代 Worker 心跳 |
 | 必需明细批次 | 业务按批次键确认接收 | 可幂等重送同一批，仍失败则按 `DELIVERY` 处理 |
 | 结果、程序资产、异常 | 接收同步返回或异常，业务另行保存 | 保存失败先重写已有产物；不能从事件恢复完整程序 |
 
 “尽力”指对已生成事件最多尝试调用一次本地处理器，不保证跨进程恰好一次。若需要持久审计，由业务在接收结果、更新任务表的事务里同时写自己的审计记录，不把普通回调当事务提交。
+
+## 业务消费者怎样更新缓存
+
+以下逻辑运行在业务消费者里，不在同步的 `on_event` 里。消费者从队列取出事件并校验版本和负载后，分开处理[进度快照](/docs/engine/progress)和历史事实：
+
+```python
+def consume(event):
+    if event.kind == "PROGRESS":
+        progress_cache.update_if_newer(event.run_id, event.seq, event.payload)
+    else:
+        event_store.append(event)
+```
+
+`update_if_newer` 必须原子地比较序号并替换整份快照，不能让两个消费者先各自读取再无条件覆盖。仅比较同一执行的进度事件，历史按 `(run_id, seq)` 去重。比如[时间线](/docs/engine/events)中的第 15 条先到，第 14 条仍是有用的进度；第 12 条再到就不能让已评条数回到零。
+
+客户端查询时，业务 API 先检查访问权限、当前执行 ID 和任务记录：
+
+- 正在执行时，返回该 `run_id` 的快照与更新时间。尚未收到或缓存已过期时，返回已知任务状态并注明“暂无进度”，不填零，不回查引擎。若快照设有过期时间，需另保留已接收的最大进度序号，避免旧消息在过期后重新生效。
+- Worker 根据同步返回值或异常保存结果并写入终态。终态记录优先于任何快照；已结束的执行停止更新展示缓存。若先收到终态通知，结果尚未确认，可显示“等待结果确认”，不能据此发布程序。
+- 重试使用新的 `run_id`。旧执行的迟到消息即使序号更大，也不能写到新执行名下。
 
 ## 离线实验：回调抛错，下一位仍会收到
 
@@ -99,35 +119,49 @@ assert "PRIVATE_FIXTURE" not in line
 
 ## 重复、乱序和缺口
 
-业务面板有两份不同的数据：按 `(run_id, seq)` 保存的历史事实，按 `run_id` 覆盖的最新展示状态。后到的旧事件可以补历史，不能让已结束任务退回搜索。事件序号不连续先标记缺口，可能是乱序、过滤或丢弃；不能捏造缺失的轮次。当前状态用[快照版本](/docs/engine/progress)校正，最终状态以 Worker 接收的返回值或异常为准。
+历史和进度共用一个序号空间，分流后任一侧的序号都可能不连续。即使在分流前发现缺口，也可能是乱序、过滤或丢弃，不能据此捏造缺失的轮次。后到的旧事件可以补历史，不回退当前展示。
 
 ### 离线实验：晚到的进度不能覆盖终态
 
-以下模拟业务侧转发后乱序到达，只保留状态与进度版本。`history` 用内存模拟唯一键，实际服务由业务选择持久化方式。
+下面用内存模拟串行消费，快照只保留状态与已评条数。故意漏掉第 12 条进度，让第 15 条历史先于第 14 条进度到达，最后丢掉两条终态通知。
 
 ```python
-history, latest = {}, {}
-terminal = {"SUCCEEDED", "FAILED", "CANCELLED"}
+history, latest, last_seq, results = {}, {}, {}, {}
 
-def receive(run, seq, state, revision):
-    key, value = (run, seq), (state, revision)
+def record(run, seq, value):
+    key = (run, seq)
     if key in history:
         if history[key] != value:
             raise ValueError("conflicting event")
         return
     history[key] = value
-    previous = latest.get(run)
-    if previous is None or (previous[0] not in terminal and revision > previous[1]):
-        latest[run] = value
 
-receive("r1", 1, "VALIDATING", 1)
-receive("r1", 4, "CANCELLED", 9)
-receive("r1", 2, "SEARCHING", 2)
-receive("r1", 2, "SEARCHING", 2)
-receive("r2", 1, "VALIDATING", 1)
-assert latest == {"r1": ("CANCELLED", 9), "r2": ("VALIDATING", 1)}
-assert len(history) == 4
-assert set(range(1, 5)) - {s for r, s in history if r == "r1"} == {3}
+def update_if_newer(run, seq, snapshot):
+    if run in results or seq <= last_seq.get(run, 0):
+        return
+    last_seq[run], latest[run] = seq, snapshot
+
+update_if_newer("r1", 8, ("SEARCHING", None))
+record("r1", 15, ("EVALUATION_FINISHED", "1"))
+record("r1", 15, ("EVALUATION_FINISHED", "1"))
+update_if_newer("r1", 14, ("EVALUATING", 1200))
+update_if_newer("r1", 14, ("EVALUATING", 1200))
+update_if_newer("r1", 6, ("SEARCHING", None))
+assert len(history) == 1 and latest["r1"] == ("EVALUATING", 1200)
+
+del latest["r1"]  # 快照过期，仍保留已接收的最大进度序号
+update_if_newer("r1", 4, ("SEARCHING", None))
+update_if_newer("r1", 14, ("EVALUATING", 1200))
+assert "r1" not in latest
+
+results["r1"] = "SUCCEEDED"  # Worker 已收到同步返回值
+update_if_newer("r2", 2, ("VALIDATING", None))
+assert results["r1"] == "SUCCEEDED" and latest == {"r2": ("VALIDATING", None)}
+
+results["r2"] = "CANCELLED"  # 即使迟到快照比缓存更新，也不能覆盖终态
+del latest["r2"]
+update_if_newer("r2", 4, ("SEARCHING", None))
+assert "r2" not in latest and last_seq["r2"] == 2
 ```
 
-这里 `revision` 取自事件信封的 `progress_revision`，只用于判断状态新旧。不是每条事件都携带完整快照，收到新阶段时不能把上个阶段的计数冒充新版快照。历史事实仍按 `seq` 排序。发现同键不同内容、冲突终态或长期缺口时，保留诊断并查询业务权威记录，不重跑模型来修补日志。
+正式服务还要验证并发写入和缓存故障。发现同键不同内容、冲突终态或长期缺口时，保留诊断并查询业务权威记录，不重跑模型来修补日志。

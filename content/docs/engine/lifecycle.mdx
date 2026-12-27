@@ -44,11 +44,11 @@ evaluate  VALIDATING ────────────→ EVALUATING → SUCC
 例如，用户在第一轮请求结束搜索，随后在第二个程序评价期间取消整次 `run`。仅保留阶段与封存事件，按执行内递增的 `seq` 可以看到：
 
 ```text
-1 STATE_CHANGED   ∅ → VALIDATING
-2 STATE_CHANGED   VALIDATING → SEARCHING
-7 SEARCH_STOPPED  reason=REQUESTED  candidate_count=2
-8 STATE_CHANGED   SEARCHING → EVALUATING
-12 STATE_CHANGED  EVALUATING → CANCELLED
+ 1 STATE_CHANGED   ∅ → VALIDATING
+ 3 STATE_CHANGED   VALIDATING → SEARCHING
+10 SEARCH_STOPPED  reason=REQUESTED  candidate_count=2
+11 STATE_CHANGED   SEARCHING → EVALUATING
+16 STATE_CHANGED   EVALUATING → CANCELLED
 ```
 
 业务可以保留两份程序；不能把这五条事件拼成一份完整评价报告。只调用 `search` 时，封存后的下一次状态变化通常就是 `SEARCHING → SUCCEEDED`。单独 `evaluate` 既没有 `SEARCHING`，也没有 `SEARCH_STOPPED`。完整时间线见[事件协议](/docs/engine/events)。
@@ -88,4 +88,4 @@ assert not complete_trace("evaluate", ("VALIDATING", "CANCELLED", "SUCCEEDED"))
 
 只有本次执行的主控流程能推进状态。并发评分线程只记录错误和用量，其他线程只提交控制请求。主控在同一把运行级锁下检查错误、取消和当前状态，决定是否封存结果、进入下一阶段或写入唯一终态。锁内只更新内存、分配序号，不运行用户函数、不等待网络。具体冲突规则见[7.3](/docs/engine/cancellation)。
 
-每次状态变化产生一条 `OptimizationEvent`。终态在结果或异常准备好、必要清理完成后提交；状态变化与事件投递分开，不能因通知失败而再写一次终态。业务以函数返回或抛出作为执行结果，按 `(run_id, seq)` 去重事件。进程被强杀时可能没有终态事件，交给[宿主确认与恢复](/docs/engine/failures)，不能推断成功。
+每次状态变化产生一条 `STATE_CHANGED` 和一份[进度快照](/docs/engine/progress)。终态在结果或异常准备好、必要清理完成后提交，先发送最终快照，以终态 `STATE_CHANGED` 收尾。状态变化与事件投递分开，不能因通知失败而再写一次终态。业务以函数返回或抛出作为执行结果，按 `(run_id, seq)` 去重事件。进程被强杀时可能没有终态事件，交给[宿主确认与恢复](/docs/engine/failures)，不能推断成功。
