@@ -32,6 +32,7 @@ from classification_engine._managed import (
     PartialRunState,
     TaskDefinition,
 )
+from classification_engine._persistence import Repository
 from classification_engine.assets import (
     AssetCompatibilityError,
     ProgramDefinition,
@@ -704,6 +705,31 @@ def test_custom_factory_create_and_restore_enforcement() -> None:
 # ---------------------------------------------------------------------------
 # 2. optimize(search/run), sealing, stripped persistence, and baseline selection
 # ---------------------------------------------------------------------------
+
+
+def test_holdout_rejects_rows_used_in_earlier_search() -> None:
+    storage = MemoryTaskStorage()
+    task, definition = _make_standard_task()
+    engine = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=object())
+    engine.create_task("holdout", task, definition=definition)
+    search = engine.optimize("holdout")
+    # Simulate an imported version where a formerly trained row is now in test.
+    repo = Repository(storage, "holdout")
+    moved = dataclasses.replace(
+        task.dataset, train=task.dataset.train[1:], test=task.dataset.train[:1], version="v2"
+    )
+    repo.root["datasets"]["v2"] = repo.put(moved)
+    repo.commit(repo.revision)
+    with pytest.raises(DatasetValidationError):
+        engine.evaluate_program(
+            "holdout", program_id=search.baseline.program_id, split="test", dataset_version="v2"
+        )
+    with pytest.raises(DatasetValidationError):
+        engine.replay_predictions(
+            "holdout", split="test", dataset_version="v2", candidate_ref=(search.run_id, "0"),
+            predictions=[PredictionInput("tr-1", dspy.Prediction(label="A"), PredictionStatus.VALID)],
+        )
+    assert engine.load_task("holdout").revision == repo.revision
 
 
 def test_optimize_search_and_run_sealing_and_baseline_chaining() -> None:
@@ -1914,3 +1940,11 @@ def test_replay_candidate_ref_colon_collision_rejected_before_registration() -> 
     recs = view.results.get("run:a").records().items
     assert len(recs) == 3
     assert all(r.score == 1.0 for r in recs)
+
+    # Metadata for "0" must not shadow candidate "0" of run "meta".
+    for run_id, preds in (("meta", preds_a), ("0", preds_bad)):
+        engine.replay_predictions(
+            "delim-task", predictions=preds, split="test", control=FakeControl(run_id=run_id)
+        )
+    first = engine.load_task("delim-task").results.get("meta")
+    assert first.records().items == recs

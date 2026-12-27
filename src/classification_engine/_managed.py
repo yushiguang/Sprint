@@ -579,7 +579,7 @@ def _extract_report_from_run(
         raw_records = tuple(raw_records)
 
     meta: _RunMetadata | None = None
-    meta_ref = records_map.get(f"meta:{run_id}")
+    meta_ref = repo.root.get("run_metadata", {}).get(run_id)
     if meta_ref is not None:
         loaded_meta = repo.get(meta_ref)
         if isinstance(loaded_meta, _RunMetadata):
@@ -766,6 +766,23 @@ class ManagedTasks(ABC):
                 )
             )
         return tuple(sources)
+
+    @staticmethod
+    def _check_holdout(repo: Repository, definition: TaskDefinition, dataset: Dataset,
+                       search_run_id: str | None) -> None:
+        """Recheck the test rows against the actual search snapshot, not just today's train."""
+        source = dataset
+        if search_run_id is not None and search_run_id in repo.root["runs"]:
+            run = repo.get(repo.root["runs"][search_run_id])
+            if run.mode not in ("run", "search") or run.dataset_version not in repo.root["datasets"]:
+                raise ValueError("candidate_ref does not identify a search snapshot")
+            source = repo.get(repo.root["datasets"][run.dataset_version])
+        # Imported predictions may have no locally registered search. In that
+        # case only local split isolation is verifiable, not external training history.
+        validate_dataset(
+            dataclasses.replace(source, test=dataset.test),
+            definition.targets, require_test=True, feature_version=definition.feature_version,
+        )
 
     def _compute_seen_sample_ids(
         self,
@@ -1186,6 +1203,7 @@ class ManagedTasks(ABC):
         effective_profile_id = (
             _extract_profile_id(profile) if profile is not None else task_def.profile_id
         )
+        context.profile_id = effective_profile_id
         baseline_program = self._restore_and_verify(baseline_asset, task_def, profile=profile)
 
         evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
@@ -1264,8 +1282,7 @@ class ManagedTasks(ABC):
         )
         repo.root["runs"][run_id] = repo.put(initial_run)
         repo.root["active"] = run_id
-        records_section = repo.root.setdefault("records", {})
-        records_section[f"meta:{run_id}"] = repo.put(
+        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
             _RunMetadata(
                 run_id=run_id,
                 family_id=DEFAULT_EVIDENCE_FAMILY_ID,
@@ -1686,6 +1703,9 @@ class ManagedTasks(ABC):
         effective_profile_id = (
             _extract_profile_id(profile) if profile is not None else task_def.profile_id
         )
+        context.profile_id = effective_profile_id
+        if split == "test":
+            self._check_holdout(repo, task_def, dataset, program_asset.search_run_id)
         program = self._restore_and_verify(program_asset, task_def, profile=profile)
         evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
         SampleEvaluator(task_def.targets, evaluation_policy)
@@ -1734,8 +1754,7 @@ class ManagedTasks(ABC):
         )
         repo.root["runs"][run_id] = repo.put(initial_run)
         repo.root["active"] = run_id
-        records_sec = repo.root.setdefault("records", {})
-        records_sec[f"meta:{run_id}"] = repo.put(
+        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
             _RunMetadata(
                 run_id=run_id,
                 family_id=resolved_family_id,
@@ -1930,9 +1949,12 @@ class ManagedTasks(ABC):
         effective_profile_id = (
             _extract_profile_id(profile) if profile is not None else task_def.profile_id
         )
+        context.profile_id = effective_profile_id
         evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
         SampleEvaluator(task_def.targets, evaluation_policy)
 
+        if split == "test":
+            self._check_holdout(repo, task_def, dataset, candidate_ref[0] if candidate_ref else None)
         validate_evaluation_dataset(
             eval_ds,
             task_def.targets,
@@ -1965,8 +1987,7 @@ class ManagedTasks(ABC):
         )
         repo.root["runs"][run_id] = repo.put(initial_run)
         repo.root["active"] = run_id
-        records_sec = repo.root.setdefault("records", {})
-        records_sec[f"meta:{run_id}"] = repo.put(
+        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
             _RunMetadata(
                 run_id=run_id,
                 family_id=resolved_family_id,

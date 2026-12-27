@@ -67,7 +67,7 @@ REQUIRED_ROOT_KEYS = (
     "active",
 )
 ROOT_MAP_KEYS = ("datasets", "programs", "runs", "results", "samples", "diagnostics")
-OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records")
+OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records", "run_metadata")
 
 _ALLOWED_MODULE_RE = re.compile(r"^classification_engine(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _ALLOWED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
