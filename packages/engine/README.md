@@ -56,6 +56,14 @@ def optimize_task(storage, task_id, task_lm, reflection_lm):
 4. **恢复**：`view = OptimizationEngine(storage=storage).load_task(task_id)` 固定一次修订，按需访问 `view.datasets`、`programs`、`runs`、`results`、`samples` 和 `diagnostics`。列表按 `next_cursor` 翻页。`apply_reviews` 和 `add_samples` 生成新快照；用 `baseline_program_id` 指定历史候选，启动新执行而非续跑搜索内部状态。详见[三进程测试](tests/workflows/test_persisted.py)。
 5. **并发与故障**：写入时传 `expected_revision=view.revision`。同一逻辑请求重投要复用原 `run_id` 创建新的 `ExecutionControl`。`CommitUnconfirmed` 时先用 `resolve_commit` 核对提交，不要换 ID 重跑。已确认部分结果从 `view.runs.get(run_id).partial` 读取。
 
+### 数据预检和搜索验证明细
+
+建档前从 `sprint.engine` 导入 `validate_dataset`，调用 `validate_dataset(task.dataset, task.targets, program=task.program)`；建档后用 `engine.validate_dataset(task_id, dataset_version="v1")`。两者都不推理，返回 `DataQualityReport`，可查看 `ok`、`errors`、`warnings`、`splits` 和 `unavailable_checks`。预检不替代执行门禁。需要用户级隔离时显式设置 `group_by=("user_id",)`。
+
+用 `RuntimeConfig(capture_search_predictions=True)` 显式采集已产生的全验预测，不增加评分和模型调用。即时结果在 `search.validation_records[candidate_id]`；持久化后用 `view.results.get(run_id).records(source="search", candidate_id=candidate_id)` 分页。旧运行未采集时报不可用，不补跑。默认来源仍是独立评价，包括 `mode="run"` 的 test 报告。
+
+如需分析，显式调用 `engine.diagnose()`，传入 `SampleSetPlan(split="validation", source_refs=(f"search:{run_id}:{candidate_id}",), policy=policy)`。它只读取匹配版本的封存明细，同一搜索的多个候选不算独立来源，不自动改标、训练或复评。完整示例见 [offline.py](examples/offline.py)。
+
 ### 真实试验前
 
 冻结授权数据、实体隔离规则、原版程序、评价指标、模型配置和预算，分别为搜索与独立评价设置网关硬限额。使用同一待验 wheel 核对实际请求、计费、取消、存储事务、对照组复核和候选退化。不要把真实样本、凭据或原始模型日志提交到仓库。自定义程序需通过可信工厂恢复，无法安全序列化的闭包不作为任务资产保存。离线测试通过不等于业务验收或上线批准。
