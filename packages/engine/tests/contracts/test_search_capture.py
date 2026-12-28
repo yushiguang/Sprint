@@ -82,6 +82,11 @@ def test_gepa_internal_evaluators_keep_the_straggler_defaults():
 def test_parallel_validation_overlaps_and_captures_seed_and_child(monkeypatch):
     barrier = Barrier(2, timeout=5)
     evaluate = SampleEvaluator.evaluate
+    batches = []
+
+    class Probe(BaseCallback):
+        def on_evaluate_start(self, call_id, instance, inputs):
+            batches.append(instance)
 
     def concurrent(self, gold, pred, **kwargs):
         if gold.sample_id.startswith("v"):
@@ -89,7 +94,9 @@ def test_parallel_validation_overlaps_and_captures_seed_and_child(monkeypatch):
         return evaluate(self, gold, pred, **kwargs)
 
     monkeypatch.setattr(SampleEvaluator, "evaluate", concurrent)
-    result = _run(True, threads=2)
+    result = _run(True, [Probe()], threads=2)
+    assert len(batches) == 4
+    assert all(batch.timeout == 0 and batch.max_errors == 1 for batch in batches)
     assert result.statistics.metric_calls == 6
     assert set(result.validation_records) == {"0", "1"}
     for candidate in result.candidates:

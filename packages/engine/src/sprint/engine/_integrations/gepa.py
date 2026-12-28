@@ -391,13 +391,7 @@ def guard_metric(
 ) -> Callable[..., Any]:
     """Wrap metric so unexpected policy/scoring exceptions are recorded before DSPy can swallow them."""
 
-    def guarded(
-        gold: dspy.Example,
-        pred: dspy.Prediction,
-        trace: list[Any] | None = None,
-        pred_name: str | None = None,
-        pred_trace: list[Any] | None = None,
-    ) -> Any:
+    def check_batch() -> None:
         if error_tracker.has_error or error_tracker.is_cancelled:
             # Never re-raise a shared exception on a late worker: that would
             # mutate the traceback already being returned to the caller.
@@ -408,8 +402,17 @@ def guard_metric(
             except Exception as exc:
                 error_tracker.record_cancellation(exc)
                 raise
+
+    def guarded(
+        gold: dspy.Example,
+        pred: dspy.Prediction,
+        trace: list[Any] | None = None,
+        pred_name: str | None = None,
+        pred_trace: list[Any] | None = None,
+    ) -> Any:
+        check_batch()
         try:
-            return metric(gold, pred, trace, pred_name, pred_trace)
+            result = metric(gold, pred, trace, pred_name, pred_trace)
         except Exception as exc:
             if check_cancelled is not None:
                 try:
@@ -420,6 +423,9 @@ def guard_metric(
                         raise
             error_tracker.record(exc, code="POLICY", source="metric")
             raise
+        # User scoring/feedback can itself request cancellation.
+        check_batch()
+        return result
 
     return guarded
 
