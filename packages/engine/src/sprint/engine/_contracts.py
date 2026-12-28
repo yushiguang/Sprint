@@ -87,8 +87,9 @@ class RuntimeConfig:
     def __post_init__(self):
         if type(self.capture_search_predictions) is not bool:
             raise TypeError("capture_search_predictions must be a bool")
-        for n in (self.num_threads, self.evaluation_num_threads):
-            if n is not None and (type(n) is not int or n < 1):
+        counts = [self.num_threads]
+        if self.evaluation_num_threads is not None:
+            counts.append(self.evaluation_num_threads)
+        for n in counts:
+            if type(n) is not int or n < 1:
                 raise ValueError("thread counts must be positive integers")
-        if self.num_threads != 1:
-            raise ValueError("parallel search disabled until slow-task isolation is verified")
