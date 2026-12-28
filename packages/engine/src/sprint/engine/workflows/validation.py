@@ -61,8 +61,7 @@ def load_validation(
     return records
 
 
-def search_evidence(repo: Repository, ref: str, version: str) -> SearchEvidence:
-    run_id, cid = _parse_search_ref(ref)
+def _sealed_search(repo: Repository, run_id: str, version: str) -> SearchResult:
     run_ref = repo.root["runs"].get(run_id)
     if not run_ref:
         raise ObjectNotFoundError(repo.task_id, f"runs:{run_id}")
@@ -72,12 +71,26 @@ def search_evidence(repo: Repository, ref: str, version: str) -> SearchEvidence:
     result = repo.get(result_ref) if result_ref else getattr(run.partial, "search", None)
     search = result.search if isinstance(result, OptimizationResult) else result
     if not isinstance(search, SearchResult) or search.run_id != run_id:
-        raise ObjectNotFoundError(repo.task_id, ref, "Sealed search unavailable")
+        raise ObjectNotFoundError(repo.task_id, run_id, "Sealed search unavailable")
     if run.dataset_version != version:
         raise ValueError("Search evidence dataset_version does not match diagnostic dataset")
-    records = load_validation(repo, search, cid)
+    if search.validation_dataset_version is None:
+        raise ObjectNotFoundError(repo.task_id, run_id, "Search validation predictions unavailable")
     if search.validation_dataset_version != version:
         raise StorageCorruptionError("Sealed search validation version mismatch")
-    return SearchEvidence(
-        run_id=run_id, candidate_id=cid, dataset_version=version, records=records, source_ref=ref
-    )
+    return search
+
+
+def search_evidence(
+    repo: Repository, refs: tuple[str, ...], version: str
+) -> tuple[SearchEvidence, ...]:
+    # Decode a run's complete candidate score table just once, even for many references.
+    searches: dict[str, SearchResult] = {}
+    sources = []
+    for ref in refs:
+        run_id, cid = _parse_search_ref(ref)
+        if run_id not in searches:
+            searches[run_id] = _sealed_search(repo, run_id, version)
+        records = load_validation(repo, searches[run_id], cid)
+        sources.append(SearchEvidence(run_id, cid, version, records, ref))
+    return tuple(sources)

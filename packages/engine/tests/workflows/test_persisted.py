@@ -559,6 +559,7 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
     offline.add_samples("book", examples=[_row("new", "新增样本", "B")], new_version="v2")
     with pytest.raises(ValueError, match="dataset_version"):
         offline.diagnose("book", plan=plan)
+    assert offline.diagnose("book", plan=plan, dataset_version="v1") == diag
 
 
 def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:

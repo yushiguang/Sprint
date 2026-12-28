@@ -59,19 +59,13 @@ def diagnose(
         require_idle=True,
         commit_id=commit_id,
     )
-    task_def = engine._load_definition(repo)
+    task_def, dataset = engine._snapshot(repo, dataset_version)
     effective_ds_ver = dataset_version or task_def.current_dataset_version
-    ds_ref = repo.root["datasets"].get(effective_ds_ver)
-    if ds_ref is None:
-        raise ObjectNotFoundError(task_id, f"datasets:{effective_ds_ver}")
-    dataset: Dataset = repo.get(ds_ref)
     eval_ds = dataset.partition(plan.split)
 
     sources: tuple[EvidenceSource | SearchEvidence, ...]
     if plan.split == "validation":
-        sources = tuple(
-            validation.search_evidence(repo, ref, effective_ds_ver) for ref in plan.source_refs
-        )
+        sources = validation.search_evidence(repo, plan.source_refs, effective_ds_ver)
     else:
         sources = engine._build_evidence_sources(
             repo, plan, dataset_version=effective_ds_ver

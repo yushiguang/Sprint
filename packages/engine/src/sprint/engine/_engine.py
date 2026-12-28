@@ -1,6 +1,5 @@
 """Compose search and independent evaluation under a single execution ID."""
 
-from bisect import bisect_left
 from copy import deepcopy
 from dataclasses import replace
 
@@ -8,7 +7,6 @@ from ._contracts import ClassificationTask, RuntimeConfig
 from ._evaluation import DatasetEvaluator
 from ._integrations.gepa import search
 from ._managed import ManagedTasks, _require_nonblank
-from ._persistence import Repository
 from ._runtime import ExecutionContext
 from .data import validate_dataset
 from .metrics import PredictionBatch, compare_reports
@@ -16,7 +14,6 @@ from .program import ClassificationJSONAdapter
 from .quality import DataQualityReport
 from .quality import validate_dataset as inspect_dataset
 from .results import EvaluationResult, OptimizationResult, RuntimeStatistics, SearchResult
-from .storage import ObjectNotFoundError
 
 
 class OptimizationEngine(ManagedTasks):
@@ -55,24 +52,10 @@ class OptimizationEngine(ManagedTasks):
         if dataset_version is not None:
             _require_nonblank("dataset_version", dataset_version)
         repo, _ = self._open_repo_at(task_id)
-        definition = self._load_definition(repo)
-        version = dataset_version or definition.current_dataset_version
-        ref = repo.root["datasets"].get(version)
-        if ref is None:
-            raise ObjectNotFoundError(task_id, f"datasets:{version}")
-        if version != definition.current_dataset_version:
-            # Reviews may refresh or remove train contrasts. Use the definition from
-            # the first revision containing this version in the append-only catalog.
-            storage = self._require_storage()
-            revisions = range(1, repo.revision + 1)
-            index = bisect_left(
-                revisions, True,
-                key=lambda rev: version in Repository(storage, task_id, revision=rev).root["datasets"],
-            )
-            definition = self._load_definition(Repository(storage, task_id, revision=revisions[index]))
+        definition, dataset = self._snapshot(repo, dataset_version)
         program = definition.program_definition
         return inspect_dataset(
-            repo.get(ref),
+            dataset,
             definition.targets,
             require_test=require_test,
             input_specs=program.spec.inputs if program and program.spec else None,

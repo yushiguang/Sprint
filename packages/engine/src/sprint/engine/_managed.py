@@ -7,6 +7,7 @@ import hashlib
 import re
 import uuid
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -671,6 +672,26 @@ class ManagedTasks(ABC):
                 f"Task {repo.task_id!r} definition decoded to {type(defn).__name__}, expected TaskDefinition"
             )
         return defn
+
+    def _snapshot(self, repo: Repository, version: str | None) -> tuple[TaskDefinition, Dataset]:
+        """Use the matching historical contrast library, not the current train snapshot."""
+        definition = self._load_definition(repo)
+        version = version or definition.current_dataset_version
+        ref = repo.root["datasets"].get(version)
+        if ref is None:
+            raise ObjectNotFoundError(repo.task_id, f"datasets:{version}")
+        if version != definition.current_dataset_version:
+            # Find the first revision containing this version in the append-only catalog.
+            storage = self._require_storage()
+            revisions = range(1, repo.revision + 1)
+            index = bisect_left(
+                revisions, True,
+                key=lambda rev: version in Repository(storage, repo.task_id, revision=rev).root["datasets"],
+            )
+            definition = self._load_definition(
+                Repository(storage, repo.task_id, revision=revisions[index])
+            )
+        return definition, repo.get(ref)
 
     def _restore_and_verify(
         self,
