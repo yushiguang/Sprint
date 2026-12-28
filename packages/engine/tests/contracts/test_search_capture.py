@@ -1,10 +1,12 @@
 """Live prediction capture contracts against the pinned DSPy and GEPA."""
 
 from dataclasses import replace
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import dspy
 import pytest
+from dspy.utils.callback import BaseCallback
 from test_gepa_search import (
     FakeContext,
     RecordingDummyLM,
@@ -28,7 +30,7 @@ from sprint.engine._integrations.gepa import search
 from sprint.engine.results import PredictionStatus
 
 
-def _run(enabled: bool):
+def _run(enabled: bool, callbacks=()):
     task = ClassificationTask(
         program=_SinglePredictModule(),
         targets=_single_target(),
@@ -46,7 +48,59 @@ def _run(enabled: bool):
         reflection_lm=RecordingDummyLM([{"new_instruction": "Check the review first."}]),
         runtime=RuntimeConfig(capture_search_predictions=enabled),
     )
+    ctx.dspy_callbacks = callbacks
     return search(task, ctx)
+
+
+def test_gepa_internal_evaluators_keep_the_straggler_defaults():
+    observed = []
+
+    class Probe(BaseCallback):
+        def on_evaluate_start(self, call_id, instance, inputs):
+            observed.append((
+                tuple(ex.sample_id for ex in instance.devset),
+                instance.timeout, instance.straggler_limit,
+            ))
+
+    _run(True, [Probe()])
+    assert observed == [
+        (("v2", "v1"), 120, 3),  # seed
+        (("train",), 120, 3),  # reflection
+        (("train",), 120, 3),  # proposal
+        (("v2", "v1"), 120, 3),  # child
+    ]
+    with pytest.raises(ValueError, match="parallel search disabled"):
+        RuntimeConfig(num_threads=2)
+    assert RuntimeConfig(evaluation_num_threads=2).num_threads == 1
+
+
+def test_dspy_can_return_while_original_gateway_call_is_still_running():
+    release, finished = Event(), Event()
+    lock = Lock()
+    sent = []
+
+    def gateway(text):
+        with lock:
+            sent.append(text)
+            original = len(sent) == 1
+        if original:
+            release.wait(timeout=10)
+            finished.set()
+        return dspy.Prediction(label="B" if original else "A")
+
+    row = dspy.Example(text="slow", label="A").with_inputs("text")
+    evaluate = dspy.Evaluate(
+        devset=[row], metric=lambda g, p: float(g.label == p.label),
+        num_threads=2, timeout=0.01, straggler_limit=1,
+    )
+    try:
+        result = evaluate(gateway)
+        assert sent == ["slow", "slow"]
+        assert not finished.is_set()
+        assert len(result.results) == 1 and result.results[0][1].label == "A"
+    finally:
+        release.set()
+    assert finished.wait(timeout=5)
 
 
 def test_real_gepa_capture_preserves_calls_and_adopted_records(monkeypatch):
