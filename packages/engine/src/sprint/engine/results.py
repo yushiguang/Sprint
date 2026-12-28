@@ -94,6 +94,8 @@ class SearchResult:
     statistics: Any
     runtime_statistics: RuntimeStatistics
     sample_sets: Any = None
+    validation_records: Mapping[str, tuple[PredictionRecord, ...]] | None = None
+    validation_dataset_version: str | None = None
 
     @property
     def baseline(self) -> SearchCandidate:

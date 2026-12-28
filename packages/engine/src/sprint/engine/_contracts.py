@@ -82,8 +82,11 @@ class ClassificationTask:
 class RuntimeConfig:
     num_threads: int = 1
     evaluation_num_threads: int | None = None
+    capture_search_predictions: bool = False
 
     def __post_init__(self):
+        if type(self.capture_search_predictions) is not bool:
+            raise TypeError("capture_search_predictions must be a bool")
         for n in (self.num_threads, self.evaluation_num_threads):
             if n is not None and (type(n) is not int or n < 1):
                 raise ValueError("thread counts must be positive integers")
