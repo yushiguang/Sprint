@@ -67,7 +67,7 @@ REQUIRED_ROOT_KEYS = (
     "active",
 )
 ROOT_MAP_KEYS = ("datasets", "programs", "runs", "results", "samples", "diagnostics")
-OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records", "run_metadata")
+OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records", "validation_records", "run_metadata")
 
 _ALLOWED_MODULE_RE = re.compile(r"^sprint\.engine(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 # Schema v1 module identifiers participate in record digests and idempotency

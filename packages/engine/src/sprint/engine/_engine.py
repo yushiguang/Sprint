@@ -6,11 +6,13 @@ from dataclasses import replace
 from ._contracts import ClassificationTask, RuntimeConfig
 from ._evaluation import DatasetEvaluator
 from ._integrations.gepa import search
-from ._managed import ManagedTasks
+from ._managed import ManagedTasks, _require_nonblank
 from ._runtime import ExecutionContext
 from .data import validate_dataset
 from .metrics import PredictionBatch, compare_reports
 from .program import ClassificationJSONAdapter
+from .quality import DataQualityReport
+from .quality import validate_dataset as inspect_dataset
 from .results import EvaluationResult, OptimizationResult, RuntimeStatistics, SearchResult
 
 
@@ -37,6 +39,30 @@ class OptimizationEngine(ManagedTasks):
         self.event_handler = event_handler
         self.prediction_sink = prediction_sink
         self.factories = factories
+
+    def validate_dataset(
+        self,
+        task_id: str,
+        *,
+        dataset_version: str | None = None,
+        require_test: bool = False,
+    ) -> DataQualityReport:
+        """Read a stored snapshot and check its data without loading or running a model."""
+        _require_nonblank("task_id", task_id)
+        if dataset_version is not None:
+            _require_nonblank("dataset_version", dataset_version)
+        repo, _ = self._open_repo_at(task_id)
+        definition, dataset = self._snapshot(repo, dataset_version)
+        program = definition.program_definition
+        return inspect_dataset(
+            dataset,
+            definition.targets,
+            require_test=require_test,
+            input_specs=program.spec.inputs if program and program.spec else None,
+            contrast_library=definition.contrast_library,
+            objectives=definition.evaluation.objectives,
+            feature_version=definition.feature_version,
+        )
 
     def _context(self, control=None, *, replay=False, mode="evaluate"):
         return ExecutionContext(

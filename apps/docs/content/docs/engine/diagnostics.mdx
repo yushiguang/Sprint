@@ -7,12 +7,32 @@ description: 用冻结的开发集、已对齐预测和对照库生成两份清�
 
 首版把这两类工作分开交付：**按样本给人工复核清单，按类别、方向和场景给补样清单**。另列输出异常用于排查模型或解析器。包不改标、不生成金标、不自动把任何样本加入下一轮。
 
-## 调用方需要准备什么
+## 从已封存的搜索验证明细诊断
 
-接口草案。`diagnose_dataset` 是包内的离线计算函数，不创建搜索或推理任务。只用一份金标快照也能检查同输入异标与覆盖缺口；有历史预测可以直接[回放](/docs/engine/replay)后传入。若需比较候选，必须先在获准的开发数据上逐个 `evaluate` 并保存明细。这些推理另计费用，不能从 `validation_sample_scores` 猜出预测标签。
+先按[预测明细](/docs/engine/prediction-delivery)启用采集。搜索不会自动打标。业务在搜索完成后显式调用，下面的步骤不需要模型：
 
 ```python
-from classification_engine.diagnostics import (
+from sprint.engine import DiagnosticPolicy, OptimizationEngine, SampleSetPlan
+
+engine = OptimizationEngine(storage=storage)
+search = engine.load_task(task_id).results.get(run_id).search
+plan = SampleSetPlan(
+    split="validation",
+    source_refs=tuple(f"search:{run_id}:{c.candidate_id}" for c in search.candidates),
+    reference=(run_id, search.baseline_id),
+    policy=DiagnosticPolicy(version="check-v1"),
+)
+report = engine.diagnose(task_id, plan=plan, dataset_version=search.validation_dataset_version)
+```
+
+这条路径只接受同一数据版本已封存的搜索验证证据，不接受普通报告或测试集。候选不因 ID 不同而成为独立来源；无法证明来源独立时保守地合为一族。报告和样本集合按引用另存，机器标签不写回数据。不能把它交给 `optimize(sample_plan=...)` 或 `apply_reviews()`，也不能把验证样本用于反思。普通 `sample_plan` 仍只分析搜索开始前已有的开发证据。
+
+## 使用开发数据和独立报告
+
+`diagnose_dataset` 是离线计算函数，不创建搜索或推理任务。只用一份金标快照也能检查同输入异标与覆盖缺口；有历史预测可以直接[回放](/docs/engine/replay)后传入。在其他获准的开发数据上比较候选，需要单独评价或提供已有预测，不能从 `validation_sample_scores` 猜出预测标签。
+
+```python
+from sprint.engine import (
     DiagnosticPolicy, EvidenceSource, diagnose_dataset,
 )
 

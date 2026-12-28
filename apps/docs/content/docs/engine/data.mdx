@@ -5,6 +5,26 @@ description: 区分训练小批、独立准出数据与只供反思的证据，�
 
 训练集与验证集合计通常约 500 条。首版全量加载到内存，直接使用 `list[dspy.Example]`。海量未标注的生产输入属于[另一条执行路径](/docs/engine/production)，无需现在为搜索设计流式 DataLoader。
 
+## 推理前预检
+
+```python
+from sprint.engine import OptimizationEngine, validate_dataset
+
+quality = validate_dataset(task.dataset, task.targets, program=task.program,
+                           objectives=task.evaluation.objectives,
+                           contrast_library=task.contrast_library)
+if not quality.ok:
+    print(quality.errors)
+
+# 已建档：按版本只读，不加载模型、不提交新修订
+quality = OptimizationEngine(storage=storage).validate_dataset(task_id, dataset_version="v1")
+print(quality.splits["train"].label_counts, quality.warnings, quality.unavailable_checks)
+```
+
+`DataQualityReport` 尽可能汇总多个问题；统计只覆盖可用行，不可检查的部分单列。检查完整运行时传 `require_test=True`。建档和执行仍使用相同规则阻断非法输入、金标泄露、跨分区重复输入及配置的实体重叠，不因调用方跳过预检而绕过门禁。
+
+同一分区、相同规则版本下的同输入异标提示复核，不自动改标。要阻止同一用户跨分区，配置 `Dataset(group_by=("user_id",), ...)` 并为每条样本提供该键；仅提供 `entity_ids` 不会开启隔离。预检可以读取 test 做隔离检查，但不会推理 test。需要分析实际预测时，再显式执行[离线诊断](/docs/engine/diagnostics)。
+
 ## 每条数据有两个视角
 
 离线实验：

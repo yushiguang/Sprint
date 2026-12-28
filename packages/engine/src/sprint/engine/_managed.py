@@ -7,6 +7,7 @@ import hashlib
 import re
 import uuid
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -30,7 +31,6 @@ from ._persistence import (
 from ._persistence import resolve_commit as _resolve_commit
 from .assets import (
     AssetCompatibilityError,
-    AssetError,
     ProgramAsset,
     ProgramDefinition,
     _extract_profile_id,
@@ -43,9 +43,8 @@ from .data import (
     ContrastLibrary,
     DatasetValidationError,
     validate_dataset,
-    validate_evaluation_dataset,
 )
-from .diagnostics import DiagnosticReport, EvidenceSource, diagnose_dataset
+from .diagnostics import DiagnosticReport, EvidenceSource
 from .feedback import (
     AnnotationFeedback,
     ClassificationFeedback,
@@ -54,9 +53,8 @@ from .feedback import (
     ErrorCostFeedback,
     LabelPairRetriever,
 )
-from .metrics import EvaluationComparison, EvaluationReport, compare_reports
+from .metrics import EvaluationComparison, EvaluationReport
 from .results import (
-    EvaluationResult,
     OptimizationResult,
     PredictionInput,
     PredictionRecord,
@@ -67,15 +65,11 @@ from .results import (
 from .sample_sets import (
     ReviewDecision,
     SampleSetPlan,
-    SampleSetResult,
     TrustStatus,
     _clone_example,
-    prepare_next_snapshot,
 )
 from .storage import (
     AccessDeniedError,
-    CommitConflictError,
-    CommitUnconfirmed,
     ObjectNotFoundError,
     RevisionConflictError,
     SerializationError,
@@ -85,6 +79,7 @@ from .storage import (
 )
 from .tasks import RunRecord, TaskView
 from .tasks import load_task as _load_task
+from .workflows import validation
 
 __all__ = [
     "DEFAULT_EVIDENCE_FAMILY_ID",
@@ -678,6 +673,26 @@ class ManagedTasks(ABC):
             )
         return defn
 
+    def _snapshot(self, repo: Repository, version: str | None) -> tuple[TaskDefinition, Dataset]:
+        """Use the matching historical contrast library, not the current train snapshot."""
+        definition = self._load_definition(repo)
+        version = version or definition.current_dataset_version
+        ref = repo.root["datasets"].get(version)
+        if ref is None:
+            raise ObjectNotFoundError(repo.task_id, f"datasets:{version}")
+        if version != definition.current_dataset_version:
+            # Find the first revision containing this version in the append-only catalog.
+            storage = self._require_storage()
+            revisions = range(1, repo.revision + 1)
+            index = bisect_left(
+                revisions, True,
+                key=lambda rev: version in Repository(storage, repo.task_id, revision=rev).root["datasets"],
+            )
+            definition = self._load_definition(
+                Repository(storage, repo.task_id, revision=revisions[index])
+            )
+        return definition, repo.get(ref)
+
     def _restore_and_verify(
         self,
         asset: ProgramAsset,
@@ -717,6 +732,11 @@ class ManagedTasks(ABC):
                 asset = repo.get(prog_ref)
                 program = self._restore_and_verify(asset, task_def, profile=profile)
             live_cands.append(dataclasses.replace(cand, program=program))
+        if search_res.validation_dataset_version is not None:
+            search_res = dataclasses.replace(search_res, validation_records={
+                c.candidate_id: validation.load_validation(repo, search_res, c.candidate_id)
+                for c in live_cands
+            })
         return dataclasses.replace(search_res, candidates=tuple(live_cands))
 
     def _hydrate_report_records(
@@ -1059,518 +1079,20 @@ class ManagedTasks(ABC):
         profile: Any = None,
     ) -> SearchResult | OptimizationResult:
         """Run persisted GEPA search (``mode='search'``) or full search+test (``mode='run'``)."""
-        storage = self._require_storage()
-        _require_nonblank("task_id", task_id)
-        if mode not in ("search", "run"):
-            raise ValueError(f"mode must be 'search' or 'run', got {mode!r}")
-        if sample_plan is not None and not isinstance(sample_plan, SampleSetPlan):
-            raise TypeError(
-                f"sample_plan must be SampleSetPlan or None, got {type(sample_plan).__name__}"
-            )
-        if optimizer is not None and not isinstance(optimizer, GEPAConfig):
-            raise TypeError(f"optimizer must be GEPAConfig or None, got {type(optimizer).__name__}")
-        if baseline_program_id is not None:
-            _require_nonblank("baseline_program_id", baseline_program_id)
+        from .workflows.optimization import optimize
 
-        context = self._context(control=control, mode=mode)
-        run_id = _require_nonblank("context.run_id", context.run_id)
-        self._check_or_fail(context)
-
-        repo = Repository(storage, task_id)
-        if repo.revision == 0:
-            raise TaskNotFoundError(task_id)
-
-        # Idempotent queue redelivery check BEFORE checking revision/active/LMs.
-        if run_id in repo.root["runs"]:
-            existing_run: RunRecord = repo.get(repo.root["runs"][run_id])
-            if (
-                expected_revision is not None
-                and existing_run.revision is not None
-                and expected_revision != existing_run.revision
-            ):
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} was registered at revision {existing_run.revision}, "
-                    f"not {expected_revision}",
-                )
-            start_repo = (
-                Repository(storage, task_id, revision=existing_run.revision)
-                if existing_run.revision is not None
-                else repo
-            )
-            start_def = self._load_definition(start_repo)
-            eff_prog_id = baseline_program_id or start_def.seed_program_id
-            eff_opt = optimizer if optimizer is not None else start_def.optimizer
-            eff_profile_id = (
-                _extract_profile_id(profile) if profile is not None else start_def.profile_id
-            )
-            expected_key = _compute_request_key(
-                {
-                    "op": "optimize",
-                    "mode": mode,
-                    "dataset_version": start_def.current_dataset_version,
-                    "baseline_program_id": eff_prog_id,
-                    "optimizer": eff_opt,
-                    "profile_id": eff_profile_id,
-                    "sample_plan": sample_plan,
-                    "has_stop_condition": stop_condition is not None,
-                }
-            )
-            if existing_run.request_key != expected_key:
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} already exists with different request parameters",
-                )
-            if existing_run.status != "SUCCEEDED":
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} already exists with status {existing_run.status!r}; "
-                    "refusing duplicate execution to prevent double billing",
-                )
-            if run_id not in repo.root["results"]:
-                raise StorageCorruptionError(
-                    f"Succeeded run {run_id!r} is missing its committed result entry"
-                )
-            committed = repo.get(repo.root["results"][run_id])
-            if isinstance(committed, SearchResult):
-                hydrated: SearchResult | OptimizationResult = self._hydrate_search_result(
-                    repo, start_def, committed, profile=profile
-                )
-            elif isinstance(committed, OptimizationResult):
-                hydrated_search = self._hydrate_search_result(
-                    repo, start_def, committed.search, profile=profile
-                )
-                hydrated_reports = {
-                    cid: self._hydrate_report_records(repo, run_id, rep)
-                    for cid, rep in committed.evaluation.reports.items()
-                }
-                hydrated = OptimizationResult(
-                    search=hydrated_search,
-                    evaluation=EvaluationResult(
-                        reports=hydrated_reports,
-                        comparisons=dict(committed.evaluation.comparisons),
-                    ),
-                    runtime_statistics=committed.runtime_statistics,
-                )
-            else:
-                raise StorageCorruptionError(
-                    f"Unexpected committed result type for run {run_id!r}: {type(committed).__name__}"
-                )
-            self._prepare_success(context, committed=True)
-            context.finish()
-            return hydrated
-
-        # Fresh run validation and CAS lock check.
-        if expected_revision is not None:
-            if type(expected_revision) is not int or expected_revision < 1:
-                raise ValueError("expected_revision must be a positive integer or None")
-            if repo.revision != expected_revision:
-                raise RevisionConflictError(task_id, expected_revision, repo.revision)
-        locked_revision = repo.revision
-        if repo.root["active"] is not None:
-            raise RevisionConflictError(
-                task_id,
-                locked_revision,
-                repo.revision,
-                f"Task {task_id!r} has active run {repo.root['active']!r}",
-            )
-
-        if getattr(self, "task_lm", None) is None:
-            raise ValueError("task_lm is required for optimize()")
-        if getattr(self, "reflection_lm", None) is None:
-            raise ValueError("reflection_lm is required for optimize()")
-
-        task_def = self._load_definition(repo)
-        dataset_version = task_def.current_dataset_version
-        ds_ref = repo.root["datasets"].get(dataset_version)
-        if ds_ref is None:
-            raise ObjectNotFoundError(task_id, f"datasets:{dataset_version}")
-        dataset: Dataset = repo.get(ds_ref)
-
-        effective_program_id = baseline_program_id or task_def.seed_program_id
-        prog_ref = repo.root["programs"].get(effective_program_id)
-        if prog_ref is None:
-            raise ObjectNotFoundError(task_id, f"programs:{effective_program_id}")
-        baseline_asset: ProgramAsset = repo.get(prog_ref)
-        if not isinstance(baseline_asset, ProgramAsset):
-            raise StorageCorruptionError(
-                f"Program {effective_program_id!r} decoded to {type(baseline_asset).__name__}"
-            )
-
-        effective_profile_id = (
-            _extract_profile_id(profile) if profile is not None else task_def.profile_id
-        )
-        context.profile_id = effective_profile_id
-        baseline_program = self._restore_and_verify(baseline_asset, task_def, profile=profile)
-
-        evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
-        SampleEvaluator(task_def.targets, evaluation_policy)
-        effective_optimizer = optimizer if optimizer is not None else task_def.optimizer
-
-        input_specs = (
-            task_def.program_definition.spec.inputs
-            if task_def.program_definition is not None
-            and task_def.program_definition.spec is not None
-            else None
-        )
-        validate_dataset(
-            dataset,
-            task_def.targets,
-            require_test=(mode == "run"),
-            program=baseline_program,
-            input_specs=input_specs,
-            contrast_library=task_def.contrast_library,
-            objectives=evaluation_policy.objectives,
-            feature_version=task_def.feature_version,
-        )
-        _check_training_eligibility(dataset, task_def.targets)
-
-        # Precompute sample sets during VALIDATING before reserving / calling models.
-        published_sample_set: SampleSetResult | None = None
-        summary_sample_set: SampleSetResult | None = None
-        published_diag: DiagnosticReport | None = None
-        sample_set_ref: str | None = None
-        diagnostic_ref: str | None = None
-        if sample_plan is not None:
-            diag_ds = dataset.partition(sample_plan.split)
-            evidence_sources = self._build_evidence_sources(
-                repo, sample_plan, dataset_version=dataset_version
-            )
-            diag_report = diagnose_dataset(
-                dataset=diag_ds,
-                targets=task_def.targets,
-                policy=sample_plan.policy,
-                sources=evidence_sources,
-                contrast_library=task_def.contrast_library,
-                reference=sample_plan.reference,
-            )
-            sample_set_ref = f"ss:{run_id}"
-            diagnostic_ref = sample_set_ref
-            published_sample_set = dataclasses.replace(diag_report.sample_sets, ref=sample_set_ref)
-            summary_sample_set = dataclasses.replace(published_sample_set, members=None)
-            published_diag = dataclasses.replace(diag_report, sample_sets=published_sample_set)
-
-        request_key = _compute_request_key(
-            {
-                "op": "optimize",
-                "mode": mode,
-                "dataset_version": dataset_version,
-                "baseline_program_id": effective_program_id,
-                "optimizer": effective_optimizer,
-                "profile_id": effective_profile_id,
-                "sample_plan": sample_plan,
-                "has_stop_condition": stop_condition is not None,
-            }
-        )
-
-        self._check_or_fail(context)
-
-        # Commit 1: Reserve active run atomically BEFORE any model call.
-        initial_run = RunRecord(
-            run_id=run_id,
+        return optimize(
+            self,
+            task_id,
             mode=mode,
-            status="RUNNING",
-            dataset_version=dataset_version,
-            program_id=effective_program_id,
-            has_sample_sets=False,
-            request_key=request_key,
-            revision=locked_revision,
-            phase="VALIDATING",
+            baseline_program_id=baseline_program_id,
+            expected_revision=expected_revision,
+            stop_condition=stop_condition,
+            sample_plan=sample_plan,
+            control=control,
+            optimizer=optimizer,
+            profile=profile,
         )
-        repo.root["runs"][run_id] = repo.put(initial_run)
-        repo.root["active"] = run_id
-        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
-            _RunMetadata(
-                run_id=run_id,
-                family_id=DEFAULT_EVIDENCE_FAMILY_ID,
-                dataset_version=dataset_version,
-                split="test" if mode == "run" else "validation",
-                program_id=effective_program_id,
-                profile_id=effective_profile_id,
-            )
-        )
-        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
-        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
-
-        last_phase = "VALIDATING"
-        sample_sets_committed = False
-        sealed_search: SearchResult | None = None
-        sealed_reports: list[EvaluationReport] = []
-
-        try:
-            context.check()
-
-            # Commit 1b (optional): Publish sample sets before exiting VALIDATING.
-            if published_sample_set is not None and published_diag is not None and sample_set_ref is not None:
-                context.check()
-                repo.root["samples"][sample_set_ref] = repo.put(published_sample_set)
-                repo.root["diagnostics"][sample_set_ref] = repo.put(published_diag)
-                ss_run = dataclasses.replace(
-                    initial_run,
-                    has_sample_sets=True,
-                    sample_set_ref=sample_set_ref,
-                    diagnostic_ref=diagnostic_ref,
-                    phase="SEARCHING",
-                )
-                repo.root["runs"][run_id] = repo.put(ss_run)
-                cur_rev = repo.commit(
-                    cur_rev, commit_id=f"{run_id}:sample_sets", run_id=run_id
-                )
-                sample_sets_committed = True
-                context.check()
-
-            last_phase = "SEARCHING"
-
-            def _seal_search(search_res: SearchResult) -> SearchResult:
-                nonlocal cur_rev, sealed_search, last_phase
-                live_cands: list[SearchCandidate] = []
-                stripped_cands: list[SearchCandidate] = []
-                for cand in search_res.candidates:
-                    _validate_candidate_id(cand.candidate_id)
-                    if cand.program is None:
-                        raise AssetError(
-                            f"SearchCandidate {cand.candidate_id!r} has no live program to export"
-                        )
-                    pid = f"prog:{run_id}:{cand.candidate_id}"
-                    asset = export_program(
-                        cand.program,
-                        program_id=pid,
-                        definition=task_def.program_definition,
-                        profile=effective_profile_id,
-                        search_run_id=run_id,
-                        candidate_id=cand.candidate_id,
-                    )
-                    repo.root["programs"][pid] = repo.put(asset)
-                    live_cands.append(dataclasses.replace(cand, program_id=pid))
-                    stripped_cands.append(
-                        dataclasses.replace(cand, program=None, program_id=pid)
-                    )
-
-                live_search = dataclasses.replace(
-                    search_res,
-                    candidates=tuple(live_cands),
-                    sample_sets=summary_sample_set,
-                )
-                stripped_search = dataclasses.replace(
-                    search_res,
-                    candidates=tuple(stripped_cands),
-                    sample_sets=summary_sample_set,
-                )
-                next_phase = "EVALUATING" if mode == "run" else "SEALING"
-                partial_state = PartialRunState(
-                    search=stripped_search,
-                    completed_reports=(),
-                    runtime_statistics=stripped_search.runtime_statistics,
-                )
-                sealed_run = RunRecord(
-                    run_id=run_id,
-                    mode=mode,
-                    status="RUNNING",
-                    dataset_version=dataset_version,
-                    program_id=effective_program_id,
-                    has_sample_sets=sample_sets_committed,
-                    partial=partial_state,
-                    request_key=request_key,
-                    revision=locked_revision,
-                    sample_set_ref=sample_set_ref if sample_sets_committed else None,
-                    diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
-                    stop_reason=(
-                        getattr(stripped_search.statistics, "stop_reason", None)
-                        if getattr(stripped_search, "statistics", None) is not None
-                        else None
-                    ),
-                    phase=next_phase,
-                )
-                repo.root["runs"][run_id] = repo.put(sealed_run)
-                cur_rev = repo.commit(
-                    cur_rev, commit_id=f"seal-search:{run_id}", run_id=run_id
-                )
-                sealed_search = stripped_search
-                last_phase = next_phase
-                return live_search
-
-            def _seal_report(report: EvaluationReport) -> None:
-                nonlocal cur_rev
-                _validate_candidate_id(report.candidate_id)
-                records_sec = repo.root.setdefault("records", {})
-                if report.records is not None:
-                    records_sec[f"{run_id}:{report.candidate_id}"] = repo.put(
-                        tuple(report.records)
-                    )
-                stripped_report = dataclasses.replace(report, records=None)
-                updated_reports = (*sealed_reports, stripped_report)
-                partial_state = PartialRunState(
-                    search=sealed_search,
-                    completed_reports=updated_reports,
-                    runtime_statistics=report.runtime_statistics,
-                )
-                progress_run = RunRecord(
-                    run_id=run_id,
-                    mode=mode,
-                    status="RUNNING",
-                    dataset_version=dataset_version,
-                    program_id=effective_program_id,
-                    has_sample_sets=sample_sets_committed,
-                    partial=partial_state,
-                    request_key=request_key,
-                    revision=locked_revision,
-                    sample_set_ref=sample_set_ref if sample_sets_committed else None,
-                    diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
-                    stop_reason=(
-                        getattr(sealed_search.statistics, "stop_reason", None)
-                        if sealed_search is not None
-                        and getattr(sealed_search, "statistics", None) is not None
-                        else None
-                    ),
-                    phase="EVALUATING",
-                )
-                repo.root["runs"][run_id] = repo.put(progress_run)
-                cur_rev = repo.commit(
-                    cur_rev,
-                    commit_id=f"seal-report:{run_id}:{report.candidate_id}",
-                    run_id=run_id,
-                )
-                sealed_reports.append(stripped_report)
-
-            runtime_task = ClassificationTask(
-                program=baseline_program,
-                targets=task_def.targets,
-                dataset=dataset,
-                evaluation=evaluation_policy,
-                optimizer=effective_optimizer,
-                contrast_library=task_def.contrast_library,
-            )
-
-            result = self._execute(
-                runtime_task,
-                context,
-                mode=mode,
-                stop_condition=stop_condition,
-                sample_sets=summary_sample_set,
-                seal_search=_seal_search,
-                seal_report=_seal_report,
-            )
-
-            # Final cancellation gate before committing SUCCEEDED.
-            context.check()
-
-            if mode == "search":
-                if not isinstance(result, SearchResult):
-                    raise TypeError(
-                        f"_execute(mode='search') must return SearchResult, got {type(result).__name__}"
-                    )
-                if sealed_search is None:
-                    result = _seal_search(result)
-                    assert sealed_search is not None
-                persisted_result: Any = dataclasses.replace(
-                    sealed_search,
-                    runtime_statistics=result.runtime_statistics,
-                    sample_sets=summary_sample_set,
-                )
-                returned_result: SearchResult | OptimizationResult = dataclasses.replace(
-                    result, sample_sets=summary_sample_set
-                )
-                final_stop_reason = (
-                    getattr(persisted_result.statistics, "stop_reason", None)
-                    if getattr(persisted_result, "statistics", None) is not None
-                    else None
-                )
-            else:
-                if not isinstance(result, OptimizationResult):
-                    raise TypeError(
-                        f"_execute(mode='run') must return OptimizationResult, got {type(result).__name__}"
-                    )
-                live_search_res = result.search
-                if sealed_search is None:
-                    live_search_res = _seal_search(result.search)
-                    assert sealed_search is not None
-                records_sec = repo.root.setdefault("records", {})
-                persisted_reports: dict[str, EvaluationReport] = {}
-                for cid, rep in result.evaluation.reports.items():
-                    rec_key = f"{run_id}:{rep.candidate_id}"
-                    if rep.records is not None and rec_key not in records_sec:
-                        records_sec[rec_key] = repo.put(tuple(rep.records))
-                    persisted_reports[cid] = dataclasses.replace(rep, records=None)
-                persisted_search = dataclasses.replace(
-                    sealed_search,
-                    runtime_statistics=live_search_res.runtime_statistics,
-                    sample_sets=summary_sample_set,
-                )
-                persisted_result = OptimizationResult(
-                    search=persisted_search,
-                    evaluation=EvaluationResult(
-                        reports=persisted_reports,
-                        comparisons=dict(result.evaluation.comparisons),
-                    ),
-                    runtime_statistics=result.runtime_statistics,
-                )
-                returned_result = OptimizationResult(
-                    search=dataclasses.replace(live_search_res, sample_sets=summary_sample_set),
-                    evaluation=result.evaluation,
-                    runtime_statistics=result.runtime_statistics,
-                )
-                final_stop_reason = (
-                    getattr(persisted_search.statistics, "stop_reason", None)
-                    if getattr(persisted_search, "statistics", None) is not None
-                    else None
-                )
-
-            repo.root["results"][run_id] = repo.put(persisted_result)
-            final_run = RunRecord(
-                run_id=run_id,
-                mode=mode,
-                status="SUCCEEDED",
-                dataset_version=dataset_version,
-                program_id=effective_program_id,
-                has_sample_sets=sample_sets_committed,
-                partial=None,
-                error=None,
-                request_key=request_key,
-                revision=locked_revision,
-                result_ref=run_id,
-                sample_set_ref=sample_set_ref if sample_sets_committed else None,
-                diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
-                stop_reason=final_stop_reason,
-                phase="SUCCEEDED",
-            )
-            repo.root["runs"][run_id] = repo.put(final_run)
-            repo.root["active"] = None
-            self._prepare_success(context)
-            cur_rev = repo.commit(cur_rev, commit_id=f"finish:{run_id}", run_id=run_id)
-        except CommitUnconfirmed:
-            raise
-        except RevisionConflictError:
-            raise
-        except Exception as exc:
-            wrapped = context.fail(exc)
-            self._commit_terminal_failure(
-                storage=storage,
-                task_id=task_id,
-                cur_rev=cur_rev,
-                run_id=run_id,
-                mode=mode,
-                dataset_version=dataset_version,
-                program_id=effective_program_id,
-                has_sample_sets=sample_sets_committed,
-                request_key=request_key,
-                locked_revision=locked_revision,
-                sample_set_ref=sample_set_ref if sample_sets_committed else None,
-                diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
-                last_phase=last_phase,
-                sealed_search=sealed_search,
-                sealed_reports=sealed_reports,
-                wrapped_exc=wrapped,
-                context=context,
-            )
-            if wrapped is exc:
-                raise
-            raise wrapped from exc
-
-        context.finish()
-        return returned_result
 
     def evaluate_program(
         self,
@@ -1585,253 +1107,19 @@ class ManagedTasks(ABC):
         control: Any = None,
     ) -> EvaluationReport:
         """Restore a persisted program asset, evaluate it on a dataset split, and commit history."""
-        storage = self._require_storage()
-        _require_nonblank("task_id", task_id)
-        _require_nonblank("program_id", program_id)
-        _require_nonblank("split", split)
-        if dataset_version is not None:
-            _require_nonblank("dataset_version", dataset_version)
-        resolved_family_id = (
-            _require_nonblank("family_id", family_id)
-            if family_id is not None
-            else DEFAULT_EVIDENCE_FAMILY_ID
-        )
+        from .workflows.evaluation import evaluate_program
 
-        context = self._context(control=control, replay=False)
-        run_id = _require_nonblank("context.run_id", context.run_id)
-        self._check_or_fail(context)
-
-        repo = Repository(storage, task_id)
-        if repo.revision == 0:
-            raise TaskNotFoundError(task_id)
-
-        # Idempotent retry check before revision/active/LM checks.
-        if run_id in repo.root["runs"]:
-            existing_run: RunRecord = repo.get(repo.root["runs"][run_id])
-            if (
-                expected_revision is not None
-                and existing_run.revision is not None
-                and expected_revision != existing_run.revision
-            ):
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} was registered at revision {existing_run.revision}, "
-                    f"not {expected_revision}",
-                )
-            start_repo = (
-                Repository(storage, task_id, revision=existing_run.revision)
-                if existing_run.revision is not None
-                else repo
-            )
-            start_def = self._load_definition(start_repo)
-            eff_ds_ver = dataset_version or start_def.current_dataset_version
-            eff_prof_id = (
-                _extract_profile_id(profile) if profile is not None else start_def.profile_id
-            )
-            expected_key = _compute_request_key(
-                {
-                    "op": "evaluate",
-                    "dataset_version": eff_ds_ver,
-                    "split": split,
-                    "program_id": program_id,
-                    "family_id": resolved_family_id,
-                    "profile_id": eff_prof_id,
-                }
-            )
-            if existing_run.request_key != expected_key:
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} already exists with different evaluation parameters",
-                )
-            if existing_run.status != "SUCCEEDED":
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} already exists with status {existing_run.status!r}; "
-                    "refusing duplicate evaluation",
-                )
-            if run_id not in repo.root["results"]:
-                raise StorageCorruptionError(
-                    f"Succeeded evaluation run {run_id!r} is missing its committed result"
-                )
-            committed_report = repo.get(repo.root["results"][run_id])
-            if not isinstance(committed_report, EvaluationReport):
-                raise StorageCorruptionError(
-                    f"Expected EvaluationReport for run {run_id!r}, got {type(committed_report).__name__}"
-                )
-            hydrated_report = self._hydrate_report_records(repo, run_id, committed_report)
-            self._prepare_success(context, committed=True)
-            context.finish()
-            return hydrated_report
-
-        if expected_revision is not None:
-            if type(expected_revision) is not int or expected_revision < 1:
-                raise ValueError("expected_revision must be a positive integer or None")
-            if repo.revision != expected_revision:
-                raise RevisionConflictError(task_id, expected_revision, repo.revision)
-        locked_revision = repo.revision
-        if repo.root["active"] is not None:
-            raise RevisionConflictError(
-                task_id,
-                locked_revision,
-                repo.revision,
-                f"Task {task_id!r} has active run {repo.root['active']!r}",
-            )
-
-        if getattr(self, "task_lm", None) is None:
-            raise ValueError("task_lm is required for evaluate_program()")
-
-        task_def = self._load_definition(repo)
-        effective_ds_ver = dataset_version or task_def.current_dataset_version
-        ds_ref = repo.root["datasets"].get(effective_ds_ver)
-        if ds_ref is None:
-            raise ObjectNotFoundError(task_id, f"datasets:{effective_ds_ver}")
-        dataset: Dataset = repo.get(ds_ref)
-        eval_ds = dataset.partition(split)
-
-        prog_ref = repo.root["programs"].get(program_id)
-        if prog_ref is None:
-            raise ObjectNotFoundError(task_id, f"programs:{program_id}")
-        program_asset: ProgramAsset = repo.get(prog_ref)
-        if not isinstance(program_asset, ProgramAsset):
-            raise StorageCorruptionError(
-                f"Program {program_id!r} decoded to {type(program_asset).__name__}"
-            )
-
-        effective_profile_id = (
-            _extract_profile_id(profile) if profile is not None else task_def.profile_id
-        )
-        context.profile_id = effective_profile_id
-        if split == "test":
-            self._check_holdout(repo, task_def, dataset, program_asset.search_run_id)
-        program = self._restore_and_verify(program_asset, task_def, profile=profile)
-        evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
-        SampleEvaluator(task_def.targets, evaluation_policy)
-
-        input_specs = (
-            task_def.program_definition.spec.inputs
-            if task_def.program_definition is not None
-            and task_def.program_definition.spec is not None
-            else None
-        )
-        validate_evaluation_dataset(
-            eval_ds,
-            task_def.targets,
-            program=program,
-            input_specs=input_specs,
-            feature_version=task_def.feature_version,
-        )
-
-        candidate_ref: tuple[str | None, str] = (
-            program_asset.search_run_id,
-            _validate_candidate_id(program_asset.candidate_id),
-        )
-        seen_ids = self._compute_seen_sample_ids(repo, program_asset, dataset, split)
-        request_key = _compute_request_key(
-            {
-                "op": "evaluate",
-                "dataset_version": effective_ds_ver,
-                "split": split,
-                "program_id": program_id,
-                "family_id": resolved_family_id,
-                "profile_id": effective_profile_id,
-            }
-        )
-
-        self._check_or_fail(context)
-
-        initial_run = RunRecord(
-            run_id=run_id,
-            mode="evaluate",
-            status="RUNNING",
-            dataset_version=effective_ds_ver,
+        return evaluate_program(
+            self,
+            task_id,
             program_id=program_id,
-            request_key=request_key,
-            revision=locked_revision,
-            phase="EVALUATING",
+            split=split,
+            dataset_version=dataset_version,
+            expected_revision=expected_revision,
+            family_id=family_id,
+            profile=profile,
+            control=control,
         )
-        repo.root["runs"][run_id] = repo.put(initial_run)
-        repo.root["active"] = run_id
-        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
-            _RunMetadata(
-                run_id=run_id,
-                family_id=resolved_family_id,
-                dataset_version=effective_ds_ver,
-                split=split,
-                program_id=program_id,
-                profile_id=effective_profile_id,
-                seen_sample_ids=seen_ids,
-            )
-        )
-        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
-        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
-
-        try:
-            context.check()
-            report = self._evaluate(
-                task_def.targets,
-                evaluation_policy,
-                eval_ds,
-                context,
-                program=program,
-                candidate_ref=candidate_ref,
-            )
-            context.check()
-
-            if report.records is not None:
-                repo.root.setdefault("records", {})[f"{run_id}:{report.candidate_id}"] = repo.put(
-                    tuple(report.records)
-                )
-            persisted_report = dataclasses.replace(report, records=None)
-            repo.root["results"][run_id] = repo.put(persisted_report)
-            final_run = RunRecord(
-                run_id=run_id,
-                mode="evaluate",
-                status="SUCCEEDED",
-                dataset_version=effective_ds_ver,
-                program_id=program_id,
-                request_key=request_key,
-                revision=locked_revision,
-                result_ref=run_id,
-                phase="SUCCEEDED",
-            )
-            repo.root["runs"][run_id] = repo.put(final_run)
-            repo.root["active"] = None
-            self._prepare_success(context)
-            cur_rev = repo.commit(cur_rev, commit_id=f"finish:{run_id}", run_id=run_id)
-        except CommitUnconfirmed:
-            raise
-        except RevisionConflictError:
-            raise
-        except Exception as exc:
-            wrapped = context.fail(exc)
-            self._commit_terminal_failure(
-                storage=storage,
-                task_id=task_id,
-                cur_rev=cur_rev,
-                run_id=run_id,
-                mode="evaluate",
-                dataset_version=effective_ds_ver,
-                program_id=program_id,
-                has_sample_sets=False,
-                request_key=request_key,
-                locked_revision=locked_revision,
-                sample_set_ref=None,
-                diagnostic_ref=None,
-                last_phase="EVALUATING",
-                sealed_search=None,
-                sealed_reports=(),
-                wrapped_exc=wrapped,
-                context=context,
-            )
-            if wrapped is exc:
-                raise
-            raise wrapped from exc
-
-        context.finish()
-        return report
 
     def replay_predictions(
         self,
@@ -1847,223 +1135,20 @@ class ManagedTasks(ABC):
         control: Any = None,
     ) -> EvaluationReport:
         """Offline-replay and score pre-existing predictions without requiring any LM."""
-        storage = self._require_storage()
-        _require_nonblank("task_id", task_id)
-        _require_nonblank("split", split)
-        if dataset_version is not None:
-            _require_nonblank("dataset_version", dataset_version)
-        candidate_ref = _validate_candidate_ref(candidate_ref)
-        resolved_family_id = (
-            _require_nonblank("family_id", family_id)
-            if family_id is not None
-            else DEFAULT_EVIDENCE_FAMILY_ID
+        from .workflows.evaluation import replay_predictions
+
+        return replay_predictions(
+            self,
+            task_id,
+            predictions=predictions,
+            split=split,
+            dataset_version=dataset_version,
+            candidate_ref=candidate_ref,
+            expected_revision=expected_revision,
+            family_id=family_id,
+            profile=profile,
+            control=control,
         )
-        pred_tuple = tuple(predictions)
-
-        context = self._context(control=control, replay=True)
-        run_id = _require_nonblank("context.run_id", context.run_id)
-        self._check_or_fail(context)
-
-        repo = Repository(storage, task_id)
-        if repo.revision == 0:
-            raise TaskNotFoundError(task_id)
-
-        if run_id in repo.root["runs"]:
-            existing_run: RunRecord = repo.get(repo.root["runs"][run_id])
-            if (
-                expected_revision is not None
-                and existing_run.revision is not None
-                and expected_revision != existing_run.revision
-            ):
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} was registered at revision {existing_run.revision}, "
-                    f"not {expected_revision}",
-                )
-            start_repo = (
-                Repository(storage, task_id, revision=existing_run.revision)
-                if existing_run.revision is not None
-                else repo
-            )
-            start_def = self._load_definition(start_repo)
-            eff_ds_ver = dataset_version or start_def.current_dataset_version
-            eff_prof_id = (
-                _extract_profile_id(profile) if profile is not None else start_def.profile_id
-            )
-            expected_key = _compute_request_key(
-                {
-                    "op": "replay",
-                    "dataset_version": eff_ds_ver,
-                    "split": split,
-                    "candidate_ref": candidate_ref,
-                    "family_id": resolved_family_id,
-                    "profile_id": eff_prof_id,
-                    "predictions": pred_tuple,
-                }
-            )
-            if existing_run.request_key != expected_key:
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} already exists with different replay parameters",
-                )
-            if existing_run.status != "SUCCEEDED":
-                raise CommitConflictError(
-                    task_id,
-                    run_id,
-                    f"Run {run_id!r} already exists with status {existing_run.status!r}",
-                )
-            committed_report = repo.get(repo.root["results"][run_id])
-            if not isinstance(committed_report, EvaluationReport):
-                raise StorageCorruptionError(
-                    f"Expected EvaluationReport for run {run_id!r}, got {type(committed_report).__name__}"
-                )
-            hydrated_report = self._hydrate_report_records(repo, run_id, committed_report)
-            self._prepare_success(context, committed=True)
-            context.finish()
-            return hydrated_report
-
-        if expected_revision is not None:
-            if type(expected_revision) is not int or expected_revision < 1:
-                raise ValueError("expected_revision must be a positive integer or None")
-            if repo.revision != expected_revision:
-                raise RevisionConflictError(task_id, expected_revision, repo.revision)
-        locked_revision = repo.revision
-        if repo.root["active"] is not None:
-            raise RevisionConflictError(
-                task_id,
-                locked_revision,
-                repo.revision,
-                f"Task {task_id!r} has active run {repo.root['active']!r}",
-            )
-
-        task_def = self._load_definition(repo)
-        effective_ds_ver = dataset_version or task_def.current_dataset_version
-        ds_ref = repo.root["datasets"].get(effective_ds_ver)
-        if ds_ref is None:
-            raise ObjectNotFoundError(task_id, f"datasets:{effective_ds_ver}")
-        dataset: Dataset = repo.get(ds_ref)
-        eval_ds = dataset.partition(split)
-
-        effective_profile_id = (
-            _extract_profile_id(profile) if profile is not None else task_def.profile_id
-        )
-        context.profile_id = effective_profile_id
-        evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
-        SampleEvaluator(task_def.targets, evaluation_policy)
-
-        if split == "test":
-            self._check_holdout(repo, task_def, dataset, candidate_ref[0] if candidate_ref else None)
-        validate_evaluation_dataset(
-            eval_ds,
-            task_def.targets,
-            feature_version=task_def.feature_version,
-        )
-
-        request_key = _compute_request_key(
-            {
-                "op": "replay",
-                "dataset_version": effective_ds_ver,
-                "split": split,
-                "candidate_ref": candidate_ref,
-                "family_id": resolved_family_id,
-                "profile_id": effective_profile_id,
-                "predictions": pred_tuple,
-            }
-        )
-
-        self._check_or_fail(context)
-
-        initial_run = RunRecord(
-            run_id=run_id,
-            mode="replay",
-            status="RUNNING",
-            dataset_version=effective_ds_ver,
-            program_id=None,
-            request_key=request_key,
-            revision=locked_revision,
-            phase="EVALUATING",
-        )
-        repo.root["runs"][run_id] = repo.put(initial_run)
-        repo.root["active"] = run_id
-        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
-            _RunMetadata(
-                run_id=run_id,
-                family_id=resolved_family_id,
-                dataset_version=effective_ds_ver,
-                split=split,
-                program_id=None,
-                profile_id=effective_profile_id,
-            )
-        )
-        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
-        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
-
-        try:
-            context.check()
-            report = self._evaluate(
-                task_def.targets,
-                evaluation_policy,
-                eval_ds,
-                context,
-                predictions=pred_tuple,
-                candidate_ref=candidate_ref,
-            )
-            context.check()
-
-            if report.records is not None:
-                repo.root.setdefault("records", {})[f"{run_id}:{report.candidate_id}"] = repo.put(
-                    tuple(report.records)
-                )
-            persisted_report = dataclasses.replace(report, records=None)
-            repo.root["results"][run_id] = repo.put(persisted_report)
-            final_run = RunRecord(
-                run_id=run_id,
-                mode="replay",
-                status="SUCCEEDED",
-                dataset_version=effective_ds_ver,
-                program_id=None,
-                request_key=request_key,
-                revision=locked_revision,
-                result_ref=run_id,
-                phase="SUCCEEDED",
-            )
-            repo.root["runs"][run_id] = repo.put(final_run)
-            repo.root["active"] = None
-            self._prepare_success(context)
-            cur_rev = repo.commit(cur_rev, commit_id=f"finish:{run_id}", run_id=run_id)
-        except CommitUnconfirmed:
-            raise
-        except RevisionConflictError:
-            raise
-        except Exception as exc:
-            wrapped = context.fail(exc)
-            self._commit_terminal_failure(
-                storage=storage,
-                task_id=task_id,
-                cur_rev=cur_rev,
-                run_id=run_id,
-                mode="replay",
-                dataset_version=effective_ds_ver,
-                program_id=None,
-                has_sample_sets=False,
-                request_key=request_key,
-                locked_revision=locked_revision,
-                sample_set_ref=None,
-                diagnostic_ref=None,
-                last_phase="EVALUATING",
-                sealed_search=None,
-                sealed_reports=(),
-                wrapped_exc=wrapped,
-                context=context,
-            )
-            if wrapped is exc:
-                raise
-            raise wrapped from exc
-
-        context.finish()
-        return report
 
     def compare_results(
         self,
@@ -2076,119 +1161,17 @@ class ManagedTasks(ABC):
         commit_id: str | None = None,
     ) -> ComparisonSummary:
         """Align and compare persisted evaluation reports across runs and commit a summary."""
-        _require_nonblank("task_id", task_id)
-        if not report_refs:
-            raise ValueError("report_refs must be a non-empty sequence")
-        if comparison_ref is not None:
-            _require_nonblank("comparison_ref", comparison_ref)
+        from .workflows.evaluation import compare_results
 
-        repo, locked_revision = self._open_repo_at(
+        return compare_results(
+            self,
             task_id,
+            report_refs=report_refs,
+            baseline_ref=baseline_ref,
             expected_revision=expected_revision,
-            require_idle=True,
+            comparison_ref=comparison_ref,
             commit_id=commit_id,
         )
-        task_def = self._load_definition(repo)
-
-        resolved_entries: list[
-            tuple[EvaluationReport, tuple[PredictionRecord, ...], _RunMetadata | None, str]
-        ] = []
-        if baseline_ref is not None:
-            base_entry = _extract_report_from_run(repo, baseline_ref)
-            base_key = (base_entry[0].run_id, base_entry[0].candidate_id)
-            for ref in report_refs:
-                entry = _extract_report_from_run(repo, ref)
-                key = (entry[0].run_id, entry[0].candidate_id)
-                if key == base_key:
-                    continue
-                resolved_entries.append(entry)
-        else:
-            if len(report_refs) < 2:
-                raise ValueError(
-                    "compare_results requires at least two report_refs (baseline and candidate)"
-                )
-            base_entry = _extract_report_from_run(repo, report_refs[0])
-            base_key = (base_entry[0].run_id, base_entry[0].candidate_id)
-            for ref in report_refs[1:]:
-                resolved_entries.append(_extract_report_from_run(repo, ref))
-
-        if not resolved_entries:
-            raise ValueError("compare_results requires at least one candidate report distinct from baseline")
-
-        base_report, base_records, base_meta, _ = base_entry
-        if base_report.dataset_version is None:
-            raise ValueError("Baseline report is missing dataset_version")
-        ds_ver = base_report.dataset_version
-        split = base_report.split
-        base_profile_id = base_meta.profile_id if base_meta is not None else None
-
-        ds_ref = repo.root["datasets"].get(ds_ver)
-        if ds_ref is None:
-            raise ObjectNotFoundError(task_id, f"datasets:{ds_ver}")
-        dataset: Dataset = repo.get(ds_ref)
-        eval_ds = dataset.partition(split)
-
-        seen_cand_keys: set[tuple[str, str]] = {base_key}
-        comparisons: dict[tuple[str, str], EvaluationComparison] = {}
-        ordered_refs: list[tuple[str, str]] = [base_key]
-
-        for cand_report, cand_records, cand_meta, _ in resolved_entries:
-            cand_key = (cand_report.run_id, cand_report.candidate_id)
-            if cand_key in seen_cand_keys:
-                raise ValueError(f"Duplicate report reference in compare_results: {cand_key!r}")
-            seen_cand_keys.add(cand_key)
-
-            cand_profile_id = cand_meta.profile_id if cand_meta is not None else None
-            if (
-                base_profile_id is not None
-                and cand_profile_id is not None
-                and cand_profile_id != base_profile_id
-            ):
-                raise ValueError(
-                    f"Incompatible execution profile between baseline ({base_profile_id!r}) "
-                    f"and candidate {cand_key!r} ({cand_profile_id!r})"
-                )
-
-            comp = compare_reports(
-                base_report,
-                cand_report,
-                eval_ds,
-                baseline_records=base_records,
-                candidate_records=cand_records,
-                targets=task_def.targets,
-            )
-            comparisons[cand_key] = comp
-            ordered_refs.append(cand_key)
-
-        summary_ref = comparison_ref or _deterministic_ref(
-            "cmp", ds_ver, split, base_key, tuple(ordered_refs)
-        )
-        summary = ComparisonSummary(
-            ref=summary_ref,
-            dataset_version=ds_ver,
-            split=split,
-            baseline=base_key,
-            report_refs=tuple(ordered_refs),
-            comparisons=comparisons,
-            profile_id=base_profile_id,
-        )
-
-        comparisons_sec = repo.root.setdefault("comparisons", {})
-        obj_ref = repo.put(summary)
-        if summary_ref in comparisons_sec and comparisons_sec[summary_ref] != obj_ref:
-            raise CommitConflictError(
-                task_id,
-                summary_ref,
-                f"Comparison ref {summary_ref!r} already exists with different content",
-            )
-        comparisons_sec[summary_ref] = obj_ref
-        effective_commit_id = (
-            _require_nonblank("commit_id", commit_id)
-            if commit_id is not None
-            else f"compare:{summary_ref}:{locked_revision}"
-        )
-        repo.commit(locked_revision, commit_id=effective_commit_id)
-        return summary
 
     def diagnose(
         self,
@@ -2201,75 +1184,17 @@ class ManagedTasks(ABC):
         commit_id: str | None = None,
     ) -> DiagnosticReport:
         """Run offline diagnostics over persisted development reports and publish sample sets."""
-        _require_nonblank("task_id", task_id)
-        if not isinstance(plan, SampleSetPlan):
-            raise TypeError(f"plan must be a SampleSetPlan, got {type(plan).__name__}")
-        if dataset_version is not None:
-            _require_nonblank("dataset_version", dataset_version)
-        if ref is not None:
-            _require_nonblank("ref", ref)
+        from .workflows.samples import diagnose
 
-        repo, locked_revision = self._open_repo_at(
+        return diagnose(
+            self,
             task_id,
+            plan=plan,
+            dataset_version=dataset_version,
             expected_revision=expected_revision,
-            require_idle=True,
+            ref=ref,
             commit_id=commit_id,
         )
-        task_def = self._load_definition(repo)
-        effective_ds_ver = dataset_version or task_def.current_dataset_version
-        ds_ref = repo.root["datasets"].get(effective_ds_ver)
-        if ds_ref is None:
-            raise ObjectNotFoundError(task_id, f"datasets:{effective_ds_ver}")
-        dataset: Dataset = repo.get(ds_ref)
-        eval_ds = dataset.partition(plan.split)
-
-        sources = self._build_evidence_sources(
-            repo, plan, dataset_version=effective_ds_ver
-        )
-        raw_diag = diagnose_dataset(
-            dataset=eval_ds,
-            targets=task_def.targets,
-            policy=plan.policy,
-            sources=sources,
-            contrast_library=task_def.contrast_library,
-            reference=plan.reference,
-        )
-
-        pub_ref = ref or _deterministic_ref(
-            "ss",
-            effective_ds_ver,
-            plan.split,
-            plan.policy.version,
-            raw_diag.source_refs,
-            raw_diag.reference,
-        )
-        published_sample_set = dataclasses.replace(raw_diag.sample_sets, ref=pub_ref)
-        published_diag = dataclasses.replace(raw_diag, sample_sets=published_sample_set)
-
-        ss_obj_ref = repo.put(published_sample_set)
-        diag_obj_ref = repo.put(published_diag)
-
-        existing_ss = repo.root["samples"].get(pub_ref)
-        existing_diag = repo.root["diagnostics"].get(pub_ref)
-        if existing_ss is not None or existing_diag is not None:
-            if existing_ss != ss_obj_ref or existing_diag != diag_obj_ref:
-                raise CommitConflictError(
-                    task_id,
-                    pub_ref,
-                    f"Sample set ref {pub_ref!r} already exists with different content",
-                )
-            # Identical immutable publication already committed -> idempotent return.
-            return published_diag
-
-        repo.root["samples"][pub_ref] = ss_obj_ref
-        repo.root["diagnostics"][pub_ref] = diag_obj_ref
-        effective_commit_id = (
-            _require_nonblank("commit_id", commit_id)
-            if commit_id is not None
-            else f"diagnose:{pub_ref}:{locked_revision}"
-        )
-        repo.commit(locked_revision, commit_id=effective_commit_id)
-        return published_diag
 
     def apply_reviews(
         self,
@@ -2282,103 +1207,17 @@ class ManagedTasks(ABC):
         commit_id: str | None = None,
     ) -> TaskView:
         """Apply human review decisions, isolate pending rows/groups, and commit a new snapshot."""
-        _require_nonblank("task_id", task_id)
-        if sample_set_ref is not None:
-            _require_nonblank("sample_set_ref", sample_set_ref)
-        if new_version is not None:
-            _require_nonblank("new_version", new_version)
+        from .workflows.samples import apply_reviews
 
-        repo, locked_revision = self._open_repo_at(
+        return apply_reviews(
+            self,
             task_id,
+            sample_set_ref=sample_set_ref,
+            decisions=decisions,
             expected_revision=expected_revision,
-            require_idle=True,
+            new_version=new_version,
             commit_id=commit_id,
         )
-        task_def = self._load_definition(repo)
-        current_ver = task_def.current_dataset_version
-        ds_ref = repo.root["datasets"].get(current_ver)
-        if ds_ref is None:
-            raise ObjectNotFoundError(task_id, f"datasets:{current_ver}")
-        current_dataset: Dataset = repo.get(ds_ref)
-
-        sample_set: SampleSetResult | None = None
-        if sample_set_ref is not None:
-            ss_ref = repo.root["samples"].get(sample_set_ref)
-            if ss_ref is None:
-                raise ObjectNotFoundError(task_id, f"samples:{sample_set_ref}")
-            sample_set = repo.get(ss_ref)
-            if not isinstance(sample_set, SampleSetResult):
-                raise StorageCorruptionError(
-                    f"Sample set {sample_set_ref!r} decoded to {type(sample_set).__name__}"
-                )
-            if sample_set.snapshot_ref != current_ver:
-                raise ValueError(
-                    f"Sample set {sample_set_ref!r} belongs to snapshot {sample_set.snapshot_ref!r}, "
-                    f"which does not match current dataset version {current_ver!r}"
-                )
-
-        candidate_version = (
-            new_version
-            if new_version is not None
-            else _next_dataset_version(current_ver, repo.root["datasets"].keys())
-        )
-        if candidate_version in repo.root["datasets"] and candidate_version != current_ver:
-            raise CommitConflictError(
-                task_id,
-                candidate_version,
-                f"Dataset version {candidate_version!r} already exists in task {task_id!r}",
-            )
-
-        next_dataset = prepare_next_snapshot(
-            current_dataset,
-            task_def.targets,
-            sample_set,
-            decisions,
-            version=candidate_version,
-        )
-
-        # Reuse existing snapshot when no decision or membership change occurred.
-        if (
-            not decisions
-            and next_dataset.train == current_dataset.train
-            and next_dataset.validation == current_dataset.validation
-            and next_dataset.test == current_dataset.test
-        ):
-            return repo.view()
-
-        next_library = _update_contrast_library_for_next_train(
-            task_def.contrast_library, next_dataset.train, candidate_version
-        )
-        input_specs = (
-            task_def.program_definition.spec.inputs
-            if task_def.program_definition is not None
-            and task_def.program_definition.spec is not None
-            else None
-        )
-        validate_dataset(
-            next_dataset,
-            task_def.targets,
-            require_test=False,
-            input_specs=input_specs,
-            contrast_library=next_library,
-            objectives=task_def.evaluation.objectives,
-            feature_version=task_def.feature_version,
-        )
-
-        updated_def = dataclasses.replace(
-            task_def,
-            current_dataset_version=candidate_version,
-            contrast_library=next_library,
-        )
-        repo.root["datasets"][candidate_version] = repo.put(next_dataset)
-        repo.root["definition"] = repo.put(updated_def)
-        effective_commit_id = (
-            _require_nonblank("commit_id", commit_id)
-            if commit_id is not None
-            else f"apply-reviews:{candidate_version}:{locked_revision}"
-        )
-        repo.commit(locked_revision, commit_id=effective_commit_id)
-        return repo.view()
 
     def add_samples(
         self,
@@ -2392,113 +1231,18 @@ class ManagedTasks(ABC):
         commit_id: str | None = None,
     ) -> TaskView:
         """Append new development samples, validate isolation & label versions, and commit a new snapshot."""
-        _require_nonblank("task_id", task_id)
-        if split not in ("train", "validation"):
-            raise ValueError(
-                f"add_samples only accepts development splits ('train', 'validation'), got {split!r}"
-            )
-        if not examples or not all(isinstance(ex, dspy.Example) for ex in examples):
-            raise ValueError("examples must be a non-empty sequence of dspy.Example")
-        if new_version is not None:
-            _require_nonblank("new_version", new_version)
+        from .workflows.samples import add_samples
 
-        repo, locked_revision = self._open_repo_at(
+        return add_samples(
+            self,
             task_id,
+            examples=examples,
+            split=split,
             expected_revision=expected_revision,
-            require_idle=True,
+            new_version=new_version,
+            label_versions=label_versions,
             commit_id=commit_id,
         )
-        task_def = self._load_definition(repo)
-
-        expected_label_versions = task_def.label_versions
-        if (
-            label_versions is not None
-            and expected_label_versions
-            and dict(label_versions) != dict(expected_label_versions)
-        ):
-            raise ValueError(
-                f"label_versions {dict(label_versions)!r} does not match task definition "
-                f"label_versions {dict(expected_label_versions)!r}"
-            )
-
-        cloned_new: list[dspy.Example] = []
-        for ex in examples:
-            meta = ex.get("metadata")
-            if isinstance(meta, Mapping) and "label_versions" in meta and expected_label_versions:
-                ex_lv = meta["label_versions"]
-                if not isinstance(ex_lv, Mapping) or dict(ex_lv) != dict(expected_label_versions):
-                    raise ValueError(
-                        f"Sample {ex.get('sample_id')!r} metadata.label_versions does not match "
-                        f"task definition label_versions {dict(expected_label_versions)!r}"
-                    )
-            cloned_new.append(_clone_example(ex))
-
-        current_ver = task_def.current_dataset_version
-        ds_ref = repo.root["datasets"].get(current_ver)
-        if ds_ref is None:
-            raise ObjectNotFoundError(task_id, f"datasets:{current_ver}")
-        current_dataset: Dataset = repo.get(ds_ref)
-
-        candidate_version = (
-            new_version
-            if new_version is not None
-            else _next_dataset_version(current_ver, repo.root["datasets"].keys())
-        )
-        if candidate_version in repo.root["datasets"]:
-            raise CommitConflictError(
-                task_id,
-                candidate_version,
-                f"Dataset version {candidate_version!r} already exists in task {task_id!r}",
-            )
-
-        next_train = [_clone_example(ex) for ex in current_dataset.train]
-        next_val = [_clone_example(ex) for ex in current_dataset.validation]
-        next_test = (
-            [_clone_example(ex) for ex in current_dataset.test]
-            if current_dataset.test is not None
-            else None
-        )
-        if split == "train":
-            next_train.extend(cloned_new)
-        else:
-            next_val.extend(cloned_new)
-
-        next_dataset = Dataset(
-            train=next_train,
-            validation=next_val,
-            test=next_test,
-            version=candidate_version,
-            group_by=current_dataset.group_by,
-        )
-
-        input_specs = (
-            task_def.program_definition.spec.inputs
-            if task_def.program_definition is not None
-            and task_def.program_definition.spec is not None
-            else None
-        )
-        validate_dataset(
-            next_dataset,
-            task_def.targets,
-            require_test=False,
-            input_specs=input_specs,
-            contrast_library=task_def.contrast_library,
-            objectives=task_def.evaluation.objectives,
-            feature_version=task_def.feature_version,
-        )
-
-        updated_def = dataclasses.replace(
-            task_def, current_dataset_version=candidate_version
-        )
-        repo.root["datasets"][candidate_version] = repo.put(next_dataset)
-        repo.root["definition"] = repo.put(updated_def)
-        effective_commit_id = (
-            _require_nonblank("commit_id", commit_id)
-            if commit_id is not None
-            else f"add-samples:{candidate_version}:{locked_revision}"
-        )
-        repo.commit(locked_revision, commit_id=effective_commit_id)
-        return repo.view()
 
     def mark_interrupted(
         self,

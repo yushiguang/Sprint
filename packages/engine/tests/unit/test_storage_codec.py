@@ -266,6 +266,16 @@ def test_contract_and_result_dataclasses_roundtrip() -> None:
         runtime_statistics=stats,
         sample_sets=None,
     )
+    # v1 snapshots from before opt-in capture contain neither field.
+    codec = Codec()
+    old_search = codec.encode(search_res)
+    assert old_search["module"] == "classification_engine.results"
+    del old_search["fields"]["validation_records"]
+    del old_search["fields"]["validation_dataset_version"]
+    assert codec.decode(old_search) == search_res
+    old_config = codec.encode(RuntimeConfig())
+    del old_config["fields"]["capture_search_predictions"]
+    assert not codec.decode(old_config).capture_search_predictions
     opt_res = OptimizationResult(
         search=search_res,
         evaluation=EvaluationResult(reports={"0": {"score": 0.9}}, comparisons={}),

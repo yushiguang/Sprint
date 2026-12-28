@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -13,10 +11,10 @@ from typing import Any
 
 import dspy
 
-from . import metrics as _metrics
 from ._contracts import ClassificationTarget, EvaluationDataset
-from .data import ContrastLibrary
-from .metrics import EvaluationAccumulator, EvaluationReport, EvaluationStatistics
+from .data import ContrastLibrary, _example_input_keys, same_input_conflicts
+from .evidence import SearchEvidence, align_sources, select_reference
+from .metrics import EvaluationReport
 from .results import PredictionRecord, PredictionStatus, TargetSignal
 from .sample_sets import (
     ALLOWED_DIAGNOSTIC_SPLITS,
@@ -25,10 +23,8 @@ from .sample_sets import (
     SampleSetResult,
     TagEvidence,
     TrustStatus,
-    _example_input_keys,
     _require_nonblank,
     _validate_trust,
-    compute_input_fingerprint,
 )
 
 
@@ -266,20 +262,6 @@ class DiagnosticReport:
     signal_unavailable_reasons: Mapping[tuple[str, str], Mapping[str, int]]
 
 
-@dataclass(frozen=True)
-class _AlignedSource:
-    source: EvidenceSource
-    source_ref: str
-    report_key: tuple[str, str]
-    records_by_id: Mapping[str, PredictionRecord]
-
-
-def _resolve_source_ref(source: EvidenceSource) -> str:
-    if source.source_ref is not None:
-        return source.source_ref
-    return f"{source.report.run_id}:{source.report.candidate_id}"
-
-
 def _extract_metadata(example: dspy.Example) -> Mapping[str, Any]:
     raw = example.get("metadata")
     if raw is None:
@@ -316,267 +298,15 @@ def _validate_policy_against_targets(
             raise ValueError(f"max_confidence references unknown target {target_name!r}")
 
 
-def _opt_float_close(a: float | None, b: float | None) -> bool:
-    if a is None or b is None:
-        return a is b
-    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
-
-
-def _verify_report_summary(
-    report: EvaluationReport,
-    recomputed: EvaluationStatistics,
-    report_key: tuple[str, str],
-) -> None:
-    if (
-        report.total_count != recomputed.total_count
-        or report.valid_count != recomputed.valid_count
-        or report.invalid_count != recomputed.invalid_count
-    ):
-        raise ValueError(
-            f"report {report_key!r} counts ({report.total_count}, {report.valid_count}, "
-            f"{report.invalid_count}) do not match records ({recomputed.total_count}, "
-            f"{recomputed.valid_count}, {recomputed.invalid_count})"
-        )
-    if not _opt_float_close(report.valid_output_rate, recomputed.valid_output_rate):
-        raise ValueError(f"report {report_key!r} valid_output_rate does not match records")
-    if not _opt_float_close(report.mean_score, recomputed.mean_score):
-        raise ValueError(f"report {report_key!r} mean_score does not match records")
-    if not _opt_float_close(report.exact_match_accuracy, recomputed.exact_match_accuracy):
-        raise ValueError(f"report {report_key!r} exact_match_accuracy does not match records")
-
-    for t_name, expected_tm in recomputed.targets.items():
-        actual_tm = report.targets[t_name]
-        expected_labels = set(expected_tm.label_metrics.keys())
-        if set(actual_tm.invalid_by_gold.keys()) != expected_labels:
-            raise ValueError(
-                f"report {report_key!r} target {t_name!r} invalid_by_gold keys mismatch"
-            )
-        if set(actual_tm.confusion_matrix.keys()) != expected_labels:
-            raise ValueError(
-                f"report {report_key!r} target {t_name!r} confusion_matrix rows mismatch"
-            )
-        for gold_lbl in expected_labels:
-            if actual_tm.invalid_by_gold[gold_lbl] != expected_tm.invalid_by_gold[gold_lbl]:
-                raise ValueError(
-                    f"report {report_key!r} target {t_name!r} invalid_by_gold[{gold_lbl!r}] "
-                    f"does not match records"
-                )
-            if set(actual_tm.confusion_matrix[gold_lbl].keys()) != expected_labels:
-                raise ValueError(
-                    f"report {report_key!r} target {t_name!r} confusion_matrix[{gold_lbl!r}] "
-                    f"keys mismatch"
-                )
-            for pred_lbl in expected_labels:
-                if (
-                    actual_tm.confusion_matrix[gold_lbl][pred_lbl]
-                    != expected_tm.confusion_matrix[gold_lbl][pred_lbl]
-                ):
-                    raise ValueError(
-                        f"report {report_key!r} target {t_name!r} "
-                        f"confusion_matrix[{gold_lbl!r}][{pred_lbl!r}] does not match records"
-                    )
-        if not _opt_float_close(actual_tm.accuracy, expected_tm.accuracy):
-            raise ValueError(
-                f"report {report_key!r} target {t_name!r} accuracy does not match records"
-            )
-        if not _opt_float_close(actual_tm.mean_score, expected_tm.mean_score):
-            raise ValueError(
-                f"report {report_key!r} target {t_name!r} mean_score does not match records"
-            )
-        if not _opt_float_close(actual_tm.macro_f1, expected_tm.macro_f1):
-            raise ValueError(
-                f"report {report_key!r} target {t_name!r} macro_f1 does not match records"
-            )
-        for lbl, expected_lm in expected_tm.label_metrics.items():
-            actual_lm = actual_tm.label_metrics[lbl]
-            if (
-                actual_lm.support != expected_lm.support
-                or actual_lm.predicted_count != expected_lm.predicted_count
-                or actual_lm.tp != expected_lm.tp
-                or actual_lm.fp != expected_lm.fp
-                or actual_lm.fn != expected_lm.fn
-                or not _opt_float_close(actual_lm.precision, expected_lm.precision)
-                or not _opt_float_close(actual_lm.recall, expected_lm.recall)
-                or not _opt_float_close(actual_lm.f1, expected_lm.f1)
-            ):
-                raise ValueError(
-                    f"report {report_key!r} target {t_name!r} label {lbl!r} metrics "
-                    f"do not match records"
-                )
-
-
-def _align_sources(
-    dataset: EvaluationDataset,
-    examples_by_id: Mapping[str, dspy.Example],
-    targets: Sequence[ClassificationTarget],
-    sources: Sequence[EvidenceSource],
-) -> tuple[_AlignedSource, ...]:
-    aligned: list[_AlignedSource] = []
-    seen_report_keys: set[tuple[str, str]] = set()
-    expected_count = len(examples_by_id)
-
-    for source in sources:
-        report = source.report
-        run_id = _require_nonblank(report.run_id, "report.run_id")
-        candidate_id = _require_nonblank(report.candidate_id, "report.candidate_id")
-        report_key = (run_id, candidate_id)
-        if report_key in seen_report_keys:
-            raise ValueError(f"duplicate evidence report: {report_key!r}")
-        seen_report_keys.add(report_key)
-
-        if report.dataset_version != dataset.version:
-            raise ValueError(
-                f"report {report_key!r} dataset_version {report.dataset_version!r} "
-                f"does not match dataset version {dataset.version!r}"
-            )
-        if report.split != dataset.split:
-            raise ValueError(
-                f"report {report_key!r} split {report.split!r} "
-                f"does not match dataset split {dataset.split!r}"
-            )
-        if report.total_count != expected_count:
-            raise ValueError(
-                f"report {report_key!r} total_count {report.total_count!r} "
-                f"does not match dataset size {expected_count}"
-            )
-
-        report_targets = report.targets
-        if not isinstance(report_targets, Mapping):
-            raise TypeError(f"report {report_key!r} missing targets mapping")
-        for target in targets:
-            if target.name not in report_targets:
-                raise ValueError(f"report {report_key!r} missing required target {target.name!r}")
-            report_labels = set(report_targets[target.name].label_metrics.keys())
-            if report_labels != set(target.labels):
-                raise ValueError(
-                    f"report {report_key!r} target {target.name!r} labels {sorted(report_labels)} "
-                    f"do not match expected {sorted(target.labels)}"
-                )
-
-        report_records = report.records
-        if source.records is not None:
-            records = tuple(source.records)
-            if report_records is not None and tuple(report_records) != records:
-                raise ValueError(
-                    f"conflicting records between report and source for {report_key!r}"
-                )
-        elif report_records is not None:
-            records = tuple(report_records)
-        else:
-            raise ValueError(
-                f"external report {report_key!r} has records=None; confirmed records must be passed"
-            )
-
-        if len(records) != expected_count:
-            raise ValueError(
-                f"report {report_key!r} has {len(records)} records, expected {expected_count}"
-            )
-
-        expected_digest = report.records_digest
-        if report_records is None and not expected_digest:
-            raise ValueError(f"external report {report_key!r} requires records_digest")
-        if expected_digest is not None:
-            actual_digest = _metrics.records_digest(records)
-            if actual_digest != expected_digest:
-                raise ValueError(
-                    f"report {report_key!r} records_digest mismatch: "
-                    f"expected {expected_digest!r}, got {actual_digest!r}"
-                )
-
-        synthetic_targets = tuple(
-            ClassificationTarget(name=t_name, labels=tuple(tm.label_metrics.keys()))
-            for t_name, tm in report_targets.items()
-        )
-        accumulator = EvaluationAccumulator(synthetic_targets)
-
-        records_by_id: dict[str, PredictionRecord] = {}
-        for rec in records:
-            if rec.candidate_id != candidate_id:
-                raise ValueError(
-                    f"record for sample {rec.sample_id!r} has candidate_id {rec.candidate_id!r}, "
-                    f"expected {candidate_id!r}"
-                )
-            if rec.sample_id not in examples_by_id:
-                raise ValueError(
-                    f"record references unknown sample_id {rec.sample_id!r} in report {report_key!r}"
-                )
-            if rec.sample_id in records_by_id:
-                raise ValueError(
-                    f"duplicate prediction record for sample_id {rec.sample_id!r} in report {report_key!r}"
-                )
-
-            example = examples_by_id[rec.sample_id]
-            for target in targets:
-                expected_gold = example[target.gold_field]
-                if rec.gold.get(target.name) != expected_gold:
-                    raise ValueError(
-                        f"gold mismatch for sample {rec.sample_id!r} target {target.name!r}: "
-                        f"record has {rec.gold.get(target.name)!r}, dataset has {expected_gold!r}"
-                    )
-                if target.name not in rec.predicted:
-                    raise ValueError(
-                        f"record for sample {rec.sample_id!r} missing predicted entry for {target.name!r}"
-                    )
-                if rec.status == PredictionStatus.VALID:
-                    pred_label = rec.predicted[target.name]
-                    if pred_label not in target.labels:
-                        raise ValueError(
-                            f"VALID record for sample {rec.sample_id!r} has illegal label "
-                            f"{pred_label!r} for target {target.name!r}"
-                        )
-
-            accumulator.add(rec)
-            records_by_id[rec.sample_id] = rec
-
-        _verify_report_summary(report, accumulator.finalize(), report_key)
-
-        aligned.append(
-            _AlignedSource(
-                source=source,
-                source_ref=_resolve_source_ref(source),
-                report_key=report_key,
-                records_by_id=records_by_id,
-            )
-        )
-
-    aligned.sort(key=lambda item: (item.source.family_id, item.source_ref, item.report_key))
-    return tuple(aligned)
-
-
-def _select_reference(
-    aligned_sources: Sequence[_AlignedSource],
-    reference: tuple[str, str] | None,
-) -> _AlignedSource | None:
-    if not aligned_sources:
-        if reference is not None:
-            raise ValueError("reference cannot be specified when no evidence sources are provided")
-        return None
-    if len(aligned_sources) == 1:
-        only = aligned_sources[0]
-        if reference is not None and reference != only.report_key:
-            raise ValueError(
-                f"reference {reference!r} does not match single source {only.report_key!r}"
-            )
-        return only
-    if reference is None:
-        raise ValueError(
-            "reference=(run_id, candidate_id) is required when multiple evidence sources are provided"
-        )
-    for item in aligned_sources:
-        if item.report_key == reference:
-            return item
-    raise ValueError(f"reference {reference!r} not found among provided evidence sources")
-
-
 def diagnose_dataset(
     dataset: EvaluationDataset,
     targets: Sequence[ClassificationTarget],
     policy: DiagnosticPolicy,
-    sources: Sequence[EvidenceSource] = (),
+    sources: Sequence[EvidenceSource | SearchEvidence] = (),
     contrast_library: ContrastLibrary | None = None,
     reference: tuple[str, str] | None = None,
 ) -> DiagnosticReport:
-    """Run pure offline diagnostics on a versioned development/train dataset."""
+    """Diagnose a versioned split; validation requires persisted search evidence."""
     if contrast_library is not None and not isinstance(contrast_library, ContrastLibrary):
         raise TypeError(
             f"contrast_library must be a ContrastLibrary or None, got {type(contrast_library).__name__}"
@@ -620,8 +350,8 @@ def diagnose_dataset(
         examples_by_id[sid] = ex
         metadata_by_id[sid] = _extract_metadata(ex)
 
-    aligned_sources = _align_sources(dataset, examples_by_id, ordered_targets, sources)
-    ref_source = _select_reference(aligned_sources, reference)
+    aligned_sources = align_sources(dataset, examples_by_id, ordered_targets, sources)
+    ref_source = select_reference(aligned_sources, reference)
     effective_reference = ref_source.report_key if ref_source is not None else None
     source_refs = tuple(item.source_ref for item in aligned_sources)
 
@@ -646,18 +376,7 @@ def diagnose_dataset(
                     sample_group_ids[(sid, group.target)].add(group.group_id)
 
     # 1. Same-input conflicting labels check.
-    fingerprints: dict[str, str | None] = {}
-    rule_versions: dict[str, str | None] = {}
-    missing_input_count = 0
-    for sid in sorted(examples_by_id):
-        ex = examples_by_id[sid]
-        meta = metadata_by_id[sid]
-        fp = compute_input_fingerprint(ex)
-        fingerprints[sid] = fp
-        raw_rv = meta.get("rule_version")
-        rule_versions[sid] = raw_rv if isinstance(raw_rv, str) and raw_rv.strip() else None
-        if fp is None:
-            missing_input_count += 1
+    conflicts, missing_input_count = same_input_conflicts(examples_by_id, ordered_targets)
 
     checked_input_count = len(examples_by_id) - missing_input_count
     if missing_input_count > 0:
@@ -669,34 +388,22 @@ def diagnose_dataset(
     conflict_info: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {}
     for target in ordered_targets:
         coverage[(target.name, "same_input_conflict")] = (checked_input_count, missing_input_count)
-        groups_by_input: dict[tuple[str | None, str], list[str]] = defaultdict(list)
-        for sid in sorted(examples_by_id):
-            fp = fingerprints[sid]
-            if fp is None:
-                continue
-            groups_by_input[(rule_versions[sid], fp)].append(sid)
-
-        for (rv, fp), group_sids in sorted(groups_by_input.items(), key=lambda kv: (kv[0][0] or "", kv[0][1])):
-            distinct_labels = {examples_by_id[sid][target.gold_field] for sid in group_sids}
-            if len(distinct_labels) <= 1:
-                continue
-            digest = hashlib.sha256(f"{target.name}:{rv or ''}:{fp}".encode()).hexdigest()[:12]
-            group_id = f"conflict:{target.name}:{digest}"
-            ordered_group_sids = tuple(sorted(group_sids))
-            for sid in ordered_group_sids:
-                conflict_info[(sid, target.name)] = (group_id, ordered_group_sids)
-                sample_tags[(sid, target.name)].add("SUSPECTED_LABEL")
-                sample_group_ids[(sid, target.name)].add(group_id)
-                sample_reasons[(sid, target.name)].append(
-                    TagEvidence(
-                        tag="SUSPECTED_LABEL",
-                        reason_code=ReviewReason.CONFLICT.value,
-                        rule_version=rv,
-                        related_sample_ids=ordered_group_sids,
-                        related_group_ids=(group_id,),
-                        details={"distinct_gold_labels": tuple(sorted(distinct_labels))},
-                    )
+    for conflict in conflicts:
+        for sid in conflict.sample_ids:
+            key = (sid, conflict.target)
+            conflict_info[key] = (conflict.group_id, conflict.sample_ids)
+            sample_tags[key].add("SUSPECTED_LABEL")
+            sample_group_ids[key].add(conflict.group_id)
+            sample_reasons[key].append(
+                TagEvidence(
+                    tag="SUSPECTED_LABEL",
+                    reason_code=ReviewReason.CONFLICT.value,
+                    rule_version=conflict.rule_version,
+                    related_sample_ids=conflict.sample_ids,
+                    related_group_ids=(conflict.group_id,),
+                    details={"distinct_gold_labels": conflict.distinct_gold_labels},
                 )
+            )
 
     # 2. Output issues and multi-source disagreement checks.
     output_issues: list[OutputIssue] = []

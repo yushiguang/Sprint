@@ -203,7 +203,7 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
             task_lm=DummyLM([{"label": p} for p in search_seq + eval_seq]),
             reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
             task_adapter=dspy.JSONAdapter(),
-            runtime=RuntimeConfig(num_threads=1),
+            runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
         )
         opt = engine.optimize(task_id, mode="run", sample_plan=plan)
         assert len(opt.search.candidates) == 2
@@ -342,6 +342,14 @@ def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
         recs_c1 = (*p1.items, *p2.items)
         assert [r.sample_id for r in recs_c1] == ["test-1", "test-2", "test-3"]
         assert [r.predicted["completeness"] for r in recs_c1] == ["A", "B", "C"]
+        assert res.search.validation_dataset_version == "v1"
+        assert res.search.validation_records is None  # separately paged
+        for cid in ("0", "1"):
+            page = res.records(source="search", candidate_id=cid)
+            assert page.total_count == 1
+            assert page.items[0].sample_id == "val-1"
+            assert page.items[0].candidate_id == cid
+            assert page.items[0].predicted == {"completeness": "A"}
 
         recs_c0 = _collect_pages(lambda c: res.records(candidate_id="0", cursor=c, limit=2))
         assert [r.predicted["completeness"] for r in recs_c0] == ["A", "A", "C"]
@@ -502,6 +510,131 @@ def test_persisted_three_subprocess_workflow(tmp_path: Path) -> None:
     assert out_c["baseline_program_id"] == out_a["selected_program_id"]
     assert out_c["dataset_version"] == "v2"
     assert out_c["new_run_id"] != out_a["opt_run_id"]
+
+
+def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
+    import pytest
+
+    from sprint.engine.storage import CommitConflictError, MemoryTaskStorage
+
+    storage = MemoryTaskStorage()
+    runtime = RuntimeConfig(capture_search_predictions=True)
+    engine = OptimizationEngine(
+        storage=storage, runtime=runtime, task_adapter=dspy.JSONAdapter(),
+        task_lm=DummyLM([{"label": p} for p in "BACB"]),
+        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    )
+    engine.create_task("book", _build_task(), profile=PROFILE_ID)
+    search = engine.optimize("book", control=ExecutionControl(run_id="s:1"))
+    assert search.validation_records is not None
+    assert search.runtime_statistics.task_requests == 4
+    offline = OptimizationEngine(storage=storage, runtime=runtime)
+    view = offline.load_task("book")
+    assert not view.samples.list().items
+    result = view.results.get("s:1")
+    assert not result.reports
+    for cid in ("0", "1"):
+        page = result.records(source="search", candidate_id=cid)
+        assert page.items == search.validation_records[cid]
+        assert page.items[0].score == 0 and page.items[0].status == PredictionStatus.VALID
+    retry = offline.optimize("book", control=ExecutionControl(run_id="s:1"))
+    assert retry.validation_records == search.validation_records
+    assert offline.load_task("book").revision == view.revision
+    with pytest.raises(CommitConflictError):
+        OptimizationEngine(storage=storage).optimize("book", control=ExecutionControl(run_id="s:1"))
+
+    plan = SampleSetPlan(
+        split="validation", policy=DiagnosticPolicy(version="pick"),
+        source_refs=("search:s:1:0", "search:s:1:1"), reference=("s:1", "0"),
+    )
+    diag = offline.diagnose("book", plan=plan, expected_revision=view.revision)
+    assert diag.split == "validation" and diag.dataset_version == "v1"
+    # Two wrong candidates from one family warrant a spot check, not consensus.
+    assert diag.review_items[0].reasons == ("DISAGREEMENT",)
+    assert len({v.family_id for v in diag.review_items[0].source_votes}) == 1
+    with pytest.raises(ValueError):
+        offline.optimize("book", sample_plan=plan)
+    with pytest.raises(ValueError):
+        offline.apply_reviews("book", sample_set_ref=diag.sample_sets.ref, decisions=[])
+    offline.add_samples("book", examples=[_row("new", "新增样本", "B")], new_version="v2")
+    with pytest.raises(ValueError, match="dataset_version"):
+        offline.diagnose("book", plan=plan)
+    assert offline.diagnose("book", plan=plan, dataset_version="v1") == diag
+
+
+def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
+    import pytest
+
+    from sprint.engine.storage import CommitUnconfirmed, MemoryTaskStorage
+
+    class LostAck(MemoryTaskStorage):
+        offline = False
+
+        def commit_root(self, task_id: str, **kwargs: Any) -> int:
+            revision = super().commit_root(task_id, **kwargs)
+            if kwargs["commit_id"] == "finish:captured":
+                self.offline = True
+                raise TimeoutError()
+            return revision
+
+        def find_commit(self, task_id: str, commit_id: str) -> int | None:
+            if self.offline:
+                raise TimeoutError()
+            return super().find_commit(task_id, commit_id)
+
+    storage = LostAck()
+    runtime = RuntimeConfig(capture_search_predictions=True)
+    engine = OptimizationEngine(
+        storage=storage, runtime=runtime, task_adapter=dspy.JSONAdapter(),
+        task_lm=DummyLM([{"label": p} for p in "BACB"]),
+        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    )
+    engine.create_task("book", _build_task(), profile=PROFILE_ID)
+    with pytest.raises(CommitUnconfirmed) as error:
+        engine.optimize("book", control=ExecutionControl(run_id="captured"))
+    storage.offline = False
+    reader = OptimizationEngine(storage=storage, runtime=runtime)
+    assert reader.resolve_commit("book", error.value.commit_id) == reader.load_task("book").revision
+    retry = reader.optimize("book", control=ExecutionControl(run_id="captured"))
+    assert set(retry.validation_records) == {"0", "1"}
+    engine.runtime = RuntimeConfig()
+    engine.task_lm = DummyLM([{"label": p} for p in "BACB"])
+    engine.reflection_lm = DummyLM([{"new_instruction": PROPOSED_V1}])
+    engine.optimize("book", control=ExecutionControl(run_id="legacy"))
+    with pytest.raises(ObjectNotFoundError, match="unavailable"):
+        reader.load_task("book").results.get("legacy").records(source="search", candidate_id="0")
+    with pytest.raises(ObjectNotFoundError, match="unavailable"):
+        reader.diagnose("book", plan=SampleSetPlan(
+            split="validation", source_refs=("search:legacy:0",), policy=DiagnosticPolicy("v1")
+        ))
+
+
+def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -> None:
+    import pytest
+
+    from sprint.engine._persistence import Repository
+    from sprint.engine.storage import MemoryTaskStorage
+    from sprint.engine.workflows import validation
+
+    storage = MemoryTaskStorage()
+    engine = OptimizationEngine(
+        storage=storage, runtime=RuntimeConfig(capture_search_predictions=True),
+        task_adapter=dspy.JSONAdapter(), task_lm=DummyLM([{"label": p} for p in "BACB"]),
+        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    )
+    control = ExecutionControl(run_id="cancel-seal")
+    engine.create_task("book", _build_task(), profile=PROFILE_ID)
+    stage = validation.stage_validation
+
+    def cancel(*args: Any) -> None:
+        stage(*args)
+        control.request_cancel()
+
+    monkeypatch.setattr(validation, "stage_validation", cancel)
+    with pytest.raises(ExecutionCancelled):
+        engine.optimize("book", control=control)
+    assert not Repository(storage, "book").root.get("validation_records")
+    assert engine.load_task("book").runs.get("cancel-seal").partial.search is None
 
 
 if __name__ == "__main__":

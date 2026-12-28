@@ -6,6 +6,7 @@ import copy
 import math
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 import dspy
@@ -23,6 +24,7 @@ from .callbacks import (
     SearchStatistics,
     SearchStopCondition,
 )
+from .capture import ValidationCapture
 from .reflection import (
     ClassificationInstructionProposer,
     ReflectionConfig,
@@ -318,6 +320,7 @@ class GEPAMetricAdapter:
         feedback: FeedbackProvider | None = None,
         contrast_library: Any = None,
         has_objectives: bool = False,
+        capture: ValidationCapture | None = None,
     ) -> None:
         self.evaluator = evaluator
         self.targets = tuple(targets)
@@ -326,6 +329,7 @@ class GEPAMetricAdapter:
         )
         self.contrast_library = contrast_library
         self.has_objectives = has_objectives
+        self.capture = capture
 
     def __call__(
         self,
@@ -371,11 +375,14 @@ class GEPAMetricAdapter:
                     )
                 validated_objectives[str(name)] = fval
 
-        return dspy.Prediction(
+        metric = dspy.Prediction(
             score=score,
             objective_scores=validated_objectives,
             feedback=None,
         )
+        if self.capture is not None:
+            self.capture.remember(gold, pred, metric, record)
+        return metric
 
 
 def guard_metric(
@@ -654,6 +661,13 @@ def search(
     # Freeze snapshots of trainset, valset, and student program before compile.
     frozen_train = list(task.dataset.train)
     frozen_val = list(task.dataset.validation)
+    capture = None
+    if getattr(context.runtime, "capture_search_predictions", False):
+        if any(ex.get("sample_id") is None for ex in frozen_val):
+            raise ValueError("Validation capture requires explicit validation sample_id values")
+        if {id(ex) for ex in frozen_train}.intersection(map(id, frozen_val)):
+            raise ValueError("Validation capture requires distinct train and validation examples")
+        capture = ValidationCapture(frozen_val, val_sample_ids, error_tracker)
     student = copy.deepcopy(task.program)
 
     predictor_signatures = {name: pred.signature for name, pred in student.named_predictors()}
@@ -676,6 +690,7 @@ def search(
         feedback=task.evaluation.feedback,
         contrast_library=task.contrast_library,
         has_objectives=bool(objectives),
+        capture=capture,
     )
     guarded_metric = guard_metric(
         raw_metric,
@@ -721,7 +736,7 @@ def search(
             "acceptance_criterion": "strict_improvement",
             "val_evaluation_policy": "full_eval",
             "cache_evaluation": False,
-            "callbacks": [observer],
+            "callbacks": [capture, observer] if capture is not None else [observer],
             "stop_callbacks": [stopper],
         },
     )
@@ -731,6 +746,8 @@ def search(
 
     extra_callbacks = list(getattr(context, "dspy_callbacks", None) or ())
     dspy_callbacks = [*extra_callbacks, monitor]
+    if capture is not None:
+        dspy_callbacks.append(capture)
 
     with dspy.context(
         lm=context.task_lm,
@@ -763,6 +780,12 @@ def search(
         config=config,
         runtime_statistics=runtime_stats,
     )
+    if capture is not None:
+        result = replace(
+            result,
+            validation_records=capture.finish(result.candidates),
+            validation_dataset_version=task.dataset.version,
+        )
 
     _check_search_exit(error_tracker, context)
     _emit_safe(

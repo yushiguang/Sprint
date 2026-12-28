@@ -12,9 +12,10 @@ from typing import Any
 import dspy
 
 from ._contracts import ClassificationTarget, Dataset
-from .data import normalize_input_fingerprint
+from .data import _example_input_keys, compute_input_fingerprint
 
-ALLOWED_DIAGNOSTIC_SPLITS: frozenset[str] = frozenset({"train", "development"})
+_REPORT_SPLITS = frozenset({"train", "development"})
+ALLOWED_DIAGNOSTIC_SPLITS = _REPORT_SPLITS | {"validation"}
 
 MACHINE_TAGS: frozenset[str] = frozenset(
     {
@@ -87,37 +88,6 @@ def _canonicalize_value(value: Any) -> Any:
     return repr(value)
 
 
-def _example_input_keys(example: dspy.Example) -> tuple[str, ...]:
-    try:
-        return tuple(sorted(example.inputs().keys()))
-    except ValueError:
-        return ()
-
-
-def compute_input_fingerprint(example: dspy.Example) -> str | None:
-    """Return a deterministic SHA-256 fingerprint for an example's inputs.
-
-    Uses shared `data.normalize_input_fingerprint` when `example.inputs()` is
-    present, or falls back to a verified `metadata["input_fingerprint"]`.
-    Returns `None` if neither is available.
-    """
-    metadata = example.get("metadata") if isinstance(example.get("metadata"), Mapping) else {}
-    input_keys = _example_input_keys(example)
-    if input_keys:
-        raw_fv = metadata.get("feature_version")
-        feature_version = raw_fv if isinstance(raw_fv, str) else None
-        return normalize_input_fingerprint(
-            example,
-            input_fields=input_keys,
-            feature_version=feature_version,
-        )
-
-    verified = metadata.get("input_fingerprint")
-    if isinstance(verified, str) and verified.strip():
-        return verified.strip()
-    return None
-
-
 @dataclass(frozen=True)
 class TagEvidence:
     tag: str
@@ -172,6 +142,14 @@ class SampleSetResult:
             raise ValueError("unique_samples must be a non-negative integer")
 
 
+def _parse_search_ref(ref: str) -> tuple[str, str]:
+    prefix, _, payload = _require_nonblank(ref, "source_ref").partition(":")
+    run_id, _, candidate_id = payload.rpartition(":")
+    if prefix != "search" or not run_id.strip() or not candidate_id.strip():
+        raise ValueError("expected search:<run_id>:<candidate_id> source_ref")
+    return run_id, candidate_id
+
+
 @dataclass(frozen=True)
 class SampleSetPlan:
     split: str
@@ -187,9 +165,15 @@ class SampleSetPlan:
             )
         if self.policy is None:
             raise ValueError("policy is required")
+        if self.split == "validation" and not self.source_refs:
+            raise ValueError("validation split requires explicit search source_refs")
         seen: set[str] = set()
         for ref in self.source_refs:
             _require_nonblank(ref, "source_ref")
+            if self.split == "validation":
+                _parse_search_ref(ref)
+            elif ref.startswith("search:"):
+                raise ValueError("search evidence requires the validation split")
             if ref in seen:
                 raise ValueError(f"duplicate source_ref: {ref!r}")
             seen.add(ref)
@@ -395,7 +379,7 @@ def prepare_next_snapshot(
     members_by_key: dict[tuple[str, str], SampleMembership] = {}
     sample_groups: dict[str, set[str]] = {}
     if sample_sets is not None:
-        if sample_sets.split not in ALLOWED_DIAGNOSTIC_SPLITS:
+        if sample_sets.split not in _REPORT_SPLITS:
             raise ValueError(f"unsupported sample_sets split: {sample_sets.split!r}")
         if not isinstance(dataset.version, str) or not dataset.version.strip():
             raise ValueError("dataset.version is required when sample_sets is supplied")

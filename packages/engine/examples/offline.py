@@ -18,8 +18,10 @@ from sprint.engine import (
     PredictionInput,
     PredictionStatus,
     ReviewDecision,
+    RuntimeConfig,
     SampleSetPlan,
     TargetSignal,
+    validate_dataset,
 )
 
 
@@ -49,9 +51,13 @@ def main(path: Path):
         EvaluationPolicy(),
         GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
     )
+    quality = validate_dataset(task.dataset, task.targets, program=task.program, require_test=True)
+    if not quality.ok:
+        raise ValueError(quality.errors)
     with SQLiteStorage(path) as storage:
         engine = OptimizationEngine(
             storage=storage,
+            runtime=RuntimeConfig(capture_search_predictions=True),
             task_lm=DummyLM([{"label": label} for label in "AACA" + "AAC" + "ABC"]),
             reflection_lm=DummyLM([{"new_instruction": "先判断评论是否可以独立理解。"}]),
         )
@@ -86,9 +92,20 @@ def main(path: Path):
 
     with SQLiteStorage(path) as storage:
         reader = OptimizationEngine(storage=storage)
+        run_id = result.search.run_id
+        search = reader.load_task("reviews").results.get(run_id)
+        baseline = result.search.baseline_id
+        print("Validation:", search.records(source="search", candidate_id=baseline).items)
+        validation_plan = SampleSetPlan(
+            "validation", DiagnosticPolicy("validation-v1"),
+            source_refs=tuple(f"search:{run_id}:{c.candidate_id}" for c in result.search.candidates),
+            reference=(run_id, baseline),
+        )
+        validation = reader.diagnose("reviews", plan=validation_plan)
+        print("Validation issues:", validation.output_issues)
+        # Only the original train sample set is eligible for review.
         view = reader.load_task("reviews")
-        latest = view.runs.list().items[0]
-        ref = view.results.get(latest.run_id).sample_sets.ref
+        ref = search.sample_sets.ref
         page = view.samples.query(ref=ref, target="quality", any_tags=("SUSPECTED_LABEL",))
         print("Review:", [(m.sample_id, sorted(m.tags)) for m in page.items])
         print("Collect:", [r.action for r in view.diagnostics.get(ref).collection_requests])

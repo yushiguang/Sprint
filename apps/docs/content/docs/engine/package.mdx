@@ -9,12 +9,12 @@ description: 从搜索、独立评价和程序复用三条调用路径确定包�
 
 ## 业务从哪里导入
 
-以下用 `classification_engine` 作为示例导入名。目录和代码均为待实现方案，不表示这个名字已在包索引注册。常用入口从包顶层导出，其余按能力从有文档的子模块导入。不要要求业务了解 `GEPARunner` 所在的文件。
+发行包为 `sprint-engine`，业务从 `sprint.engine` 导入。常用入口从包顶层导出，其余按能力从有文档的子模块导入。内部工作流和 GEPA 适配器不是业务导入路径。
 
 已登记的任务走[主键入口](/docs/engine/task-storage)。读取时只注入一个存储适配器，执行时再绑定模型。例中的 `program_id` 是从任务程序列表选出的稳定标识。
 
 ```python
-from classification_engine import OptimizationEngine
+from sprint.engine import OptimizationEngine
 
 task = OptimizationEngine(storage=storage).load_task(task_id)
 programs = task.programs.list()
@@ -27,11 +27,11 @@ report = engine.evaluate_program(task_id, program_id=program_id, split="test",
 如果只是一次临时评价，没有已登记的任务，也可以独立使用下层接口：
 
 ```python
-from classification_engine import (
+from sprint.engine import (
     ClassificationTarget, DatasetEvaluator, EvaluationPolicy, RuntimeConfig,
 )
-from classification_engine.assets import restore_program, verify_program
-from classification_engine.scoring import MatrixScorer
+from sprint.engine.assets import restore_program, verify_program
+from sprint.engine.scoring import MatrixScorer
 
 target = ClassificationTarget("completeness", ("A", "B", "C"))
 policy = EvaluationPolicy(scorers={target.name: MatrixScorer(matrix)})
@@ -40,7 +40,7 @@ verify_program(program, asset=asset, profile=profile, cases=fixture_cases)
 evaluator = DatasetEvaluator(
     targets=(target,), evaluation=policy, task_lm=task_lm,
     task_adapter=task_adapter, event_handler=on_event,
-    runtime=RuntimeConfig(num_threads=4), prediction_sink=sink,
+    runtime=RuntimeConfig(evaluation_num_threads=4), prediction_sink=sink,
 )
 report = evaluator.evaluate(
     program=program, dataset=testset,
@@ -52,6 +52,7 @@ report = evaluator.evaluate(
 
 | 公共入口 | 对外承诺的内容（节选） |
 | --- | --- |
+| 包顶层数据预检 | `validate_dataset`、`DataQualityReport`；已建档任务用 `engine.validate_dataset(task_id)` |
 | 包顶层 | `ClassificationTarget`、`ClassificationTask`、`TaskView`、`TaskStorage`、`Dataset`、`EvaluationDataset`、`EvaluationPolicy`、`GEPAConfig`、`RuntimeConfig`、`ExecutionControl`、`OptimizationEngine`、`DatasetEvaluator`、`ExecutionFailed`、`ExecutionCancelled`、`CommitUnconfirmed` |
 | `program`、`assets` | 标准构建器、输入、`ProgramDefinition`、`ProgramContract`、受控资产的导出、恢复和验证 |
 | `scoring`、`metrics`、`feedback` | 内置策略、扩展协议及传给可信业务函数的上下文 |
@@ -67,16 +68,17 @@ report = evaluator.evaluate(
 
 同一类型只定义一次，公开模块可以重新导出，不另建转换对象。用 `__all__` 列明支持的名称，并在文档中列出可供业务实现的协议。下划线目录、原始回调载荷、框架私有方法和诊断探针不属于公共接口。
 
-## 建议的源代码布局
+## 源代码布局
 
 ```text
 pyproject.toml
-src/classification_engine/
+src/sprint/engine/
   __init__.py                  顶层导出
+  data.py     quality.py       共享数据规则、执行门禁与离线质量报告
   program.py  assets.py        程序构建与恢复入口
   scoring.py  metrics.py       分类评分与报告指标
   feedback.py                  反馈与对照召回
-  diagnostics.py               开发集复核与补样建议
+  diagnostics.py  evidence.py  复核与补样规则、报告和搜索证据对齐
   sample_sets.py               样本集视图与下一版快照
   tasks.py    storage.py       任务视图、查询与存储协议
   _persistence.py              版本化编码、索引、条件提交与恢复
@@ -86,17 +88,23 @@ src/classification_engine/
   _runtime.py                  本次执行的控制、状态、统计与错误
   _evaluation.py               单样本评分、批量评价与原版比较
   _engine.py                   三种执行模式的装配与阶段切换
+  _managed.py                  受管入口、任务定义和修订控制
+  workflows/
+    optimization.py            搜索与封存
+    evaluation.py              独立评价、回放和比较
+    samples.py                 诊断、复核和数据版本更新
+    validation.py              搜索验证明细存储与证据读取
   _integrations/
     gepa.py                    配置映射、compile、候选提取
+    capture.py                 核对实际采纳的验证预测
     callbacks.py               事件、停止、错误适配
     reflection.py              官方提案器与材料过滤
-    models.py                  LM 绑定与尝试记录
   py.typed
 tests/
   unit/  contracts/  workflows/  packaging/
 ```
 
-文件是初始拆分建议，不需要每个协议都建立同名目录。`src/` 将可安装代码和测试、示例分开；`py.typed` 随轮子交付，让调用方可以检查类型。业务网关实现、Redis、数据库迁移、Worker 调度器和 Agent 不放在这个包中。
+工作流移动不改变已有存储类型标识。`src/` 将可安装代码和测试、示例分开；`py.typed` 随轮子交付，让调用方可以检查类型。业务网关实现、Redis、数据库迁移、Worker 调度器和 Agent 不放在这个包中。
 
 ### 如何避免循环依赖
 
@@ -111,4 +119,4 @@ tests/
 
 反过来，如果新版 GEPA 调整了 `val_subscores` 的索引方式，改动应集中在候选转换和[兼容性测试](/docs/engine/contract-tests)。调用方仍然按 `sample_id` 读取验证分。若无法无损转换，拒绝该组合，不把新的索引语义偷偷塞进同一个公开字段。
 
-验收时从安装后的包导入上表入口，检查导入本身不会创建客户端、读取业务凭据、配置全局 LM、启动线程池或请求网关。结构检查还要禁止分类计算层导入 Runner、禁止独立评价触发 `compile`。这些是实现阶段的测试要求，并非当前文档仓库已经存在的包。
+安装包验证覆盖直接构建的 wheel 和从 sdist 构建的 wheel，在隔离环境中检验业务入口及跨进程任务恢复。
