@@ -292,8 +292,6 @@ def validate_gepa_task(
     num_threads = getattr(runtime, "num_threads", None)
     if type(num_threads) is not int or num_threads < 1:
         raise ValueError("context.runtime.num_threads must be a positive integer")
-    if num_threads != 1:
-        raise ValueError("parallel search disabled until slow-task isolation is verified")
 
     raw_adapter = getattr(context, "task_adapter", None)
     task_adapter = (
@@ -400,10 +398,16 @@ def guard_metric(
         pred_name: str | None = None,
         pred_trace: list[Any] | None = None,
     ) -> Any:
-        if error_tracker.has_error:
-            raise error_tracker.first  # type: ignore[misc]
-        if error_tracker.is_cancelled:
-            raise error_tracker.cancel_error  # type: ignore[misc]
+        if error_tracker.has_error or error_tracker.is_cancelled:
+            # Never re-raise a shared exception on a late worker: that would
+            # mutate the traceback already being returned to the caller.
+            raise RuntimeError("search batch already interrupted")
+        if check_cancelled is not None:
+            try:
+                check_cancelled()
+            except Exception as exc:
+                error_tracker.record_cancellation(exc)
+                raise
         try:
             return metric(gold, pred, trace, pred_name, pred_trace)
         except Exception as exc:
@@ -595,7 +599,9 @@ def _check_search_exit(
     if error_tracker.has_error:
         root = error_tracker.first
         assert root is not None
-        if cause is None or root is cause:
+        # Preserve the gateway exception behind DSPy's LM wrapper instead
+        # of replacing it with the parallel executor's generic batch error.
+        if cause is None or root is cause or root.__cause__ is not None:
             raise root
         raise root from cause
 
