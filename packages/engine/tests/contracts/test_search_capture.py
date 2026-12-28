@@ -1,7 +1,7 @@
 """Live prediction capture contracts against the pinned DSPy and GEPA."""
 
 from dataclasses import replace
-from threading import Event, Lock
+from threading import Barrier, Event, Lock, current_thread
 from types import SimpleNamespace
 
 import dspy
@@ -16,6 +16,7 @@ from test_gepa_search import (
     _TwoStepModule,
 )
 
+from sprint.engine import ExecutionCancelled, ExecutionControl, ExecutionFailed, OptimizationEngine
 from sprint.engine._contracts import (
     ClassificationTask,
     Dataset,
@@ -30,8 +31,8 @@ from sprint.engine._integrations.gepa import search
 from sprint.engine.results import PredictionStatus
 
 
-def _run(enabled: bool, callbacks=()):
-    task = ClassificationTask(
+def _task():
+    return ClassificationTask(
         program=_SinglePredictModule(),
         targets=_single_target(),
         dataset=Dataset(
@@ -42,14 +43,17 @@ def _run(enabled: bool, callbacks=()):
         evaluation=EvaluationPolicy(),
         optimizer=GEPAConfig(max_metric_calls=6, reflection_minibatch_size=1),
     )
+
+
+def _run(enabled: bool, callbacks=(), threads=1):
     ctx = FakeContext(
         run_id="capture",
         task_lm=RecordingDummyLM([{"label": p} for p in ("A", "illegal", "A", "C", "B", "B")]),
         reflection_lm=RecordingDummyLM([{"new_instruction": "Check the review first."}]),
-        runtime=RuntimeConfig(capture_search_predictions=enabled),
+        runtime=RuntimeConfig(num_threads=threads, capture_search_predictions=enabled),
     )
     ctx.dspy_callbacks = callbacks
-    return search(task, ctx)
+    return search(_task(), ctx)
 
 
 def test_gepa_internal_evaluators_keep_the_straggler_defaults():
@@ -69,9 +73,91 @@ def test_gepa_internal_evaluators_keep_the_straggler_defaults():
         (("train",), 120, 3),  # proposal
         (("v2", "v1"), 120, 3),  # child
     ]
-    with pytest.raises(ValueError, match="parallel search disabled"):
-        RuntimeConfig(num_threads=2)
+    for invalid in (0, -1, None, True, 1.5):
+        with pytest.raises(ValueError, match="positive integers"):
+            RuntimeConfig(num_threads=invalid)
     assert RuntimeConfig(evaluation_num_threads=2).num_threads == 1
+
+
+def test_parallel_validation_overlaps_and_captures_seed_and_child(monkeypatch):
+    barrier = Barrier(2, timeout=5)
+    evaluate = SampleEvaluator.evaluate
+    batches = []
+
+    class Probe(BaseCallback):
+        def on_evaluate_start(self, call_id, instance, inputs):
+            batches.append(instance)
+
+    def concurrent(self, gold, pred, **kwargs):
+        if gold.sample_id.startswith("v"):
+            barrier.wait()
+        return evaluate(self, gold, pred, **kwargs)
+
+    monkeypatch.setattr(SampleEvaluator, "evaluate", concurrent)
+    result = _run(True, [Probe()], threads=2)
+    assert len(batches) == 4
+    assert all(batch.timeout == 0 and batch.max_errors == 1 for batch in batches)
+    assert result.statistics.metric_calls == 6
+    assert set(result.validation_records) == {"0", "1"}
+    for candidate in result.candidates:
+        rows = result.validation_records[candidate.candidate_id]
+        assert [r.sample_id for r in rows] == ["v2", "v1"]
+        assert {r.sample_id: r.score for r in rows} == candidate.validation_sample_scores
+
+
+class BudgetExceededError(RuntimeError):
+    """Caller-owned gateway budget exception."""
+
+
+@pytest.mark.parametrize("failure", [None, BudgetExceededError, RuntimeError])
+def test_parallel_abort_isolates_inflight_request(monkeypatch, failure):
+    control = ExecutionControl()
+    release = Event()
+    workers = []
+    lock = Lock()
+    lm = RecordingDummyLM([{"label": "A"}, {"label": "B"}])
+    complete = lm._engine_spec.complete
+    remembered = []
+    remember = ValidationCapture.remember
+
+    def observe(self, *args):
+        remembered.append(args)
+        remember(self, *args)
+
+    def respond(request):
+        with lock:
+            workers.append(current_thread())
+            first = len(workers) == 1
+        if first:
+            assert release.wait(timeout=10)
+            return complete(request)
+        if failure:
+            raise failure("gateway stopped")
+        control.request_cancel()
+        return complete(request)
+
+    monkeypatch.setattr(ValidationCapture, "remember", observe)
+    monkeypatch.setattr(lm._engine_spec, "complete", respond)
+    events = []
+    engine = OptimizationEngine(
+        task_lm=lm, reflection_lm=RecordingDummyLM([]), event_handler=events.append,
+        runtime=RuntimeConfig(num_threads=2, capture_search_predictions=True),
+    )
+    try:
+        with pytest.raises(ExecutionFailed if failure else ExecutionCancelled) as caught:
+            engine.search(_task(), control=control)
+        assert len(workers) == 2 and workers[0].is_alive()
+        if failure:
+            assert caught.value.code == "MODEL"
+            assert isinstance(caught.value.__cause__.__cause__, failure)
+        before = list(events)
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=5)
+    assert not any(worker.is_alive() for worker in workers)
+    assert events == before
+    assert not remembered
 
 
 def test_dspy_can_return_while_original_gateway_call_is_still_running():

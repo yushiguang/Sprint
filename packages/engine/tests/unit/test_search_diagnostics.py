@@ -53,6 +53,17 @@ def test_validation_plan_requires_explicit_search_refs(refs: tuple[str, ...]) ->
         SampleSetPlan(split="validation", source_refs=refs, policy=POLICY)
 
 
+@pytest.mark.parametrize("source, reference", [
+    ("eval-run", ("run", "0")),
+    ("search:run:0", "search:run:0"),
+])
+def test_validation_error_explains_both_reference_formats(source, reference):
+    with pytest.raises(ValueError) as error:
+        SampleSetPlan(split="validation", source_refs=(source,), reference=reference, policy=POLICY)
+    assert "source_refs entries of the form 'search:<run_id>:<candidate_id>'" in str(error.value)
+    assert "2-tuple (run_id, candidate_id) without the 'search:' prefix" in str(error.value)
+
+
 @pytest.mark.parametrize("split", ["train", "development", "test", "feedback"])
 def test_search_is_validation_only(split: str) -> None:
     source = _source("c")

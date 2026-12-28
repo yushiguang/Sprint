@@ -51,7 +51,7 @@ def optimize_task(storage, task_id, task_lm, reflection_lm):
 ## 业务调用
 
 1. **建档**：`OptimizationEngine(storage=storage).create_task(task_id, task)` 登记 `ClassificationTask`。数据各分区用 `dspy.Example(...).with_inputs(...)` 明确输入；`sample_id` 唯一，金标不进输入。业务实现 [TaskStorage](src/sprint/engine/storage.py) 的五个操作，[SQLite](examples/sqlite_storage.py) 仅作示例。权限、保留策略、真实网关重试和费用上限由业务控制。
-2. **优化或评价**：注入 `task_lm` 和 `reflection_lm`，调用 `engine.optimize(task_id, mode="search")`；用 `mode="run"` 一次完成搜索和独立测试。也可用 `evaluate_program` 评价已有程序，或用 `replay_predictions` 零推理复算历史预测。外部预测的训练来源需由导入方核查。搜索目前限单线程，独立评价可用 `RuntimeConfig(evaluation_num_threads=...)`。
+2. **优化或评价**：注入 `task_lm` 和 `reflection_lm`，调用 `engine.optimize(task_id, mode="search")`；用 `mode="run"` 一次完成搜索和独立测试。也可用 `evaluate_program` 评价已有程序，或用 `replay_predictions` 零推理复算历史预测。外部预测的训练来源需由导入方核查。`RuntimeConfig(num_threads=4, evaluation_num_threads=8)` 分别设置搜索和独立评价并发数。搜索默认单线程；并发时请使用线程安全的模型和评分器，并为网关设置请求超时。取消不会强制中断已经发出的同步请求，迟到结果不会进入候选。
 3. **诊断**：把开发数据的报告 ID 交给 `SampleSetPlan`，传入 `optimize(..., sample_plan=plan)` 或 `diagnose(task_id, plan=plan)`。相同来源按 `family_id` 去重。`LOW_MARGIN` 需要完整可比的类别概率；只有置信度时用 `LOW_CONFIDENCE`。`SUSPECTED_LABEL` 是复核建议，不会自动改标。
 4. **恢复**：`view = OptimizationEngine(storage=storage).load_task(task_id)` 固定一次修订，按需访问 `view.datasets`、`programs`、`runs`、`results`、`samples` 和 `diagnostics`。列表按 `next_cursor` 翻页。`apply_reviews` 和 `add_samples` 生成新快照；用 `baseline_program_id` 指定历史候选，启动新执行而非续跑搜索内部状态。详见[三进程测试](tests/workflows/test_persisted.py)。
 5. **并发与故障**：写入时传 `expected_revision=view.revision`。同一逻辑请求重投要复用原 `run_id` 创建新的 `ExecutionControl`。`CommitUnconfirmed` 时先用 `resolve_commit` 核对提交，不要换 ID 重跑。已确认部分结果从 `view.runs.get(run_id).partial` 读取。
