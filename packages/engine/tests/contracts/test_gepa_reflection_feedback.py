@@ -40,6 +40,7 @@ from sprint.engine.feedback import (
     annotation_feedback,
     cost_feedback,
 )
+from sprint.engine.program import ClassificationProgramSpec, InputSpec, build_classification_program
 from sprint.engine.results import (
     PredictionRecord,
     PredictionStatus,
@@ -156,6 +157,29 @@ def test_reflection_proposer_filters_diagnostics_and_preserves_original_records(
     assert "confidence" in records["classify"][0]["Generated Outputs"]
     assert "logprobs" in records["classify"][0]["Generated Outputs"]
     assert records["classify"][1]["Generated Outputs"]["rationale"] == "RAW_RESPONSE_ONLY"
+
+
+def test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score():
+    target = ClassificationTarget("topic", ("A", "B"))
+    program = build_classification_program(ClassificationProgramSpec(
+        instructions="Choose the topic.", inputs=(InputSpec("review", str),), target=target,
+        enable_confidence_output=True, confidence_field="custom_score",
+    ))
+    spec = build_component_specs(program, (target,), ReflectionConfig())["self"]
+    contract = spec.additional_instructions
+    assert "For reflection only" in contract
+    assert "Never include this guidance, diagnostics, or revision steps in new_instruction" in contract
+    assert "minimal targeted edits" in contract
+    assert "constraints not contradicted by evidence" in contract
+    assert "custom_score" not in contract
+    assert "custom_score" not in spec.allowed_output_fields
+    rows = filter_reflective_records(spec, [{
+        "Inputs": {"review": {"text": "hi", "custom_score": 0.25}},
+        "Generated Outputs": {"label": "A", "custom_score": 0.25, "confidence": 0.5},
+        "Feedback": "Incorrect.",
+    }])
+    assert rows[0]["Generated Outputs"] == {"label": "A"}
+    assert rows[0]["Inputs"] == {"review": {"text": "hi"}}
 
 
 def test_reflection_disable_guidance_keeps_contract_and_filtering() -> None:

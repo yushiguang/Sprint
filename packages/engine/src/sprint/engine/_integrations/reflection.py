@@ -11,6 +11,7 @@ from dspy.adapters.json_adapter import JSONAdapter
 from dspy.teleprompt.gepa import InstructionProposer
 
 from .._contracts import ClassificationTarget
+from ..program import is_confidence_field
 from ..results import PredictionStatus
 from .callbacks import ExecutionErrorTracker, ModuleExecutionMonitor
 
@@ -25,14 +26,12 @@ __all__ = [
 ]
 
 CLASSIFICATION_GUIDANCE = (
-    "Preserve the intended semantics of every classification label. "
-    "Diagnose whether each error stems from a missing rule, conflicting rules, "
-    "insufficient input evidence, or an execution mistake. "
-    "Compare positive and negative examples to extract decisive boundary conditions "
-    "rather than memorizing sample IDs or incidental phrasing. "
-    "Protect existing correct behavior, consolidate redundant rules, and state rule "
-    "priorities clearly. "
-    "Return a complete, self-contained instruction in the same language as the current instruction."
+    "For reflection only: compare contrasting examples to diagnose missing or conflicting "
+    "rules, insufficient evidence, or execution mistakes. "
+    "Never include this guidance, diagnostics, or revision steps in new_instruction. "
+    "Make minimal targeted edits to classification rules. Preserve the intended semantics of labels and "
+    "all constraints not contradicted by evidence. Avoid wholesale rewrites or adding "
+    "length for isolated errors. Return the complete instruction in its original language."
 )
 
 _FAILURE_STATUSES = frozenset(
@@ -106,6 +105,7 @@ class ComponentSpec:
     allowed_output_fields: tuple[str, ...]
     legal_labels_by_field: Mapping[str, tuple[str, ...]]
     additional_instructions: str
+    forbidden_fields: frozenset[str] = _FORBIDDEN_OUTPUT_FIELDS
 
 
 def _literal_choices(annotation: Any) -> tuple[str, ...] | None:
@@ -149,6 +149,8 @@ def build_component_contract(
 
     output_parts: list[str] = []
     for name, info in signature.output_fields.items():
+        if is_confidence_field(info):
+            continue
         target = target_by_output.get(name)
         literal = _literal_choices(getattr(info, "annotation", None))
         if literal is not None:
@@ -216,6 +218,9 @@ def build_component_specs(
             allowed_output_fields=allowed_outputs,
             legal_labels_by_field=legal_labels,
             additional_instructions=additional,
+            forbidden_fields=_FORBIDDEN_OUTPUT_FIELDS.union(
+                key for key, info in sig.output_fields.items() if is_confidence_field(info)
+            ),
         )
     return specs
 
@@ -228,20 +233,20 @@ def _normalize_status(raw_status: Any) -> str:
     raise ValueError(f"invalid output_status type: {type(raw_status).__name__}")
 
 
-def _filter_nested(value: Any) -> Any:
+def _filter_nested(value: Any, forbidden: frozenset[str]) -> Any:
     """Recursively strip forbidden diagnostic keys while preserving dspy.Type values."""
     if isinstance(value, dspy.Type):
         return value
     if isinstance(value, Mapping):
         return {
-            k: _filter_nested(v)
+            k: _filter_nested(v, forbidden)
             for k, v in value.items()
-            if not (isinstance(k, str) and k in _FORBIDDEN_OUTPUT_FIELDS)
+            if not (isinstance(k, str) and k in forbidden)
         }
     if isinstance(value, list):
-        return [_filter_nested(item) for item in value]
+        return [_filter_nested(item, forbidden) for item in value]
     if isinstance(value, tuple):
-        return tuple(_filter_nested(item) for item in value)
+        return tuple(_filter_nested(item, forbidden) for item in value)
     return value
 
 
@@ -278,7 +283,7 @@ def _project_generated_outputs(spec: ComponentSpec, outputs: Any) -> dict[str, A
     projected: dict[str, Any] = {}
     for field_name in spec.allowed_output_fields:
         if field_name in outputs:
-            projected[field_name] = _filter_nested(outputs[field_name])
+            projected[field_name] = _filter_nested(outputs[field_name], spec.forbidden_fields)
     return projected
 
 
@@ -308,7 +313,8 @@ def filter_reflective_records(
             raise ValueError("reflective record Feedback must be a nonblank string")
 
         projected_inputs = {
-            k: _filter_nested(raw_inputs[k]) for k in allowed_inputs if k in raw_inputs
+            k: _filter_nested(raw_inputs[k], spec.forbidden_fields)
+            for k in allowed_inputs if k in raw_inputs
         }
         projected_outputs = _project_generated_outputs(spec, raw_outputs)
         filtered.append(
