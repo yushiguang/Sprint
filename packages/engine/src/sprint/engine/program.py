@@ -463,7 +463,9 @@ def contract_from_signature(
             if not args or not all(isinstance(a, str) for a in args):
                 raise ProgramContractError(f"Unsupported Literal output field {name!r}: {args!r}")
             label_fields[name] = tuple(args)
-        elif (name in confidence_set or is_confidence_field(info)) and _is_optional_float_annotation(info.annotation):
+        elif (name in confidence_set or is_confidence_field(info)) and _is_optional_float_annotation(
+            info.annotation
+        ):
             opt_confidences.append(name)
         elif name in rationale_set and info.default is not PydanticUndefined:
             opt_rationales.append(name)
@@ -515,6 +517,19 @@ class ClassificationJSONAdapter(JSONAdapter):
         self._fallback_targets: tuple[ClassificationTarget, ...] = tuple(fallback_targets)
         self._diag_lock = threading.Lock()
         self._diagnostics: list[AuxiliaryDiagnostic] = []
+
+    def _prepare_response_format(self, lm, lm_kwargs, signature):
+        # DSPy 3.5.1 creates a fresh model with a precomputed strict schema.
+        # Keep parser defaults and persisted signature contracts unchanged.
+        previous = lm_kwargs.get("response_format")
+        super()._prepare_response_format(lm, lm_kwargs, signature)
+        model = lm_kwargs.get("response_format")
+        get_schema = getattr(model, "model_json_schema", None)
+        if model is previous or get_schema is None:
+            return
+        schema = get_schema()
+        for name in schema["required"]:
+            schema["properties"][name].pop("default", None)
 
     @classmethod
     def for_program(
