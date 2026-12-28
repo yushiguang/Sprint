@@ -73,6 +73,18 @@ def test_preflight_accumulates_boundary_errors_without_weakening_execution():
         gate(Dataset(train[:1], [row("v", "text")]), TARGETS)
 
 
+def test_invalid_gold_does_not_mask_isolation_errors_on_the_same_row():
+    dataset = Dataset(
+        [row("t", "text", "unknown", group="shared")],
+        [row("v", " text ", group="shared")],
+        group_by=("book",),
+    )
+    report = validate_dataset(dataset, TARGETS)
+    assert any("invalid gold" in error for error in report.errors)
+    assert any("Group isolation" in error for error in report.errors)
+    assert any("sample_ids 't' and 'v'" in error for error in report.errors)
+
+
 def test_empty_splits_and_multiple_bad_contrasts():
     report = validate_dataset(Dataset([], []), TARGETS, require_test=True)
     assert len(report.errors) == 3

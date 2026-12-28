@@ -747,13 +747,14 @@ def _inspect_dataset(
     seen_sample_ids: dict[str, str] = {}
     sample_ids_by_split: dict[str, tuple[str, ...]] = {}
     fingerprints_by_split: dict[str, frozenset[str]] = {}
+    example_ids_by_fp: dict[str, dict[str, str]] = {}
     group_values_by_split: dict[str, dict[str, frozenset[str]]] = {}
     stats_by_split: dict[str, SplitStatistics] = {}
     train_index: dict[str, tuple[str, dict[str, str], dict[str, str | None]]] = {}
 
     for split_name, examples in present_splits:
         split_ids: list[str] = []
-        split_fps: set[str] = set()
+        first_id_by_fp: dict[str, str] = {}
         split_groups: dict[str, set[str]] = {k: set() for k in group_by}
         fp_to_examples: dict[str, list[dspy.Example]] = defaultdict(list)
         usable: list[dspy.Example] = []
@@ -789,7 +790,7 @@ def _inspect_dataset(
                 )
             seen_sample_ids[sample_id] = split_name
             split_ids.append(sample_id)
-            split_fps.add(fp)
+            first_id_by_fp.setdefault(fp, sample_id)
 
             try:
                 entity_ids = _extract_entity_ids(ex, split=split_name, index=idx)
@@ -824,7 +825,8 @@ def _inspect_dataset(
             )
         frozen_groups = {k: frozenset(v) for k, v in split_groups.items()}
         sample_ids_by_split[split_name] = tuple(split_ids)
-        fingerprints_by_split[split_name] = frozenset(split_fps)
+        example_ids_by_fp[split_name] = first_id_by_fp
+        fingerprints_by_split[split_name] = frozenset(first_id_by_fp)
         group_values_by_split[split_name] = frozen_groups
 
         split_stats = _compute_split_stats(
@@ -864,9 +866,11 @@ def _inspect_dataset(
 
             overlap_fps = fingerprints_by_split[s1] & fingerprints_by_split[s2]
             if overlap_fps:
+                shared = min(overlap_fps)
                 inspection.error(
                     f"Normalized input leakage between {s1!r} and {s2!r}: "
-                    f"{len(overlap_fps)} identical input(s) cross splits"
+                    f"{len(overlap_fps)} identical input(s) cross splits, e.g. sample_ids "
+                    f"{example_ids_by_fp[s1][shared]!r} and {example_ids_by_fp[s2][shared]!r}"
                 )
 
     # Recall objective validation support pre-check
