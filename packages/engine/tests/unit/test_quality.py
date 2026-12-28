@@ -13,11 +13,15 @@ from sprint.engine import (
     validate_dataset,
 )
 from sprint.engine.assets import ProgramDefinition
-from sprint.engine.data import ContrastGroup, ContrastLibrary, DatasetValidationError
+from sprint.engine.data import (
+    ContrastGroup,
+    ContrastLibrary,
+    DatasetValidationError,
+    same_input_conflicts,
+)
 from sprint.engine.data import validate_dataset as gate
 from sprint.engine.metrics import Recall
 from sprint.engine.program import ClassificationProgramBuilder, ClassificationProgramSpec, InputSpec
-from sprint.engine.quality import same_input_conflicts
 from sprint.engine.sample_sets import ReviewOutcome
 from sprint.engine.storage import MemoryTaskStorage, ObjectNotFoundError
 

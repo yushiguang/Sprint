@@ -186,6 +186,87 @@ def normalize_input_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _example_input_keys(example: dspy.Example) -> tuple[str, ...]:
+    try:
+        return tuple(sorted(example.inputs().keys()))
+    except ValueError:
+        return ()
+
+
+def compute_input_fingerprint(example: dspy.Example) -> str | None:
+    """Return a deterministic SHA-256 fingerprint for an example's inputs.
+
+    Uses shared `data.normalize_input_fingerprint` when `example.inputs()` is
+    present, or falls back to a verified `metadata["input_fingerprint"]`.
+    Returns `None` if neither is available.
+    """
+    metadata = example.get("metadata") if isinstance(example.get("metadata"), Mapping) else {}
+    input_keys = _example_input_keys(example)
+    if input_keys:
+        raw_fv = metadata.get("feature_version")
+        feature_version = raw_fv if isinstance(raw_fv, str) else None
+        return normalize_input_fingerprint(
+            example,
+            input_fields=input_keys,
+            feature_version=feature_version,
+        )
+
+    verified = metadata.get("input_fingerprint")
+    if isinstance(verified, str) and verified.strip():
+        return verified.strip()
+    return None
+
+
+@dataclass(frozen=True)
+class InputConflict:
+    target: str
+    group_id: str
+    rule_version: str | None
+    sample_ids: tuple[str, ...]
+    distinct_gold_labels: tuple[str, ...]
+
+
+def same_input_conflicts(
+    examples_by_id: Mapping[str, dspy.Example],
+    targets: Sequence[ClassificationTarget],
+) -> tuple[tuple[InputConflict, ...], int]:
+    """Group validated gold by rule and input, retaining diagnostic group identities."""
+    groups: dict[tuple[str | None, str], list[str]] = defaultdict(list)
+    missing = 0
+    for sid in sorted(examples_by_id):
+        example = examples_by_id[sid]
+        fp = compute_input_fingerprint(example)
+        if fp is None:
+            missing += 1
+            continue
+        metadata = example.get("metadata")
+        rule = metadata.get("rule_version") if isinstance(metadata, Mapping) else None
+        version = rule if isinstance(rule, str) and rule.strip() else None
+        groups[version, fp].append(sid)
+
+    conflicts = []
+    repeated = [key for key, ids in groups.items() if len(ids) > 1]
+    repeated.sort(key=lambda key: (key[0] or "", key[1]))
+    for target in targets:
+        for version, fp in repeated:
+            ids = groups[version, fp]
+            labels = {examples_by_id[sid][target.gold_field] for sid in ids}
+            if len(labels) > 1:
+                digest = hashlib.sha256(f"{target.name}:{version or ''}:{fp}".encode()).hexdigest()[
+                    :12
+                ]
+                conflicts.append(
+                    InputConflict(
+                        target.name,
+                        f"conflict:{target.name}:{digest}",
+                        version,
+                        tuple(ids),
+                        tuple(sorted(labels)),
+                    )
+                )
+    return tuple(conflicts), missing
+
+
 def _validate_targets(targets: Sequence[ClassificationTarget]) -> tuple[ClassificationTarget, ...]:
     if not isinstance(targets, Sequence) or isinstance(targets, (str, bytes)) or not targets:
         raise DatasetValidationError("targets must be a non-empty sequence of ClassificationTarget")
@@ -474,8 +555,6 @@ def _collect_split_warnings(
 
     duplicates = [entries for entries in fp_to_examples.values() if len(entries) > 1]
     if duplicates:
-        from .quality import same_input_conflicts
-
         warnings.append(
             f"Split {split!r} contains {len(duplicates)} duplicate normalized input group(s)"
         )

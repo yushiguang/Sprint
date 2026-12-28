@@ -2,7 +2,7 @@
 
 from .._contracts import Dataset
 from .._persistence import Repository
-from ..diagnostics import SearchEvidence
+from ..evidence import SearchEvidence
 from ..results import OptimizationResult, PredictionRecord, SearchResult
 from ..sample_sets import _parse_search_ref
 from ..storage import ObjectNotFoundError, StorageCorruptionError

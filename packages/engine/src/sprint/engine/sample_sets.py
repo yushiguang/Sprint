@@ -12,7 +12,7 @@ from typing import Any
 import dspy
 
 from ._contracts import ClassificationTarget, Dataset
-from .data import normalize_input_fingerprint
+from .data import _example_input_keys, compute_input_fingerprint
 
 _REPORT_SPLITS = frozenset({"train", "development"})
 ALLOWED_DIAGNOSTIC_SPLITS = _REPORT_SPLITS | {"validation"}
@@ -86,37 +86,6 @@ def _canonicalize_value(value: Any) -> Any:
         canonical_items = [_canonicalize_value(v) for v in value]
         return sorted(canonical_items, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
     return repr(value)
-
-
-def _example_input_keys(example: dspy.Example) -> tuple[str, ...]:
-    try:
-        return tuple(sorted(example.inputs().keys()))
-    except ValueError:
-        return ()
-
-
-def compute_input_fingerprint(example: dspy.Example) -> str | None:
-    """Return a deterministic SHA-256 fingerprint for an example's inputs.
-
-    Uses shared `data.normalize_input_fingerprint` when `example.inputs()` is
-    present, or falls back to a verified `metadata["input_fingerprint"]`.
-    Returns `None` if neither is available.
-    """
-    metadata = example.get("metadata") if isinstance(example.get("metadata"), Mapping) else {}
-    input_keys = _example_input_keys(example)
-    if input_keys:
-        raw_fv = metadata.get("feature_version")
-        feature_version = raw_fv if isinstance(raw_fv, str) else None
-        return normalize_input_fingerprint(
-            example,
-            input_fields=input_keys,
-            feature_version=feature_version,
-        )
-
-    verified = metadata.get("input_fingerprint")
-    if isinstance(verified, str) and verified.strip():
-        return verified.strip()
-    return None
 
 
 @dataclass(frozen=True)

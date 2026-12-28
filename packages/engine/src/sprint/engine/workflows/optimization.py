@@ -1,0 +1,594 @@
+"""Persisted optimization workflows. Public signatures and wire types stay in _managed."""
+
+from __future__ import annotations
+
+import dataclasses
+import uuid
+from typing import Any, Literal
+
+from .._contracts import (
+    ClassificationTask,
+    Dataset,
+    GEPAConfig,
+)
+from .._evaluation import SampleEvaluator
+from .._managed import (
+    DEFAULT_EVIDENCE_FAMILY_ID,
+    ManagedTasks,
+    PartialRunState,
+    _check_training_eligibility,
+    _compute_request_key,
+    _decode_evaluation_policy,
+    _require_nonblank,
+    _RunMetadata,
+    _validate_candidate_id,
+)
+from .._persistence import Repository
+from ..assets import (
+    AssetError,
+    ProgramAsset,
+    _extract_profile_id,
+    export_program,
+)
+from ..data import validate_dataset
+from ..diagnostics import DiagnosticReport, diagnose_dataset
+from ..metrics import EvaluationReport
+from ..results import (
+    EvaluationResult,
+    OptimizationResult,
+    SearchCandidate,
+    SearchResult,
+)
+from ..sample_sets import (
+    SampleSetPlan,
+    SampleSetResult,
+)
+from ..storage import (
+    CommitConflictError,
+    CommitUnconfirmed,
+    ObjectNotFoundError,
+    RevisionConflictError,
+    StorageCorruptionError,
+    TaskNotFoundError,
+)
+from ..tasks import RunRecord
+from . import validation
+
+
+def optimize(
+    engine: ManagedTasks,
+    task_id: str,
+    *,
+    mode: Literal["search", "run"] = "search",
+    baseline_program_id: str | None = None,
+    expected_revision: int | None = None,
+    stop_condition: Any = None,
+    sample_plan: SampleSetPlan | None = None,
+    control: Any = None,
+    optimizer: GEPAConfig | None = None,
+    profile: Any = None,
+) -> SearchResult | OptimizationResult:
+    """Run persisted GEPA search (``mode='search'``) or full search+test (``mode='run'``)."""
+    storage = engine._require_storage()
+    _require_nonblank("task_id", task_id)
+    if mode not in ("search", "run"):
+        raise ValueError(f"mode must be 'search' or 'run', got {mode!r}")
+    if sample_plan is not None and not isinstance(sample_plan, SampleSetPlan):
+        raise TypeError(
+            f"sample_plan must be SampleSetPlan or None, got {type(sample_plan).__name__}"
+        )
+    if sample_plan is not None and sample_plan.split == "validation":
+        raise ValueError("Search validation evidence is only available via explicit diagnose()")
+    # Keep pre-capture request hashes stable for historical retries.
+    capture = getattr(engine.runtime, "capture_search_predictions", False)
+    capture_options = {"capture_search_predictions": True} if capture else {}
+    if optimizer is not None and not isinstance(optimizer, GEPAConfig):
+        raise TypeError(f"optimizer must be GEPAConfig or None, got {type(optimizer).__name__}")
+    if baseline_program_id is not None:
+        _require_nonblank("baseline_program_id", baseline_program_id)
+
+    context = engine._context(control=control, mode=mode)
+    run_id = _require_nonblank("context.run_id", context.run_id)
+    engine._check_or_fail(context)
+
+    repo = Repository(storage, task_id)
+    if repo.revision == 0:
+        raise TaskNotFoundError(task_id)
+
+    # Idempotent queue redelivery check BEFORE checking revision/active/LMs.
+    if run_id in repo.root["runs"]:
+        existing_run: RunRecord = repo.get(repo.root["runs"][run_id])
+        if (
+            expected_revision is not None
+            and existing_run.revision is not None
+            and expected_revision != existing_run.revision
+        ):
+            raise CommitConflictError(
+                task_id,
+                run_id,
+                f"Run {run_id!r} was registered at revision {existing_run.revision}, "
+                f"not {expected_revision}",
+            )
+        start_repo = (
+            Repository(storage, task_id, revision=existing_run.revision)
+            if existing_run.revision is not None
+            else repo
+        )
+        start_def = engine._load_definition(start_repo)
+        eff_prog_id = baseline_program_id or start_def.seed_program_id
+        eff_opt = optimizer if optimizer is not None else start_def.optimizer
+        eff_profile_id = (
+            _extract_profile_id(profile) if profile is not None else start_def.profile_id
+        )
+        expected_key = _compute_request_key(
+            {
+                "op": "optimize",
+                "mode": mode,
+                "dataset_version": start_def.current_dataset_version,
+                "baseline_program_id": eff_prog_id,
+                "optimizer": eff_opt,
+                "profile_id": eff_profile_id,
+                "sample_plan": sample_plan,
+                **capture_options,
+                "has_stop_condition": stop_condition is not None,
+            }
+        )
+        if existing_run.request_key != expected_key:
+            raise CommitConflictError(
+                task_id,
+                run_id,
+                f"Run {run_id!r} already exists with different request parameters",
+            )
+        if existing_run.status != "SUCCEEDED":
+            raise CommitConflictError(
+                task_id,
+                run_id,
+                f"Run {run_id!r} already exists with status {existing_run.status!r}; "
+                "refusing duplicate execution to prevent double billing",
+            )
+        if run_id not in repo.root["results"]:
+            raise StorageCorruptionError(
+                f"Succeeded run {run_id!r} is missing its committed result entry"
+            )
+        committed = repo.get(repo.root["results"][run_id])
+        if isinstance(committed, SearchResult):
+            hydrated: SearchResult | OptimizationResult = engine._hydrate_search_result(
+                repo, start_def, committed, profile=profile
+            )
+        elif isinstance(committed, OptimizationResult):
+            hydrated_search = engine._hydrate_search_result(
+                repo, start_def, committed.search, profile=profile
+            )
+            hydrated_reports = {
+                cid: engine._hydrate_report_records(repo, run_id, rep)
+                for cid, rep in committed.evaluation.reports.items()
+            }
+            hydrated = OptimizationResult(
+                search=hydrated_search,
+                evaluation=EvaluationResult(
+                    reports=hydrated_reports,
+                    comparisons=dict(committed.evaluation.comparisons),
+                ),
+                runtime_statistics=committed.runtime_statistics,
+            )
+        else:
+            raise StorageCorruptionError(
+                f"Unexpected committed result type for run {run_id!r}: {type(committed).__name__}"
+            )
+        engine._prepare_success(context, committed=True)
+        context.finish()
+        return hydrated
+
+    # Fresh run validation and CAS lock check.
+    if expected_revision is not None:
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise ValueError("expected_revision must be a positive integer or None")
+        if repo.revision != expected_revision:
+            raise RevisionConflictError(task_id, expected_revision, repo.revision)
+    locked_revision = repo.revision
+    if repo.root["active"] is not None:
+        raise RevisionConflictError(
+            task_id,
+            locked_revision,
+            repo.revision,
+            f"Task {task_id!r} has active run {repo.root['active']!r}",
+        )
+
+    if getattr(engine, "task_lm", None) is None:
+        raise ValueError("task_lm is required for optimize()")
+    if getattr(engine, "reflection_lm", None) is None:
+        raise ValueError("reflection_lm is required for optimize()")
+
+    task_def = engine._load_definition(repo)
+    dataset_version = task_def.current_dataset_version
+    ds_ref = repo.root["datasets"].get(dataset_version)
+    if ds_ref is None:
+        raise ObjectNotFoundError(task_id, f"datasets:{dataset_version}")
+    dataset: Dataset = repo.get(ds_ref)
+
+    effective_program_id = baseline_program_id or task_def.seed_program_id
+    prog_ref = repo.root["programs"].get(effective_program_id)
+    if prog_ref is None:
+        raise ObjectNotFoundError(task_id, f"programs:{effective_program_id}")
+    baseline_asset: ProgramAsset = repo.get(prog_ref)
+    if not isinstance(baseline_asset, ProgramAsset):
+        raise StorageCorruptionError(
+            f"Program {effective_program_id!r} decoded to {type(baseline_asset).__name__}"
+        )
+
+    effective_profile_id = (
+        _extract_profile_id(profile) if profile is not None else task_def.profile_id
+    )
+    context.profile_id = effective_profile_id
+    baseline_program = engine._restore_and_verify(baseline_asset, task_def, profile=profile)
+
+    evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
+    SampleEvaluator(task_def.targets, evaluation_policy)
+    effective_optimizer = optimizer if optimizer is not None else task_def.optimizer
+
+    input_specs = (
+        task_def.program_definition.spec.inputs
+        if task_def.program_definition is not None
+        and task_def.program_definition.spec is not None
+        else None
+    )
+    validate_dataset(
+        dataset,
+        task_def.targets,
+        require_test=(mode == "run"),
+        program=baseline_program,
+        input_specs=input_specs,
+        contrast_library=task_def.contrast_library,
+        objectives=evaluation_policy.objectives,
+        feature_version=task_def.feature_version,
+    )
+    _check_training_eligibility(dataset, task_def.targets)
+
+    # Precompute sample sets during VALIDATING before reserving / calling models.
+    published_sample_set: SampleSetResult | None = None
+    summary_sample_set: SampleSetResult | None = None
+    published_diag: DiagnosticReport | None = None
+    sample_set_ref: str | None = None
+    diagnostic_ref: str | None = None
+    if sample_plan is not None:
+        diag_ds = dataset.partition(sample_plan.split)
+        evidence_sources = engine._build_evidence_sources(
+            repo, sample_plan, dataset_version=dataset_version
+        )
+        diag_report = diagnose_dataset(
+            dataset=diag_ds,
+            targets=task_def.targets,
+            policy=sample_plan.policy,
+            sources=evidence_sources,
+            contrast_library=task_def.contrast_library,
+            reference=sample_plan.reference,
+        )
+        sample_set_ref = f"ss:{run_id}"
+        diagnostic_ref = sample_set_ref
+        published_sample_set = dataclasses.replace(diag_report.sample_sets, ref=sample_set_ref)
+        summary_sample_set = dataclasses.replace(published_sample_set, members=None)
+        published_diag = dataclasses.replace(diag_report, sample_sets=published_sample_set)
+
+    request_key = _compute_request_key(
+        {
+            "op": "optimize",
+            "mode": mode,
+            "dataset_version": dataset_version,
+            "baseline_program_id": effective_program_id,
+            "optimizer": effective_optimizer,
+            "profile_id": effective_profile_id,
+            "sample_plan": sample_plan,
+            **capture_options,
+            "has_stop_condition": stop_condition is not None,
+        }
+    )
+
+    engine._check_or_fail(context)
+
+    # Commit 1: Reserve active run atomically BEFORE any model call.
+    initial_run = RunRecord(
+        run_id=run_id,
+        mode=mode,
+        status="RUNNING",
+        dataset_version=dataset_version,
+        program_id=effective_program_id,
+        has_sample_sets=False,
+        request_key=request_key,
+        revision=locked_revision,
+        phase="VALIDATING",
+    )
+    repo.root["runs"][run_id] = repo.put(initial_run)
+    repo.root["active"] = run_id
+    repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
+        _RunMetadata(
+            run_id=run_id,
+            family_id=DEFAULT_EVIDENCE_FAMILY_ID,
+            dataset_version=dataset_version,
+            split="test" if mode == "run" else "validation",
+            program_id=effective_program_id,
+            profile_id=effective_profile_id,
+        )
+    )
+    reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
+    cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
+
+    last_phase = "VALIDATING"
+    sample_sets_committed = False
+    sealed_search: SearchResult | None = None
+    sealed_reports: list[EvaluationReport] = []
+
+    try:
+        context.check()
+
+        # Commit 1b (optional): Publish sample sets before exiting VALIDATING.
+        if published_sample_set is not None and published_diag is not None and sample_set_ref is not None:
+            context.check()
+            repo.root["samples"][sample_set_ref] = repo.put(published_sample_set)
+            repo.root["diagnostics"][sample_set_ref] = repo.put(published_diag)
+            ss_run = dataclasses.replace(
+                initial_run,
+                has_sample_sets=True,
+                sample_set_ref=sample_set_ref,
+                diagnostic_ref=diagnostic_ref,
+                phase="SEARCHING",
+            )
+            repo.root["runs"][run_id] = repo.put(ss_run)
+            cur_rev = repo.commit(
+                cur_rev, commit_id=f"{run_id}:sample_sets", run_id=run_id
+            )
+            sample_sets_committed = True
+            context.check()
+
+        last_phase = "SEARCHING"
+
+        def _seal_search(search_res: SearchResult) -> SearchResult:
+            nonlocal cur_rev, sealed_search, last_phase
+            if capture:
+                validation.stage_validation(repo, search_res, dataset, run_id)
+            live_cands: list[SearchCandidate] = []
+            stripped_cands: list[SearchCandidate] = []
+            for cand in search_res.candidates:
+                _validate_candidate_id(cand.candidate_id)
+                if cand.program is None:
+                    raise AssetError(
+                        f"SearchCandidate {cand.candidate_id!r} has no live program to export"
+                    )
+                pid = f"prog:{run_id}:{cand.candidate_id}"
+                asset = export_program(
+                    cand.program,
+                    program_id=pid,
+                    definition=task_def.program_definition,
+                    profile=effective_profile_id,
+                    search_run_id=run_id,
+                    candidate_id=cand.candidate_id,
+                )
+                repo.root["programs"][pid] = repo.put(asset)
+                live_cands.append(dataclasses.replace(cand, program_id=pid))
+                stripped_cands.append(
+                    dataclasses.replace(cand, program=None, program_id=pid)
+                )
+
+            live_search = dataclasses.replace(
+                search_res,
+                candidates=tuple(live_cands),
+                sample_sets=summary_sample_set,
+            )
+            stripped_search = dataclasses.replace(
+                search_res,
+                validation_records=None,
+                candidates=tuple(stripped_cands),
+                sample_sets=summary_sample_set,
+            )
+            next_phase = "EVALUATING" if mode == "run" else "SEALING"
+            partial_state = PartialRunState(
+                search=stripped_search,
+                completed_reports=(),
+                runtime_statistics=stripped_search.runtime_statistics,
+            )
+            sealed_run = RunRecord(
+                run_id=run_id,
+                mode=mode,
+                status="RUNNING",
+                dataset_version=dataset_version,
+                program_id=effective_program_id,
+                has_sample_sets=sample_sets_committed,
+                partial=partial_state,
+                request_key=request_key,
+                revision=locked_revision,
+                sample_set_ref=sample_set_ref if sample_sets_committed else None,
+                diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
+                stop_reason=(
+                    getattr(stripped_search.statistics, "stop_reason", None)
+                    if getattr(stripped_search, "statistics", None) is not None
+                    else None
+                ),
+                phase=next_phase,
+            )
+            repo.root["runs"][run_id] = repo.put(sealed_run)
+            context.check()
+            cur_rev = repo.commit(
+                cur_rev, commit_id=f"seal-search:{run_id}", run_id=run_id
+            )
+            sealed_search = stripped_search
+            last_phase = next_phase
+            return live_search
+
+        def _seal_report(report: EvaluationReport) -> None:
+            nonlocal cur_rev
+            _validate_candidate_id(report.candidate_id)
+            records_sec = repo.root.setdefault("records", {})
+            if report.records is not None:
+                records_sec[f"{run_id}:{report.candidate_id}"] = repo.put(
+                    tuple(report.records)
+                )
+            stripped_report = dataclasses.replace(report, records=None)
+            updated_reports = (*sealed_reports, stripped_report)
+            partial_state = PartialRunState(
+                search=sealed_search,
+                completed_reports=updated_reports,
+                runtime_statistics=report.runtime_statistics,
+            )
+            progress_run = RunRecord(
+                run_id=run_id,
+                mode=mode,
+                status="RUNNING",
+                dataset_version=dataset_version,
+                program_id=effective_program_id,
+                has_sample_sets=sample_sets_committed,
+                partial=partial_state,
+                request_key=request_key,
+                revision=locked_revision,
+                sample_set_ref=sample_set_ref if sample_sets_committed else None,
+                diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
+                stop_reason=(
+                    getattr(sealed_search.statistics, "stop_reason", None)
+                    if sealed_search is not None
+                    and getattr(sealed_search, "statistics", None) is not None
+                    else None
+                ),
+                phase="EVALUATING",
+            )
+            repo.root["runs"][run_id] = repo.put(progress_run)
+            cur_rev = repo.commit(
+                cur_rev,
+                commit_id=f"seal-report:{run_id}:{report.candidate_id}",
+                run_id=run_id,
+            )
+            sealed_reports.append(stripped_report)
+
+        runtime_task = ClassificationTask(
+            program=baseline_program,
+            targets=task_def.targets,
+            dataset=dataset,
+            evaluation=evaluation_policy,
+            optimizer=effective_optimizer,
+            contrast_library=task_def.contrast_library,
+        )
+
+        result = engine._execute(
+            runtime_task,
+            context,
+            mode=mode,
+            stop_condition=stop_condition,
+            sample_sets=summary_sample_set,
+            seal_search=_seal_search,
+            seal_report=_seal_report,
+        )
+
+        # Final cancellation gate before committing SUCCEEDED.
+        context.check()
+
+        if mode == "search":
+            if not isinstance(result, SearchResult):
+                raise TypeError(
+                    f"_execute(mode='search') must return SearchResult, got {type(result).__name__}"
+                )
+            if sealed_search is None:
+                result = _seal_search(result)
+                assert sealed_search is not None
+            persisted_result: Any = dataclasses.replace(
+                sealed_search,
+                runtime_statistics=result.runtime_statistics,
+                sample_sets=summary_sample_set,
+            )
+            returned_result: SearchResult | OptimizationResult = dataclasses.replace(
+                result, sample_sets=summary_sample_set
+            )
+            final_stop_reason = (
+                getattr(persisted_result.statistics, "stop_reason", None)
+                if getattr(persisted_result, "statistics", None) is not None
+                else None
+            )
+        else:
+            if not isinstance(result, OptimizationResult):
+                raise TypeError(
+                    f"_execute(mode='run') must return OptimizationResult, got {type(result).__name__}"
+                )
+            live_search_res = result.search
+            if sealed_search is None:
+                live_search_res = _seal_search(result.search)
+                assert sealed_search is not None
+            records_sec = repo.root.setdefault("records", {})
+            persisted_reports: dict[str, EvaluationReport] = {}
+            for cid, rep in result.evaluation.reports.items():
+                rec_key = f"{run_id}:{rep.candidate_id}"
+                if rep.records is not None and rec_key not in records_sec:
+                    records_sec[rec_key] = repo.put(tuple(rep.records))
+                persisted_reports[cid] = dataclasses.replace(rep, records=None)
+            persisted_search = dataclasses.replace(
+                sealed_search,
+                runtime_statistics=live_search_res.runtime_statistics,
+                sample_sets=summary_sample_set,
+            )
+            persisted_result = OptimizationResult(
+                search=persisted_search,
+                evaluation=EvaluationResult(
+                    reports=persisted_reports,
+                    comparisons=dict(result.evaluation.comparisons),
+                ),
+                runtime_statistics=result.runtime_statistics,
+            )
+            returned_result = OptimizationResult(
+                search=dataclasses.replace(live_search_res, sample_sets=summary_sample_set),
+                evaluation=result.evaluation,
+                runtime_statistics=result.runtime_statistics,
+            )
+            final_stop_reason = (
+                getattr(persisted_search.statistics, "stop_reason", None)
+                if getattr(persisted_search, "statistics", None) is not None
+                else None
+            )
+
+        repo.root["results"][run_id] = repo.put(persisted_result)
+        final_run = RunRecord(
+            run_id=run_id,
+            mode=mode,
+            status="SUCCEEDED",
+            dataset_version=dataset_version,
+            program_id=effective_program_id,
+            has_sample_sets=sample_sets_committed,
+            partial=None,
+            error=None,
+            request_key=request_key,
+            revision=locked_revision,
+            result_ref=run_id,
+            sample_set_ref=sample_set_ref if sample_sets_committed else None,
+            diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
+            stop_reason=final_stop_reason,
+            phase="SUCCEEDED",
+        )
+        repo.root["runs"][run_id] = repo.put(final_run)
+        repo.root["active"] = None
+        engine._prepare_success(context)
+        cur_rev = repo.commit(cur_rev, commit_id=f"finish:{run_id}", run_id=run_id)
+    except CommitUnconfirmed:
+        raise
+    except RevisionConflictError:
+        raise
+    except Exception as exc:
+        wrapped = context.fail(exc)
+        engine._commit_terminal_failure(
+            storage=storage,
+            task_id=task_id,
+            cur_rev=cur_rev,
+            run_id=run_id,
+            mode=mode,
+            dataset_version=dataset_version,
+            program_id=effective_program_id,
+            has_sample_sets=sample_sets_committed,
+            request_key=request_key,
+            locked_revision=locked_revision,
+            sample_set_ref=sample_set_ref if sample_sets_committed else None,
+            diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
+            last_phase=last_phase,
+            sealed_search=sealed_search,
+            sealed_reports=sealed_reports,
+            wrapped_exc=wrapped,
+            context=context,
+        )
+        if wrapped is exc:
+            raise
+        raise wrapped from exc
+
+    context.finish()
+    return returned_result
