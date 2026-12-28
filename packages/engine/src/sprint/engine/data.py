@@ -8,7 +8,7 @@ import math
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import dspy
@@ -29,6 +29,18 @@ SKEW_WARNING_THRESHOLD = 0.9
 
 class DatasetValidationError(ValueError):
     """Raised when a dataset, evaluation split, or contrast library violates boundary rules."""
+
+
+@dataclass
+class _Inspection:
+    collect: bool
+    errors: list[str] = field(default_factory=list)
+    unavailable: list[str] = field(default_factory=list)
+
+    def error(self, message: str) -> None:
+        if not self.collect:
+            raise DatasetValidationError(message)
+        self.errors.append(message)
 
 
 @dataclass(frozen=True)
@@ -152,7 +164,10 @@ def normalize_input_fingerprint(
     """
     if not isinstance(example, dspy.Example):
         raise DatasetValidationError(f"Expected dspy.Example, got {type(example).__name__}")
-    raw_inputs = dict(example.inputs())
+    try:
+        raw_inputs = dict(example.inputs())
+    except ValueError as exc:
+        raise DatasetValidationError("Example has no input fields marked via .with_inputs(...)") from exc
     keys = tuple(input_fields) if input_fields is not None else tuple(sorted(raw_inputs.keys()))
     if not keys:
         raise DatasetValidationError("Example has no input fields marked via .with_inputs(...)")
@@ -283,13 +298,18 @@ def _validate_example_inputs_and_gold(
     input_spec_map: Mapping[str, InputSpec],
     program: dspy.Module | None,
     feature_version: str | None,
+    inspection: _Inspection | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, str], str]:
     if not isinstance(example, dspy.Example):
         raise DatasetValidationError(f"{split}[{index}] must be a dspy.Example, got {type(example).__name__}")
 
     sample_id = _extract_sample_id(example, split=split, index=index)
-    store = _extract_example_store(example)
-    raw_inputs = dict(example.inputs())
+    # In collection mode invalid labels must not hide input or entity leakage.
+    gold_map = _validate_gold(example, targets, split, index, sample_id, inspection)
+    try:
+        raw_inputs = dict(example.inputs())
+    except ValueError:
+        raw_inputs = {}
     if not raw_inputs:
         raise DatasetValidationError(
             f"{split}[{index}] (sample_id={sample_id!r}) has no input fields marked via .with_inputs(...)"
@@ -338,27 +358,44 @@ def _validate_example_inputs_and_gold(
                 f"{split}[{index}] (sample_id={sample_id!r}) inputs incompatible with program: {exc}"
             ) from exc
 
+    try:
+        fingerprint = normalize_input_fingerprint(
+            example, input_fields=input_keys, feature_version=feature_version,
+        )
+    except DatasetValidationError as exc:
+        raise DatasetValidationError(f"{split}[{index}] (sample_id={sample_id!r}): {exc}") from exc
+    return sample_id, raw_inputs, gold_map, fingerprint
+
+
+def _validate_gold(
+    example: dspy.Example,
+    targets: Sequence[ClassificationTarget],
+    split: str,
+    index: int,
+    sample_id: str,
+    inspection: _Inspection | None,
+) -> dict[str, str]:
+    store = _extract_example_store(example)
     gold_map: dict[str, str] = {}
     for target in targets:
         if target.gold_field not in store:
-            raise DatasetValidationError(
+            message = (
                 f"{split}[{index}] (sample_id={sample_id!r}) is missing gold field "
                 f"{target.gold_field!r} for target {target.name!r}"
             )
-        gold_val = store[target.gold_field]
-        if not isinstance(gold_val, str) or gold_val not in target.labels:
-            raise DatasetValidationError(
+        else:
+            gold_val = store[target.gold_field]
+            if isinstance(gold_val, str) and gold_val in target.labels:
+                gold_map[target.name] = gold_val
+                continue
+            message = (
                 f"{split}[{index}] (sample_id={sample_id!r}) has invalid gold label {gold_val!r} "
                 f"for target {target.name!r} (allowed: {target.labels!r})"
             )
-        gold_map[target.name] = gold_val
-
-    fingerprint = normalize_input_fingerprint(
-        example,
-        input_fields=input_keys,
-        feature_version=feature_version,
-    )
-    return sample_id, raw_inputs, gold_map, fingerprint
+        if inspection is None:
+            raise DatasetValidationError(message)
+        inspection.error(message)
+    return gold_map
 
 
 def _compute_split_stats(
@@ -429,29 +466,28 @@ def _collect_split_warnings(
     split: str,
     stats: SplitStatistics,
     targets: Sequence[ClassificationTarget],
-    fp_to_gold: Mapping[str, list[tuple[str, dict[str, str]]]],
+    fp_to_examples: Mapping[str, list[dspy.Example]],
     has_entity_ids: bool,
     group_by: Sequence[str],
 ) -> list[str]:
     warnings: list[str] = []
 
-    duplicate_fp_count = 0
-    conflicting_fp_count = 0
-    for entries in fp_to_gold.values():
-        if len(entries) > 1:
-            duplicate_fp_count += 1
-            unique_golds = {tuple(sorted(g.items())) for _, g in entries}
-            if len(unique_golds) > 1:
-                conflicting_fp_count += 1
+    duplicates = [entries for entries in fp_to_examples.values() if len(entries) > 1]
+    if duplicates:
+        from .quality import same_input_conflicts
 
-    if duplicate_fp_count:
         warnings.append(
-            f"Split {split!r} contains {duplicate_fp_count} duplicate normalized input group(s)"
+            f"Split {split!r} contains {len(duplicates)} duplicate normalized input group(s)"
         )
-    if conflicting_fp_count:
-        warnings.append(
-            f"Split {split!r} contains {conflicting_fp_count} identical-input group(s) with conflicting labels"
+        conflicts, _ = same_input_conflicts(
+            {ex.sample_id: ex for entries in duplicates for ex in entries}, targets
         )
+        for conflict in conflicts:
+            warnings.append(
+                f"Split {split!r} target {conflict.target!r} rule_version={conflict.rule_version!r} "
+                f"has identical inputs with conflicting labels {conflict.distinct_gold_labels!r} "
+                f"for sample_ids={conflict.sample_ids!r}"
+            )
     if has_entity_ids and not group_by:
         warnings.append(
             f"Split {split!r} provides entity_ids but group_by is empty; entity isolation is not enforced"
@@ -531,9 +567,10 @@ def _check_recall_objectives(
 def _validate_contrast_library(
     library: ContrastLibrary,
     *,
+    inspection: _Inspection,
     targets: Sequence[ClassificationTarget],
     group_by: Sequence[str],
-    expected_input_fields: tuple[str, ...],
+    expected_input_fields: tuple[str, ...] | None,
     input_spec_map: Mapping[str, InputSpec],
     program: dspy.Module | None,
     feature_version: str | None,
@@ -543,7 +580,8 @@ def _validate_contrast_library(
     val_and_test_groups: Mapping[str, set[str]],
 ) -> None:
     if not isinstance(library, ContrastLibrary):
-        raise DatasetValidationError(f"contrast_library must be a ContrastLibrary, got {type(library).__name__}")
+        inspection.error(f"contrast_library must be a ContrastLibrary, got {type(library).__name__}")
+        return
 
     target_by_name = {t.name: t for t in targets}
     seen_group_ids: set[str] = set()
@@ -551,89 +589,83 @@ def _validate_contrast_library(
 
     for group in library.groups:
         if group.group_id in seen_group_ids:
-            raise DatasetValidationError(f"Duplicate ContrastGroup.group_id: {group.group_id!r}")
+            inspection.error(f"Duplicate ContrastGroup.group_id: {group.group_id!r}")
         seen_group_ids.add(group.group_id)
         if group.target not in target_by_name:
-            raise DatasetValidationError(
+            inspection.error(
                 f"ContrastGroup {group.group_id!r} references unknown target {group.target!r}"
             )
+            continue
         group_target = target_by_name[group.target]
 
         for idx, ex in enumerate(group.examples):
             split_label = f"contrast[{group.group_id}]"
-            sample_id, _inputs, gold_map, fp = _validate_example_inputs_and_gold(
-                ex,
-                split=split_label,
-                index=idx,
-                targets=(group_target,),
-                expected_input_fields=expected_input_fields,
-                input_spec_map=input_spec_map,
-                program=program,
-                feature_version=feature_version,
-            )
+            try:
+                sample_id, _inputs, gold_map, fp = _validate_example_inputs_and_gold(
+                    ex,
+                    split=split_label,
+                    index=idx,
+                    targets=(group_target,),
+                    expected_input_fields=expected_input_fields,
+                    input_spec_map=input_spec_map,
+                    program=program,
+                    feature_version=feature_version,
+                )
+            except DatasetValidationError as exc:
+                inspection.error(str(exc))
+                continue
 
             if fp in val_and_test_fps:
-                raise DatasetValidationError(
+                inspection.error(
                     f"ContrastGroup {group.group_id!r} sample {sample_id!r} overlaps validation/test input"
                 )
 
             if group.source == "train":
                 if sample_id not in train_index:
-                    raise DatasetValidationError(
+                    inspection.error(
                         f"ContrastGroup {group.group_id!r} (source='train') references unknown train sample_id {sample_id!r}"
                     )
+                    continue
                 train_fp, train_gold, train_groups = train_index[sample_id]
                 if fp != train_fp:
-                    raise DatasetValidationError(
+                    inspection.error(
                         f"ContrastGroup {group.group_id!r} sample {sample_id!r} input does not match train row"
                     )
-                if gold_map[group_target.name] != train_gold[group_target.name]:
-                    raise DatasetValidationError(
+                if group_target.name in train_gold and gold_map[group_target.name] != train_gold[group_target.name]:
+                    inspection.error(
                         f"ContrastGroup {group.group_id!r} sample {sample_id!r} label does not match train row"
                     )
-                for key in group_by:
-                    val = _extract_group_value(ex, key, split=split_label, index=idx, required=True)
+            else:
+                if sample_id in all_dataset_sample_ids:
+                    requirement = "a new" if group.source == "derived" else "an independent"
+                    inspection.error(
+                        f"ContrastGroup {group.group_id!r} (source={group.source!r}) must use {requirement} sample_id, "
+                        f"got existing {sample_id!r}"
+                    )
+                if sample_id in derived_or_synth_ids:
+                    inspection.error(
+                        f"Duplicate derived/synthetic contrast sample_id: {sample_id!r}"
+                    )
+                derived_or_synth_ids.add(sample_id)
+            for key in group_by:
+                try:
+                    val = _extract_group_value(
+                        ex, key, split=split_label, index=idx, required=group.source != "synthetic"
+                    )
+                except DatasetValidationError as exc:
+                    inspection.error(str(exc))
+                    continue
+                if group.source == "train":
                     if val != train_groups[key]:
-                        raise DatasetValidationError(
+                        inspection.error(
                             f"ContrastGroup {group.group_id!r} sample {sample_id!r} isolation key {key!r} "
                             f"does not match train row"
                         )
-            elif group.source == "derived":
-                if sample_id in all_dataset_sample_ids:
-                    raise DatasetValidationError(
-                        f"ContrastGroup {group.group_id!r} (source='derived') must use a new sample_id, "
-                        f"got existing {sample_id!r}"
+                elif val is not None and val in val_and_test_groups.get(key, set()):
+                    inspection.error(
+                        f"ContrastGroup {group.group_id!r} sample {sample_id!r} isolation key "
+                        f"{key!r}={val!r} overlaps validation/test"
                     )
-                if sample_id in derived_or_synth_ids:
-                    raise DatasetValidationError(
-                        f"Duplicate derived/synthetic contrast sample_id: {sample_id!r}"
-                    )
-                derived_or_synth_ids.add(sample_id)
-                for key in group_by:
-                    val = _extract_group_value(ex, key, split=split_label, index=idx, required=True)
-                    if val in val_and_test_groups.get(key, set()):
-                        raise DatasetValidationError(
-                            f"ContrastGroup {group.group_id!r} sample {sample_id!r} isolation key "
-                            f"{key!r}={val!r} overlaps validation/test"
-                        )
-            else:  # synthetic
-                if sample_id in all_dataset_sample_ids:
-                    raise DatasetValidationError(
-                        f"ContrastGroup {group.group_id!r} (source='synthetic') must use an independent sample_id, "
-                        f"got existing {sample_id!r}"
-                    )
-                if sample_id in derived_or_synth_ids:
-                    raise DatasetValidationError(
-                        f"Duplicate derived/synthetic contrast sample_id: {sample_id!r}"
-                    )
-                derived_or_synth_ids.add(sample_id)
-                for key in group_by:
-                    val = _extract_group_value(ex, key, split=split_label, index=idx, required=False)
-                    if val is not None and val in val_and_test_groups.get(key, set()):
-                        raise DatasetValidationError(
-                            f"ContrastGroup {group.group_id!r} sample {sample_id!r} isolation key "
-                            f"{key!r}={val!r} overlaps validation/test"
-                        )
 
 
 def validate_dataset(
@@ -653,40 +685,62 @@ def validate_dataset(
     per-key group_by isolation, cross-split normalized input fingerprint isolation,
     optional ContrastLibrary consistency, and Recall objective support in validation.
     """
+    return _inspect_dataset(
+        dataset, targets, inspection=_Inspection(collect=False), require_test=require_test,
+        program=program, input_specs=input_specs, contrast_library=contrast_library,
+        objectives=objectives, feature_version=feature_version,
+    )
+
+
+def _inspect_dataset(
+    dataset: Dataset,
+    targets: Sequence[ClassificationTarget],
+    *,
+    inspection: _Inspection,
+    require_test: bool,
+    program: dspy.Module | None,
+    input_specs: Sequence[InputSpec] | None,
+    contrast_library: ContrastLibrary | None,
+    objectives: Sequence[Any],
+    feature_version: str | None,
+) -> DatasetValidationReport:
     if not isinstance(dataset, Dataset):
         raise DatasetValidationError(f"dataset must be a Dataset, got {type(dataset).__name__}")
 
     validated_targets = _validate_targets(targets)
-    group_by = _validate_group_by(dataset.group_by)
-
-    if not isinstance(dataset.train, (list, tuple)) or len(dataset.train) == 0:
-        raise DatasetValidationError("Dataset.train must be a non-empty list of dspy.Example")
-    if not isinstance(dataset.validation, (list, tuple)) or len(dataset.validation) == 0:
-        raise DatasetValidationError(
-            "Dataset.validation must be a non-empty list of dspy.Example "
-            "(empty validation must not fall back to train)"
+    try:
+        group_by = _validate_group_by(dataset.group_by)
+    except DatasetValidationError as exc:
+        inspection.error(str(exc))
+        group_by = ()
+    if not group_by:
+        inspection.unavailable.append(
+            "entity isolation: no valid group_by keys; only sample IDs and normalized inputs checked"
         )
 
-    present_splits: list[tuple[str, Sequence[dspy.Example]]] = [
-        ("train", tuple(dataset.train)),
-        ("validation", tuple(dataset.validation)),
-    ]
-    if require_test:
-        if dataset.test is None or not isinstance(dataset.test, (list, tuple)) or len(dataset.test) == 0:
-            raise DatasetValidationError("Dataset.test must be non-empty when require_test=True")
-        present_splits.append(("test", tuple(dataset.test)))
-    elif dataset.test is not None:
-        if not isinstance(dataset.test, (list, tuple)):
-            raise DatasetValidationError("Dataset.test must be a list of dspy.Example or None")
-        if len(dataset.test) > 0:
-            present_splits.append(("test", tuple(dataset.test)))
+    all_warnings: list[str] = []
+    present_splits: list[tuple[str, Sequence[dspy.Example]]] = []
+    for name in ("train", "validation", "test"):
+        rows = getattr(dataset, name)
+        if isinstance(rows, (list, tuple)) and rows:
+            present_splits.append((name, rows))
+        elif name != "test":
+            suffix = " (empty validation must not fall back to train)" if name == "validation" else ""
+            inspection.error(f"Dataset.{name} must be a non-empty list of dspy.Example{suffix}")
+        elif require_test:
+            inspection.error("Dataset.test must be non-empty when require_test=True")
+        elif isinstance(rows, (list, tuple)):
+            all_warnings.append("Dataset.test was provided as an empty list and ignored because require_test=False")
+        elif rows is not None:
+            inspection.error("Dataset.test must be a list of dspy.Example or None")
 
     input_spec_map: dict[str, InputSpec] = {}
     expected_input_fields: tuple[str, ...] | None = None
     if input_specs is not None:
         for spec in input_specs:
             if not isinstance(spec, InputSpec):
-                raise DatasetValidationError(f"input_specs items must be InputSpec, got {type(spec).__name__}")
+                inspection.error(f"input_specs items must be InputSpec, got {type(spec).__name__}")
+                continue
             input_spec_map[spec.name] = spec
         expected_input_fields = tuple(sorted(input_spec_map.keys()))
 
@@ -695,54 +749,63 @@ def validate_dataset(
     fingerprints_by_split: dict[str, frozenset[str]] = {}
     group_values_by_split: dict[str, dict[str, frozenset[str]]] = {}
     stats_by_split: dict[str, SplitStatistics] = {}
-    all_warnings: list[str] = []
     train_index: dict[str, tuple[str, dict[str, str], dict[str, str | None]]] = {}
-
-    if not require_test and dataset.test is not None and len(dataset.test) == 0:
-        all_warnings.append("Dataset.test was provided as an empty list and ignored because require_test=False")
 
     for split_name, examples in present_splits:
         split_ids: list[str] = []
         split_fps: set[str] = set()
         split_groups: dict[str, set[str]] = {k: set() for k in group_by}
-        fp_to_gold: dict[str, list[tuple[str, dict[str, str]]]] = defaultdict(list)
+        fp_to_examples: dict[str, list[dspy.Example]] = defaultdict(list)
+        usable: list[dspy.Example] = []
         has_entity_ids = False
 
         for idx, ex in enumerate(examples):
-            if expected_input_fields is None and isinstance(ex, dspy.Example):
-                first_keys = tuple(sorted(dict(ex.inputs()).keys()))
-                if first_keys:
-                    expected_input_fields = first_keys
-
-            sample_id, _inputs, gold_map, fp = _validate_example_inputs_and_gold(
-                ex,
-                split=split_name,
-                index=idx,
-                targets=validated_targets,
-                expected_input_fields=expected_input_fields,
-                input_spec_map=input_spec_map,
-                program=program,
-                feature_version=feature_version,
-            )
+            try:
+                sample_id, inputs, gold_map, fp = _validate_example_inputs_and_gold(
+                    ex,
+                    split=split_name,
+                    index=idx,
+                    targets=validated_targets,
+                    expected_input_fields=expected_input_fields,
+                    input_spec_map=input_spec_map,
+                    program=program,
+                    feature_version=feature_version,
+                    inspection=inspection,
+                )
+            except DatasetValidationError as exc:
+                inspection.error(str(exc))
+                continue
+            if expected_input_fields is None:
+                expected_input_fields = tuple(sorted(inputs))
+            if len(gold_map) == len(validated_targets):
+                usable.append(ex)
+                fp_to_examples[fp].append(ex)
 
             if sample_id in seen_sample_ids:
                 prev_split = seen_sample_ids[sample_id]
-                raise DatasetValidationError(
+                inspection.error(
                     f"Duplicate sample_id {sample_id!r} found in {split_name!r} "
-                    f"(already seen in {prev_split!r})"
+                    f"(already seen in {prev_split!r}) at index {idx}"
                 )
             seen_sample_ids[sample_id] = split_name
             split_ids.append(sample_id)
             split_fps.add(fp)
-            fp_to_gold[fp].append((sample_id, gold_map))
 
-            entity_ids = _extract_entity_ids(ex, split=split_name, index=idx)
-            if entity_ids:
-                has_entity_ids = True
+            try:
+                entity_ids = _extract_entity_ids(ex, split=split_name, index=idx)
+            except DatasetValidationError as exc:
+                inspection.error(str(exc))
+                continue
+            has_entity_ids |= bool(entity_ids)
 
             row_groups: dict[str, str | None] = {}
             for key in group_by:
-                gval = _extract_group_value(ex, key, split=split_name, index=idx, required=True)
+                try:
+                    gval = _extract_group_value(ex, key, split=split_name, index=idx, required=True)
+                except DatasetValidationError as exc:
+                    inspection.error(str(exc))
+                    row_groups[key] = None
+                    continue
                 assert gval is not None
                 split_groups[key].add(gval)
                 row_groups[key] = gval
@@ -750,7 +813,15 @@ def validate_dataset(
             if split_name == "train":
                 train_index[sample_id] = (fp, gold_map, row_groups)
 
-        assert expected_input_fields is not None
+        if len(usable) != len(examples):
+            inspection.unavailable.append(
+                f"{split_name}: label statistics and same_input_conflict exclude "
+                f"{len(examples) - len(usable)} invalid row(s)"
+            )
+        if len(split_ids) != len(examples):
+            inspection.unavailable.append(
+                f"{split_name}: isolation excludes {len(examples) - len(split_ids)} invalid row(s)"
+            )
         frozen_groups = {k: frozenset(v) for k, v in split_groups.items()}
         sample_ids_by_split[split_name] = tuple(split_ids)
         fingerprints_by_split[split_name] = frozenset(split_fps)
@@ -758,11 +829,11 @@ def validate_dataset(
 
         split_stats = _compute_split_stats(
             split_name,
-            examples,
+            usable,
             validated_targets,
             group_by,
             frozen_groups,
-            expected_input_fields,
+            expected_input_fields or (),
         )
         stats_by_split[split_name] = split_stats
         all_warnings.extend(
@@ -770,7 +841,7 @@ def validate_dataset(
                 split_name,
                 split_stats,
                 validated_targets,
-                fp_to_gold,
+                fp_to_examples,
                 has_entity_ids,
                 group_by,
             )
@@ -786,36 +857,40 @@ def validate_dataset(
                 overlap_groups = group_values_by_split[s1][key] & group_values_by_split[s2][key]
                 if overlap_groups:
                     sample_val = min(overlap_groups)
-                    raise DatasetValidationError(
+                    inspection.error(
                         f"Group isolation violation for key {key!r} between {s1!r} and {s2!r}: "
                         f"{len(overlap_groups)} overlapping value(s), e.g. {sample_val!r}"
                     )
 
             overlap_fps = fingerprints_by_split[s1] & fingerprints_by_split[s2]
             if overlap_fps:
-                raise DatasetValidationError(
+                inspection.error(
                     f"Normalized input leakage between {s1!r} and {s2!r}: "
                     f"{len(overlap_fps)} identical input(s) cross splits"
                 )
 
     # Recall objective validation support pre-check
-    if objectives:
-        _check_recall_objectives(objectives, stats_by_split["validation"], validated_targets)
+    if objectives and "validation" not in stats_by_split:
+        inspection.unavailable.append("objective support: missing validation split")
+    else:
+        for objective in objectives:
+            try:
+                _check_recall_objectives((objective,), stats_by_split["validation"], validated_targets)
+            except DatasetValidationError as exc:
+                inspection.error(str(exc))
 
     # ContrastLibrary validation
     if contrast_library is not None:
-        assert expected_input_fields is not None
-        val_test_fps = set(fingerprints_by_split["validation"])
-        if "test" in fingerprints_by_split:
-            val_test_fps |= set(fingerprints_by_split["test"])
-
-        val_test_groups: dict[str, set[str]] = {k: set(group_values_by_split["validation"][k]) for k in group_by}
-        if "test" in group_values_by_split:
-            for k in group_by:
-                val_test_groups[k] |= set(group_values_by_split["test"][k])
+        val_test_fps: set[str] = set()
+        val_test_groups: dict[str, set[str]] = {k: set() for k in group_by}
+        for split in ("validation", "test"):
+            val_test_fps.update(fingerprints_by_split.get(split, ()))
+            for key, values in group_values_by_split.get(split, {}).items():
+                val_test_groups[key].update(values)
 
         _validate_contrast_library(
             contrast_library,
+            inspection=inspection,
             targets=validated_targets,
             group_by=group_by,
             expected_input_fields=expected_input_fields,
@@ -828,14 +903,16 @@ def validate_dataset(
             val_and_test_groups=val_test_groups,
         )
 
-    assert expected_input_fields is not None
+    else:
+        inspection.unavailable.append("contrast integrity: contrast_library not provided")
+
     return DatasetValidationReport(
         warnings=tuple(all_warnings),
         splits=stats_by_split,
         sample_ids_by_split=sample_ids_by_split,
         input_fingerprints_by_split=fingerprints_by_split,
         group_values_by_split=group_values_by_split,
-        expected_input_fields=expected_input_fields,
+        expected_input_fields=expected_input_fields or (),
     )
 
 
@@ -888,16 +965,11 @@ def validate_evaluation_dataset(
     split_ids: list[str] = []
     split_fps: set[str] = set()
     split_groups: dict[str, set[str]] = {k: set() for k in required_group_keys}
-    fp_to_gold: dict[str, list[tuple[str, dict[str, str]]]] = defaultdict(list)
+    fp_to_examples: dict[str, list[dspy.Example]] = defaultdict(list)
     has_entity_ids = False
 
     for idx, ex in enumerate(dataset.examples):
-        if expected_input_fields is None and isinstance(ex, dspy.Example):
-            first_keys = tuple(sorted(dict(ex.inputs()).keys()))
-            if first_keys:
-                expected_input_fields = first_keys
-
-        sample_id, _inputs, gold_map, fp = _validate_example_inputs_and_gold(
+        sample_id, inputs, _gold_map, fp = _validate_example_inputs_and_gold(
             ex,
             split=dataset.split,
             index=idx,
@@ -907,6 +979,8 @@ def validate_evaluation_dataset(
             program=program,
             feature_version=feature_version,
         )
+        if expected_input_fields is None:
+            expected_input_fields = tuple(sorted(inputs))
         if sample_id in seen_ids:
             raise DatasetValidationError(
                 f"Duplicate sample_id {sample_id!r} in evaluation split {dataset.split!r}"
@@ -922,7 +996,7 @@ def validate_evaluation_dataset(
         seen_ids.add(sample_id)
         split_ids.append(sample_id)
         split_fps.add(fp)
-        fp_to_gold[fp].append((sample_id, gold_map))
+        fp_to_examples[fp].append(ex)
 
         entity_ids = _extract_entity_ids(ex, split=dataset.split, index=idx)
         if entity_ids:
@@ -952,7 +1026,7 @@ def validate_evaluation_dataset(
         dataset.split,
         split_stats,
         validated_targets,
-        fp_to_gold,
+        fp_to_examples,
         has_entity_ids,
         required_group_keys,
     )

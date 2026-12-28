@@ -14,6 +14,7 @@ from ._evaluation import DatasetEvaluator
 from ._runtime import ExecutionCancelled, ExecutionControl, ExecutionFailed
 from .diagnostics import DiagnosticPolicy, EvidenceSource, diagnose_dataset
 from .metrics import EvaluationReport, compare_reports
+from .quality import DataQualityReport, validate_dataset
 from .results import PredictionInput, PredictionStatus, TargetSignal
 from .sample_sets import ReviewDecision, SampleSetPlan
 from .storage import CommitUnconfirmed, TaskStorage
@@ -23,6 +24,7 @@ __all__ = [
     "ClassificationTarget",
     "ClassificationTask",
     "CommitUnconfirmed",
+    "DataQualityReport",
     "Dataset",
     "DatasetEvaluator",
     "DiagnosticPolicy",
@@ -45,4 +47,5 @@ __all__ = [
     "TaskView",
     "compare_reports",
     "diagnose_dataset",
+    "validate_dataset",
 ]
