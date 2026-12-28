@@ -45,7 +45,7 @@ from .data import (
     validate_dataset,
     validate_evaluation_dataset,
 )
-from .diagnostics import DiagnosticReport, EvidenceSource, diagnose_dataset
+from .diagnostics import DiagnosticReport, EvidenceSource, SearchEvidence, diagnose_dataset
 from .feedback import (
     AnnotationFeedback,
     ClassificationFeedback,
@@ -85,6 +85,7 @@ from .storage import (
 )
 from .tasks import RunRecord, TaskView
 from .tasks import load_task as _load_task
+from .workflows import validation
 
 __all__ = [
     "DEFAULT_EVIDENCE_FAMILY_ID",
@@ -717,6 +718,11 @@ class ManagedTasks(ABC):
                 asset = repo.get(prog_ref)
                 program = self._restore_and_verify(asset, task_def, profile=profile)
             live_cands.append(dataclasses.replace(cand, program=program))
+        if search_res.validation_dataset_version is not None:
+            search_res = dataclasses.replace(search_res, validation_records={
+                c.candidate_id: validation.load_validation(repo, search_res, c.candidate_id)
+                for c in live_cands
+            })
         return dataclasses.replace(search_res, candidates=tuple(live_cands))
 
     def _hydrate_report_records(
@@ -1067,6 +1073,11 @@ class ManagedTasks(ABC):
             raise TypeError(
                 f"sample_plan must be SampleSetPlan or None, got {type(sample_plan).__name__}"
             )
+        if sample_plan is not None and sample_plan.split == "validation":
+            raise ValueError("Search validation evidence is only available via explicit diagnose()")
+        # Keep pre-capture request hashes stable for historical retries.
+        capture = getattr(self.runtime, "capture_search_predictions", False)
+        capture_options = {"capture_search_predictions": True} if capture else {}
         if optimizer is not None and not isinstance(optimizer, GEPAConfig):
             raise TypeError(f"optimizer must be GEPAConfig or None, got {type(optimizer).__name__}")
         if baseline_program_id is not None:
@@ -1114,6 +1125,7 @@ class ManagedTasks(ABC):
                     "optimizer": eff_opt,
                     "profile_id": eff_profile_id,
                     "sample_plan": sample_plan,
+                    **capture_options,
                     "has_stop_condition": stop_condition is not None,
                 }
             )
@@ -1262,6 +1274,7 @@ class ManagedTasks(ABC):
                 "optimizer": effective_optimizer,
                 "profile_id": effective_profile_id,
                 "sample_plan": sample_plan,
+                **capture_options,
                 "has_stop_condition": stop_condition is not None,
             }
         )
@@ -1326,6 +1339,8 @@ class ManagedTasks(ABC):
 
             def _seal_search(search_res: SearchResult) -> SearchResult:
                 nonlocal cur_rev, sealed_search, last_phase
+                if capture:
+                    validation.stage_validation(repo, search_res, dataset, run_id)
                 live_cands: list[SearchCandidate] = []
                 stripped_cands: list[SearchCandidate] = []
                 for cand in search_res.candidates:
@@ -1356,6 +1371,7 @@ class ManagedTasks(ABC):
                 )
                 stripped_search = dataclasses.replace(
                     search_res,
+                    validation_records=None,
                     candidates=tuple(stripped_cands),
                     sample_sets=summary_sample_set,
                 )
@@ -1385,6 +1401,7 @@ class ManagedTasks(ABC):
                     phase=next_phase,
                 )
                 repo.root["runs"][run_id] = repo.put(sealed_run)
+                context.check()
                 cur_rev = repo.commit(
                     cur_rev, commit_id=f"seal-search:{run_id}", run_id=run_id
                 )
@@ -2223,9 +2240,15 @@ class ManagedTasks(ABC):
         dataset: Dataset = repo.get(ds_ref)
         eval_ds = dataset.partition(plan.split)
 
-        sources = self._build_evidence_sources(
-            repo, plan, dataset_version=effective_ds_ver
-        )
+        sources: tuple[EvidenceSource | SearchEvidence, ...]
+        if plan.split == "validation":
+            sources = tuple(
+                validation.search_evidence(repo, ref, effective_ds_ver) for ref in plan.source_refs
+            )
+        else:
+            sources = self._build_evidence_sources(
+                repo, plan, dataset_version=effective_ds_ver
+            )
         raw_diag = diagnose_dataset(
             dataset=eval_ds,
             targets=task_def.targets,
@@ -2311,6 +2334,8 @@ class ManagedTasks(ABC):
                 raise StorageCorruptionError(
                     f"Sample set {sample_set_ref!r} decoded to {type(sample_set).__name__}"
                 )
+            if sample_set.split == "validation":
+                raise ValueError("Search validation samples cannot be used for train reviews")
             if sample_set.snapshot_ref != current_ver:
                 raise ValueError(
                     f"Sample set {sample_set_ref!r} belongs to snapshot {sample_set.snapshot_ref!r}, "

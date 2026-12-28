@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from math import exp, isfinite
-from typing import Any
+from typing import Any, ClassVar
 
 import dspy
 
@@ -17,6 +16,7 @@ from . import metrics as _metrics
 from ._contracts import ClassificationTarget, EvaluationDataset
 from .data import ContrastLibrary
 from .metrics import EvaluationAccumulator, EvaluationReport, EvaluationStatistics
+from .quality import same_input_conflicts
 from .results import PredictionRecord, PredictionStatus, TargetSignal
 from .sample_sets import (
     ALLOWED_DIAGNOSTIC_SPLITS,
@@ -26,9 +26,9 @@ from .sample_sets import (
     TagEvidence,
     TrustStatus,
     _example_input_keys,
+    _parse_search_ref,
     _require_nonblank,
     _validate_trust,
-    compute_input_fingerprint,
 )
 
 
@@ -203,6 +203,26 @@ class EvidenceSource:
 
 
 @dataclass(frozen=True)
+class SearchEvidence:
+    """Persisted candidate predictions from search on the validation split."""
+
+    run_id: str
+    candidate_id: str
+    dataset_version: str
+    records: tuple[PredictionRecord, ...]
+    source_ref: str
+
+    # Search candidates lack independent family provenance, even across runs.
+    family_id: ClassVar[str] = "search"
+    seen_sample_ids: ClassVar[frozenset[str]] = frozenset()
+
+    def __post_init__(self) -> None:
+        if _parse_search_ref(self.source_ref) != (self.run_id, self.candidate_id):
+            raise ValueError("search source_ref does not match run_id and candidate_id")
+        _require_nonblank(self.dataset_version, "dataset_version")
+
+
+@dataclass(frozen=True)
 class SourceVote:
     source_ref: str
     family_id: str
@@ -268,7 +288,7 @@ class DiagnosticReport:
 
 @dataclass(frozen=True)
 class _AlignedSource:
-    source: EvidenceSource
+    source: EvidenceSource | SearchEvidence
     source_ref: str
     report_key: tuple[str, str]
     records_by_id: Mapping[str, PredictionRecord]
@@ -405,92 +425,125 @@ def _verify_report_summary(
                 )
 
 
+def _prepare_report(
+    source: EvidenceSource,
+    dataset: EvaluationDataset,
+    targets: Sequence[ClassificationTarget],
+    report_key: tuple[str, str],
+) -> tuple[tuple[PredictionRecord, ...], EvaluationAccumulator]:
+    report = source.report
+    expected_count = len(dataset.examples)
+    if report.split != dataset.split:
+        raise ValueError(
+            f"report {report_key!r} split {report.split!r} "
+            f"does not match dataset split {dataset.split!r}"
+        )
+    if report.total_count != expected_count:
+        raise ValueError(
+            f"report {report_key!r} total_count {report.total_count!r} "
+            f"does not match dataset size {expected_count}"
+        )
+
+    report_targets = report.targets
+    if not isinstance(report_targets, Mapping):
+        raise TypeError(f"report {report_key!r} missing targets mapping")
+    for target in targets:
+        if target.name not in report_targets:
+            raise ValueError(f"report {report_key!r} missing required target {target.name!r}")
+        report_labels = set(report_targets[target.name].label_metrics.keys())
+        if report_labels != set(target.labels):
+            raise ValueError(
+                f"report {report_key!r} target {target.name!r} labels {sorted(report_labels)} "
+                f"do not match expected {sorted(target.labels)}"
+            )
+
+    report_records = report.records
+    if source.records is not None:
+        records = tuple(source.records)
+        if report_records is not None and tuple(report_records) != records:
+            raise ValueError(
+                f"conflicting records between report and source for {report_key!r}"
+            )
+    elif report_records is not None:
+        records = tuple(report_records)
+    else:
+        raise ValueError(
+            f"external report {report_key!r} has records=None; confirmed records must be passed"
+        )
+
+    if len(records) != expected_count:
+        raise ValueError(
+            f"report {report_key!r} has {len(records)} records, expected {expected_count}"
+        )
+
+    expected_digest = report.records_digest
+    if report_records is None and not expected_digest:
+        raise ValueError(f"external report {report_key!r} requires records_digest")
+    if expected_digest is not None:
+        actual_digest = _metrics.records_digest(records)
+        if actual_digest != expected_digest:
+            raise ValueError(
+                f"report {report_key!r} records_digest mismatch: "
+                f"expected {expected_digest!r}, got {actual_digest!r}"
+            )
+
+    synthetic_targets = tuple(
+        ClassificationTarget(name=t_name, labels=tuple(tm.label_metrics.keys()))
+        for t_name, tm in report_targets.items()
+    )
+    return records, EvaluationAccumulator(synthetic_targets)
+
+
 def _align_sources(
     dataset: EvaluationDataset,
     examples_by_id: Mapping[str, dspy.Example],
     targets: Sequence[ClassificationTarget],
-    sources: Sequence[EvidenceSource],
+    sources: Sequence[EvidenceSource | SearchEvidence],
 ) -> tuple[_AlignedSource, ...]:
     aligned: list[_AlignedSource] = []
     seen_report_keys: set[tuple[str, str]] = set()
     expected_count = len(examples_by_id)
 
+    if dataset.split == "validation" and not sources:
+        raise ValueError("validation split requires persisted search evidence")
     for source in sources:
-        report = source.report
-        run_id = _require_nonblank(report.run_id, "report.run_id")
-        candidate_id = _require_nonblank(report.candidate_id, "report.candidate_id")
+        evidence: SearchEvidence | EvaluationReport
+        if isinstance(source, SearchEvidence):
+            if dataset.split != "validation":
+                raise ValueError("search evidence requires the validation split")
+            evidence = source
+        else:
+            if dataset.split == "validation":
+                raise ValueError("validation split requires persisted search evidence")
+            evidence = source.report
+        run_id = _require_nonblank(evidence.run_id, "report.run_id")
+        candidate_id = _require_nonblank(evidence.candidate_id, "report.candidate_id")
         report_key = (run_id, candidate_id)
         if report_key in seen_report_keys:
             raise ValueError(f"duplicate evidence report: {report_key!r}")
         seen_report_keys.add(report_key)
 
-        if report.dataset_version != dataset.version:
+        if evidence.dataset_version != dataset.version:
             raise ValueError(
-                f"report {report_key!r} dataset_version {report.dataset_version!r} "
+                f"source {report_key!r} dataset_version {evidence.dataset_version!r} "
                 f"does not match dataset version {dataset.version!r}"
             )
-        if report.split != dataset.split:
-            raise ValueError(
-                f"report {report_key!r} split {report.split!r} "
-                f"does not match dataset split {dataset.split!r}"
-            )
-        if report.total_count != expected_count:
-            raise ValueError(
-                f"report {report_key!r} total_count {report.total_count!r} "
-                f"does not match dataset size {expected_count}"
-            )
-
-        report_targets = report.targets
-        if not isinstance(report_targets, Mapping):
-            raise TypeError(f"report {report_key!r} missing targets mapping")
-        for target in targets:
-            if target.name not in report_targets:
-                raise ValueError(f"report {report_key!r} missing required target {target.name!r}")
-            report_labels = set(report_targets[target.name].label_metrics.keys())
-            if report_labels != set(target.labels):
+        if isinstance(source, SearchEvidence):
+            records = source.records
+            if len(records) != expected_count:
                 raise ValueError(
-                    f"report {report_key!r} target {target.name!r} labels {sorted(report_labels)} "
-                    f"do not match expected {sorted(target.labels)}"
+                    f"search {report_key!r} has {len(records)} records, expected {expected_count}"
                 )
-
-        report_records = report.records
-        if source.records is not None:
-            records = tuple(source.records)
-            if report_records is not None and tuple(report_records) != records:
-                raise ValueError(
-                    f"conflicting records between report and source for {report_key!r}"
-                )
-        elif report_records is not None:
-            records = tuple(report_records)
+            accumulator = EvaluationAccumulator(targets)
+            source_ref = source.source_ref
         else:
-            raise ValueError(
-                f"external report {report_key!r} has records=None; confirmed records must be passed"
-            )
-
-        if len(records) != expected_count:
-            raise ValueError(
-                f"report {report_key!r} has {len(records)} records, expected {expected_count}"
-            )
-
-        expected_digest = report.records_digest
-        if report_records is None and not expected_digest:
-            raise ValueError(f"external report {report_key!r} requires records_digest")
-        if expected_digest is not None:
-            actual_digest = _metrics.records_digest(records)
-            if actual_digest != expected_digest:
-                raise ValueError(
-                    f"report {report_key!r} records_digest mismatch: "
-                    f"expected {expected_digest!r}, got {actual_digest!r}"
-                )
-
-        synthetic_targets = tuple(
-            ClassificationTarget(name=t_name, labels=tuple(tm.label_metrics.keys()))
-            for t_name, tm in report_targets.items()
-        )
-        accumulator = EvaluationAccumulator(synthetic_targets)
+            records, accumulator = _prepare_report(source, dataset, targets, report_key)
+            source_ref = _resolve_source_ref(source)
 
         records_by_id: dict[str, PredictionRecord] = {}
         for rec in records:
+            if not isinstance(rec, PredictionRecord):
+                raise TypeError("expected PredictionRecord")
             if rec.candidate_id != candidate_id:
                 raise ValueError(
                     f"record for sample {rec.sample_id!r} has candidate_id {rec.candidate_id!r}, "
@@ -498,14 +551,16 @@ def _align_sources(
                 )
             if rec.sample_id not in examples_by_id:
                 raise ValueError(
-                    f"record references unknown sample_id {rec.sample_id!r} in report {report_key!r}"
+                    f"record references unknown sample_id {rec.sample_id!r} in source {report_key!r}"
                 )
             if rec.sample_id in records_by_id:
                 raise ValueError(
-                    f"duplicate prediction record for sample_id {rec.sample_id!r} in report {report_key!r}"
+                    f"duplicate prediction record for sample_id {rec.sample_id!r} in source {report_key!r}"
                 )
 
             example = examples_by_id[rec.sample_id]
+            if isinstance(source, SearchEvidence) and rec.entity_ids != example.get("entity_ids", {}):
+                raise ValueError(f"entity_ids mismatch for sample {rec.sample_id!r}")
             for target in targets:
                 expected_gold = example[target.gold_field]
                 if rec.gold.get(target.name) != expected_gold:
@@ -528,12 +583,13 @@ def _align_sources(
             accumulator.add(rec)
             records_by_id[rec.sample_id] = rec
 
-        _verify_report_summary(report, accumulator.finalize(), report_key)
+        if isinstance(source, EvidenceSource):
+            _verify_report_summary(source.report, accumulator.finalize(), report_key)
 
         aligned.append(
             _AlignedSource(
                 source=source,
-                source_ref=_resolve_source_ref(source),
+                source_ref=source_ref,
                 report_key=report_key,
                 records_by_id=records_by_id,
             )
@@ -572,11 +628,11 @@ def diagnose_dataset(
     dataset: EvaluationDataset,
     targets: Sequence[ClassificationTarget],
     policy: DiagnosticPolicy,
-    sources: Sequence[EvidenceSource] = (),
+    sources: Sequence[EvidenceSource | SearchEvidence] = (),
     contrast_library: ContrastLibrary | None = None,
     reference: tuple[str, str] | None = None,
 ) -> DiagnosticReport:
-    """Run pure offline diagnostics on a versioned development/train dataset."""
+    """Diagnose a versioned split; validation requires persisted search evidence."""
     if contrast_library is not None and not isinstance(contrast_library, ContrastLibrary):
         raise TypeError(
             f"contrast_library must be a ContrastLibrary or None, got {type(contrast_library).__name__}"
@@ -646,18 +702,7 @@ def diagnose_dataset(
                     sample_group_ids[(sid, group.target)].add(group.group_id)
 
     # 1. Same-input conflicting labels check.
-    fingerprints: dict[str, str | None] = {}
-    rule_versions: dict[str, str | None] = {}
-    missing_input_count = 0
-    for sid in sorted(examples_by_id):
-        ex = examples_by_id[sid]
-        meta = metadata_by_id[sid]
-        fp = compute_input_fingerprint(ex)
-        fingerprints[sid] = fp
-        raw_rv = meta.get("rule_version")
-        rule_versions[sid] = raw_rv if isinstance(raw_rv, str) and raw_rv.strip() else None
-        if fp is None:
-            missing_input_count += 1
+    conflicts, missing_input_count = same_input_conflicts(examples_by_id, ordered_targets)
 
     checked_input_count = len(examples_by_id) - missing_input_count
     if missing_input_count > 0:
@@ -669,34 +714,22 @@ def diagnose_dataset(
     conflict_info: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {}
     for target in ordered_targets:
         coverage[(target.name, "same_input_conflict")] = (checked_input_count, missing_input_count)
-        groups_by_input: dict[tuple[str | None, str], list[str]] = defaultdict(list)
-        for sid in sorted(examples_by_id):
-            fp = fingerprints[sid]
-            if fp is None:
-                continue
-            groups_by_input[(rule_versions[sid], fp)].append(sid)
-
-        for (rv, fp), group_sids in sorted(groups_by_input.items(), key=lambda kv: (kv[0][0] or "", kv[0][1])):
-            distinct_labels = {examples_by_id[sid][target.gold_field] for sid in group_sids}
-            if len(distinct_labels) <= 1:
-                continue
-            digest = hashlib.sha256(f"{target.name}:{rv or ''}:{fp}".encode()).hexdigest()[:12]
-            group_id = f"conflict:{target.name}:{digest}"
-            ordered_group_sids = tuple(sorted(group_sids))
-            for sid in ordered_group_sids:
-                conflict_info[(sid, target.name)] = (group_id, ordered_group_sids)
-                sample_tags[(sid, target.name)].add("SUSPECTED_LABEL")
-                sample_group_ids[(sid, target.name)].add(group_id)
-                sample_reasons[(sid, target.name)].append(
-                    TagEvidence(
-                        tag="SUSPECTED_LABEL",
-                        reason_code=ReviewReason.CONFLICT.value,
-                        rule_version=rv,
-                        related_sample_ids=ordered_group_sids,
-                        related_group_ids=(group_id,),
-                        details={"distinct_gold_labels": tuple(sorted(distinct_labels))},
-                    )
+    for conflict in conflicts:
+        for sid in conflict.sample_ids:
+            key = (sid, conflict.target)
+            conflict_info[key] = (conflict.group_id, conflict.sample_ids)
+            sample_tags[key].add("SUSPECTED_LABEL")
+            sample_group_ids[key].add(conflict.group_id)
+            sample_reasons[key].append(
+                TagEvidence(
+                    tag="SUSPECTED_LABEL",
+                    reason_code=ReviewReason.CONFLICT.value,
+                    rule_version=conflict.rule_version,
+                    related_sample_ids=conflict.sample_ids,
+                    related_group_ids=(conflict.group_id,),
+                    details={"distinct_gold_labels": conflict.distinct_gold_labels},
                 )
+            )
 
     # 2. Output issues and multi-source disagreement checks.
     output_issues: list[OutputIssue] = []

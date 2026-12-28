@@ -5,7 +5,25 @@ description: 把大批评价记录交给业务存储，区分写入后丢失确�
 
 一批 100 条书评已经写进业务库，但 Worker 没等到确认。此时重新跑 100 次模型既增加费用，也可能得到另一批预测。需要重送的是**已经算好的同一批记录**。这与[允许丢失的进度事件](/docs/engine/event-delivery)不同：必需明细未确认，报告不能完成。
 
-## 先选交付方式
+## 可选：保留搜索时已有的 validation 预测
+
+```python
+from sprint.engine import OptimizationEngine, RuntimeConfig
+
+engine = OptimizationEngine(storage=storage, task_lm=task_lm, reflection_lm=reflection_lm,
+                            runtime=RuntimeConfig(capture_search_predictions=True))
+search = engine.optimize(task_id, mode="search")
+result = engine.load_task(task_id).results.get(search.run_id)
+page = result.records(source="search", candidate_id=search.baseline_id, limit=100)
+```
+
+默认关闭。开启后按运行、候选和数据版本保存种子及正式入池候选在完整验证集上已经产生的 `PredictionRecord`。`VALID` 且零分可以是合法错判；非法标签另有状态。复用已有评分、预测和信号，不重跑、不记录 train 轨迹、原始响应、推理理由或输入副本。内存开销随候选数与验证集大小的乘积增长。
+
+即时返回的 `SearchResult.validation_records` 按候选 ID 索引；重开任务使用上面的分页接口，续页传同样的来源、候选和 `cursor=page.next_cursor`。`mode="run"` 下默认 `source="evaluation"` 仍读取独立 test 报告，两个来源不能混用游标。`mode="search"` 不推理 test。
+
+采集在 DSPy 结束评价时核对实际采纳的逐样本结果，在 GEPA 正式全验事件绑定候选，覆盖与分数核对通过后随搜索提交。未封存的明细不对外发布。旧任务或未启用采集的搜索查询会明确报不可用，不自动补跑。它们不是独立评价报告，不经 `prediction_sink` 交付；可用于[显式离线诊断](/docs/engine/diagnostics)。
+
+## 独立评价的交付方式
 
 | 用法 | 调用方拿到什么 | 内存与故障边界 |
 | --- | --- | --- |

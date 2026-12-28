@@ -227,6 +227,7 @@ class ResultView:
         storage: TaskStorage,
         codec: Codec,
         external_records_refs: Mapping[str, str],
+        validation_refs: Mapping[str, str] | None = None,
     ) -> None:
         self._run_id = run_id
         self._mode = _infer_result_mode(value)
@@ -236,6 +237,7 @@ class ResultView:
         self._storage = storage
         self._codec = codec
         self._external_records_refs = external_records_refs
+        self._validation_refs = validation_refs or {}
 
     @property
     def run_id(self) -> str:
@@ -318,6 +320,7 @@ class ResultView:
         self,
         *,
         candidate_id: str | None = None,
+        source: str = "evaluation",
         cursor: str | None = None,
         limit: int = 100,
     ) -> Page[Any]:
@@ -328,7 +331,25 @@ class ResultView:
         resolved_cid: str | None
         raw_records: Sequence[Any] | None
 
-        if isinstance(self._value, OptimizationResult):
+        if source == "search":
+            if candidate_id is None:
+                raise ValueError("candidate_id is required for search validation records")
+            resolved_cid = candidate_id
+            ref = self._validation_refs.get(f"{self._run_id}:{candidate_id}")
+            search = self.search
+            if not ref or search is None or not any(
+                c.candidate_id == candidate_id for c in search.candidates
+            ):
+                raise ObjectNotFoundError(
+                    self._task_id, f"validation_records:{self._run_id}:{candidate_id}",
+                    "Search validation predictions are unavailable for this run and candidate",
+                )
+            raw_records = _read_and_validate_object(
+                self._storage, self._task_id, ref, codec=self._codec
+            )
+        elif source != "evaluation":
+            raise ValueError("source must be 'evaluation' or 'search'")
+        elif isinstance(self._value, OptimizationResult):
             reports_map = _extract_reports_map(self._value.evaluation.reports)
             if not reports_map:
                 raise ObjectNotFoundError(
@@ -386,7 +407,7 @@ class ResultView:
             raw_records,
             task_id=self._task_id,
             revision=self._revision,
-            scope="results.records",
+            scope="results.validation_records" if source == "search" else "results.records",
             params={"run_id": self._run_id, "candidate_id": resolved_cid},
             cursor=cursor,
             limit=limit,
@@ -752,6 +773,7 @@ class TaskResults:
             storage=self._view._storage,
             codec=self._view._codec,
             external_records_refs=external_records,
+            validation_refs=self._view._root.get("validation_records"),
         )
 
 
