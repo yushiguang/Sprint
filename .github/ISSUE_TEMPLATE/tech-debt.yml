@@ -1,0 +1,49 @@
+name: 技术债 (Tech Debt)
+description: 登记或跟踪需要治理的技术债（循环依赖、大文件拆分、文档漂移、多包演进等）
+title: "[Tech Debt] "
+type: Task
+labels: ["tech-debt"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        技术债统一通过 GitHub Issues（Type: `Task`，标签: `tech-debt`）跟踪。请参考 [`CONTRIBUTING.md`](../../CONTRIBUTING.md) 为本 Issue 补充对应的 `area:*` 标签。
+  - type: checkboxes
+    id: affected_modules
+    attributes:
+      label: 影响的 Sprint 模块（参考 `architecture/registry/modules.yaml`）
+      description: 勾选受影响的模块，并同步添加对应的 `area:*` 标签。
+      options:
+        - label: "`storage` (area:storage)"
+        - label: "`runtime` (area:runtime)"
+        - label: "`core` (area:core)"
+        - label: "`evaluation` (area:evaluation)"
+        - label: "`diagnostics` (area:diagnostics)"
+        - label: "`optimization` (area:optimization)"
+        - label: "`engine` (area:engine)"
+        - label: "`docs` (area:docs)"
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 现状证据与指标
+      description: 提供可复现的证据或量化指标（如文件 LOC、`import-linter` 白名单条目、文档漂移示例、相关代码路径）。
+      placeholder: 例如：当前涉及 X 个文件，共 Y LOC；或列出 `import-linter` 中的 `ignored_imports` 条目。
+    validations:
+      required: true
+  - type: textarea
+    id: exit_criteria
+    attributes:
+      label: 退出标准 (Exit Criteria)
+      description: 列出可验证的完成条件（完成后可关闭本 Issue）。
+      placeholder: |
+        - [ ] ……
+        - [ ] 相关 `pytest` / `lint-imports` / harness `check` 通过
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 治理方案与风险（可选）
+      description: 简述拟采用的拆分/重构方案及兼容性风险。
+    validations:
+      required: false

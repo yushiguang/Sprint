@@ -1,0 +1,50 @@
+name: 缺陷报告 (Bug)
+description: 报告行为异常、回归或违反架构不变量（INV-*）的问题
+title: "[bug]: "
+type: Bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请提供最小复现步骤与受影响模块。若问题涉及硬性不变量，请参考 `architecture/registry/invariants.yaml` 标注对应的 `INV-*` ID，并参考 [`CONTRIBUTING.md`](../../CONTRIBUTING.md) 补充 `area:*` 标签。
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 最小复现步骤、命令、输入数据或相关 pytest nodeid。
+      placeholder: |
+        1. 运行……
+        2. 传入……
+        3. 观察到……
+    validations:
+      required: true
+  - type: input
+    id: affected_domain
+    attributes:
+      label: 受影响的 Sprint 域 / 模块
+      description: "参考 `architecture/registry/modules.yaml` 的 7 个模块 ID：`storage`, `runtime`, `core`, `evaluation`, `diagnostics`, `optimization`, `engine`。"
+      placeholder: 例如：optimization
+    validations:
+      required: true
+  - type: input
+    id: violated_invariant
+    attributes:
+      label: 疑似违反的不变量 (`INV-*`)
+      description: 若知晓，请填写 `architecture/registry/invariants.yaml` 中的 `INV-*` ID；不确定可留空。
+      placeholder: 例如：INV-001
+    validations:
+      required: false
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 根据规范或契约应当发生什么。
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 实际输出、报错栈或错误结果。
+    validations:
+      required: true

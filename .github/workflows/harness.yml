@@ -1,0 +1,55 @@
+name: Architecture Harness
+
+on:
+  pull_request:
+    paths:
+      - 'packages/engine/**'
+      - 'architecture/**'
+      - 'tools/harness/**'
+      - 'openspec/**'
+      - 'AGENTS.md'
+      - '.agents/**'
+      - '.github/workflows/harness.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/engine/**'
+      - 'architecture/**'
+      - 'tools/harness/**'
+      - 'openspec/**'
+      - 'AGENTS.md'
+      - '.agents/**'
+      - '.github/workflows/harness.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    env:
+      HF_HUB_OFFLINE: "1"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: packages/engine/uv.lock
+          python-version: "3.12"
+      - name: Sync locked environment
+        run: uv sync --locked --directory packages/engine
+      - name: Check import-linter boundaries
+        run: uv run --directory packages/engine lint-imports
+      - name: Run harness unit tests
+        run: uv run --directory packages/engine pytest ../../tools/harness/tests -v
+      - name: Run harness check
+        if: github.event_name != 'pull_request'
+        run: uv run --directory packages/engine python ../../tools/harness/cli.py check
+      - name: Run harness check with Griffe API diff
+        if: github.event_name == 'pull_request'
+        run: uv run --directory packages/engine python ../../tools/harness/cli.py check --base-ref "${{ github.event.pull_request.base.sha }}"

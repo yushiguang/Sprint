@@ -10,7 +10,16 @@ requires-python = ">=3.12,<3.13"
 dependencies = ["dspy==3.5.1", "gepa==0.1.4"]
 
 [dependency-groups]
-dev = ["build", "mypy", "pytest", "ruff"]
+dev = [
+    "build",
+    "griffe",
+    "import-linter",
+    "jsonschema",
+    "mypy",
+    "pytest",
+    "pyyaml",
+    "ruff",
+]
 
 [tool.hatch.build.targets.sdist]
 include = ["/src/sprint/engine", "/pyproject.toml"]
@@ -33,3 +42,163 @@ check_untyped_defs = true
 
 [tool.ruff]
 line-length = 100
+
+[tool.importlinter]
+root_package = "sprint.engine"
+include_external_packages = false
+
+# Domain map (aligned with architecture/registry/modules.yaml):
+#   storage:      _contracts, results, storage, _persistence, tasks
+#   runtime:      events, gateway, _runtime
+#   core:         program, assets, data, quality
+#   evaluation:   scoring, metrics, _evaluation
+#   diagnostics:  diagnostics, evidence, sample_sets
+#   optimization: feedback, _integrations
+#   engine:       __init__, _engine, _managed, workflows
+
+[[tool.importlinter.contracts]]
+name = "Foundation modules (storage/runtime primitives) must not depend on upper layers"
+type = "forbidden"
+source_modules = [
+    "sprint.engine._contracts",
+    "sprint.engine.gateway",
+    "sprint.engine.storage",
+    "sprint.engine.events",
+    "sprint.engine.results",
+    "sprint.engine._persistence",
+]
+forbidden_modules = [
+    "sprint.engine._engine",
+    "sprint.engine._managed",
+    "sprint.engine.workflows",
+    "sprint.engine._integrations",
+    "sprint.engine._runtime",
+    "sprint.engine._evaluation",
+    "sprint.engine.data",
+    "sprint.engine.program",
+    "sprint.engine.scoring",
+    "sprint.engine.metrics",
+    "sprint.engine.assets",
+    "sprint.engine.feedback",
+    "sprint.engine.quality",
+    "sprint.engine.sample_sets",
+    "sprint.engine.diagnostics",
+    "sprint.engine.evidence",
+]
+ignored_imports = [
+    # Issue #11: existing circular import (results <-> _evaluation)
+    "sprint.engine.results -> sprint.engine._evaluation",
+]
+
+[[tool.importlinter.contracts]]
+name = "Core, evaluation, diagnostics, and feedback modules must not depend on engine workflows or _integrations"
+type = "forbidden"
+source_modules = [
+    "sprint.engine.data",
+    "sprint.engine.scoring",
+    "sprint.engine.metrics",
+    "sprint.engine.program",
+    "sprint.engine.assets",
+    "sprint.engine.feedback",
+    "sprint.engine.quality",
+    "sprint.engine.diagnostics",
+    "sprint.engine.evidence",
+    "sprint.engine.sample_sets",
+]
+forbidden_modules = [
+    "sprint.engine._engine",
+    "sprint.engine._managed",
+    "sprint.engine.workflows",
+    "sprint.engine._integrations",
+]
+
+[[tool.importlinter.contracts]]
+name = "Core, evaluation, diagnostics, and feedback modules must not depend on _runtime or _evaluation"
+type = "forbidden"
+source_modules = [
+    "sprint.engine.data",
+    "sprint.engine.scoring",
+    "sprint.engine.metrics",
+    "sprint.engine.program",
+    "sprint.engine.assets",
+    "sprint.engine.feedback",
+    "sprint.engine.quality",
+    "sprint.engine.diagnostics",
+    "sprint.engine.evidence",
+    "sprint.engine.sample_sets",
+]
+forbidden_modules = [
+    "sprint.engine._runtime",
+    "sprint.engine._evaluation",
+]
+ignored_imports = [
+    # Issue #11: existing circular import (results <-> _evaluation) exposes _evaluation/_runtime transitively via results
+    "sprint.engine.results -> sprint.engine._evaluation",
+]
+
+[[tool.importlinter.contracts]]
+name = "Optimization integrations must not depend on engine orchestration or workflows"
+type = "forbidden"
+source_modules = [
+    "sprint.engine._integrations",
+]
+forbidden_modules = [
+    "sprint.engine._engine",
+    "sprint.engine._managed",
+    "sprint.engine.workflows",
+]
+
+[[tool.importlinter.contracts]]
+name = "Optimization integrations must not directly import persistence, storage, or tasks"
+type = "forbidden"
+source_modules = [
+    "sprint.engine._integrations",
+]
+forbidden_modules = [
+    "sprint.engine._persistence",
+    "sprint.engine.storage",
+    "sprint.engine.tasks",
+]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Engine workflows and _managed must not depend on engine entrypoint or _integrations"
+type = "forbidden"
+source_modules = [
+    "sprint.engine._managed",
+    "sprint.engine.workflows",
+]
+forbidden_modules = [
+    "sprint.engine._engine",
+    "sprint.engine._integrations",
+]
+
+[[tool.importlinter.contracts]]
+name = "Workflows must not introduce new reverse imports to _managed"
+type = "forbidden"
+source_modules = [
+    "sprint.engine.workflows",
+]
+forbidden_modules = [
+    "sprint.engine._managed",
+]
+ignored_imports = [
+    # Issue #11: existing circular imports (_managed <-> workflows/{evaluation,optimization,samples})
+    "sprint.engine.workflows.evaluation -> sprint.engine._managed",
+    "sprint.engine.workflows.optimization -> sprint.engine._managed",
+    "sprint.engine.workflows.samples -> sprint.engine._managed",
+]
+
+[[tool.importlinter.contracts]]
+name = "Evidence must not introduce new reverse imports to diagnostics"
+type = "forbidden"
+source_modules = [
+    "sprint.engine.evidence",
+]
+forbidden_modules = [
+    "sprint.engine.diagnostics",
+]
+ignored_imports = [
+    # Issue #11: existing circular import (diagnostics <-> evidence)
+    "sprint.engine.evidence -> sprint.engine.diagnostics",
+]

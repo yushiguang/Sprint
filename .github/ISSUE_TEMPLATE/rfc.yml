@@ -1,0 +1,44 @@
+name: 架构与契约提案 (RFC)
+description: 提出 ADR、破坏性变更、新不变量（INV-*）或跨模块契约调整
+title: "[rfc]: "
+type: Feature
+labels: ["rfc"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        用于讨论架构级决策（对应 `architecture/adr/`）、公开 API 破坏性变更、存储 wire ID 变更或新增硬性不变量 `INV-*`。请参考 [`CONTRIBUTING.md`](../../CONTRIBUTING.md) 补充 `area:*` 标签。
+  - type: input
+    id: affected_modules
+    attributes:
+      label: 涉及的 Sprint 模块（可选）
+      description: "参考 `architecture/registry/modules.yaml` 的 7 个模块 ID：`storage`, `runtime`, `core`, `evaluation`, `diagnostics`, `optimization`, `engine`。"
+      placeholder: 例如：storage, engine
+    validations:
+      required: false
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 提案内容 (ADR / 破坏性变更 / 新不变量)
+      description: 阐述拟变更的架构决策、模块边界、公开契约或新增/修改的 `INV-*`。
+      placeholder: 例如：新增 ADR 讨论…… / 修改模块 X 与 Y 的依赖边界……
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 备选方案与权衡
+      description: 简要对比考虑过的其他方案及未采用的理由。
+      placeholder: |
+        - 方案 A：……（优点 / 缺点）
+        - 方案 B：……（优点 / 缺点）
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility_impact
+    attributes:
+      label: 迁移与 v1 兼容性影响
+      description: 说明对现有公开 API、v1 存储 wire-type ID（`architecture/generated/wire-types-v1.json`）、存量程序恢复与测试的影响及迁移路径。
+      placeholder: 例如：是否涉及破坏性 API 变更？是否新增或废弃 v1 wire ID？如何平滑迁移？
+    validations:
+      required: true

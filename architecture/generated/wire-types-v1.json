@@ -1,0 +1,1396 @@
+{
+  "allowed_builtin_types": [
+    "NoneType",
+    "bool",
+    "bool|None",
+    "dict",
+    "float",
+    "float|None",
+    "frozenset",
+    "int",
+    "int|None",
+    "list",
+    "str",
+    "str|None",
+    "tuple"
+  ],
+  "external_types": [
+    "dspy.lm15.Usage"
+  ],
+  "object_ref_prefix": "obj:v1:",
+  "optional_root_map_keys": [
+    "comparisons",
+    "records",
+    "run_metadata",
+    "validation_records"
+  ],
+  "package": "sprint.engine",
+  "required_root_keys": [
+    "active",
+    "datasets",
+    "definition",
+    "diagnostics",
+    "programs",
+    "results",
+    "runs",
+    "samples"
+  ],
+  "root_map_keys": [
+    "datasets",
+    "diagnostics",
+    "programs",
+    "results",
+    "runs",
+    "samples"
+  ],
+  "schema_version": 1,
+  "type_tag": "__ce_type__",
+  "type_tags": [
+    "builtin_type",
+    "dataclass",
+    "dspy.Example",
+    "dspy.Prediction",
+    "enum",
+    "frozenset",
+    "mapping",
+    "tuple"
+  ],
+  "wire_package": "classification_engine",
+  "wire_types": {
+    "classification_engine._contracts.ClassificationTarget": {
+      "fields": [
+        "gold_field",
+        "labels",
+        "name",
+        "prediction_field"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._contracts",
+      "name": "ClassificationTarget"
+    },
+    "classification_engine._contracts.ClassificationTask": {
+      "fields": [
+        "contrast_library",
+        "dataset",
+        "evaluation",
+        "optimizer",
+        "program",
+        "targets"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._contracts",
+      "name": "ClassificationTask"
+    },
+    "classification_engine._contracts.Dataset": {
+      "fields": [
+        "group_by",
+        "test",
+        "train",
+        "validation",
+        "version"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._contracts",
+      "name": "Dataset"
+    },
+    "classification_engine._contracts.EvaluationDataset": {
+      "fields": [
+        "examples",
+        "group_by",
+        "split",
+        "version"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._contracts",
+      "name": "EvaluationDataset"
+    },
+    "classification_engine._contracts.EvaluationPolicy": {
+      "fields": [
+        "additional_metrics",
+        "aggregator",
+        "feedback",
+        "objectives",
+        "scorers"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._contracts",
+      "name": "EvaluationPolicy"
+    },
+    "classification_engine._contracts.GEPAConfig": {
+      "fields": [
+        "candidate_selection_strategy",
+        "component_selector",
+        "frontier_type",
+        "max_merge_invocations",
+        "max_metric_calls",
+        "reflection",
+        "reflection_minibatch_size",
+        "seed",
+        "use_merge"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._contracts",
+      "name": "GEPAConfig"
+    },
+    "classification_engine._contracts.RuntimeConfig": {
+      "fields": [
+        "capture_search_predictions",
+        "evaluation_num_threads",
+        "num_threads"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._contracts",
+      "name": "RuntimeConfig"
+    },
+    "classification_engine._integrations.callbacks.SearchSnapshot": {
+      "fields": [
+        "candidate_count",
+        "elapsed_seconds",
+        "iteration",
+        "metric_calls",
+        "usage"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._integrations.callbacks",
+      "name": "SearchSnapshot"
+    },
+    "classification_engine._integrations.callbacks.SearchStatistics": {
+      "fields": [
+        "accepted_proposals",
+        "budget_limit",
+        "candidates",
+        "failed_iterations",
+        "iterations",
+        "merge_accepted",
+        "merge_attempts",
+        "merge_rejected",
+        "metric_calls",
+        "num_full_val_evals",
+        "rejected_proposals",
+        "skipped_iterations",
+        "stop_reason",
+        "unknown_iterations"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._integrations.callbacks",
+      "name": "SearchStatistics"
+    },
+    "classification_engine._integrations.callbacks._IterationBuffer": {
+      "fields": [
+        "accepted_candidate_id",
+        "branch",
+        "error_seen",
+        "executed_signatures",
+        "has_parent_eval",
+        "iteration",
+        "merge_accepted",
+        "merge_attempted",
+        "merge_rejected",
+        "minibatches",
+        "new_score",
+        "old_score",
+        "parent_has_trajectories",
+        "parent_ids",
+        "parent_scores",
+        "proposal_ended",
+        "proposal_started",
+        "reflective_components",
+        "reflective_dataset_built",
+        "rejected",
+        "skipped_reason"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._integrations.callbacks",
+      "name": "_IterationBuffer"
+    },
+    "classification_engine._integrations.reflection.ComponentSpec": {
+      "fields": [
+        "additional_instructions",
+        "allowed_output_fields",
+        "forbidden_fields",
+        "has_history_input",
+        "input_fields",
+        "legal_labels_by_field",
+        "predictor_name"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._integrations.reflection",
+      "name": "ComponentSpec"
+    },
+    "classification_engine._integrations.reflection.ReflectionConfig": {
+      "fields": [
+        "additional_instructions",
+        "enable_classification_guidance"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._integrations.reflection",
+      "name": "ReflectionConfig"
+    },
+    "classification_engine._managed.ComparisonSummary": {
+      "fields": [
+        "baseline",
+        "comparisons",
+        "dataset_version",
+        "profile_id",
+        "ref",
+        "report_refs",
+        "split"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._managed",
+      "name": "ComparisonSummary"
+    },
+    "classification_engine._managed.PartialRunState": {
+      "fields": [
+        "active_candidate_id",
+        "completed_reports",
+        "completed_samples",
+        "expected_samples",
+        "runtime_statistics",
+        "search"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._managed",
+      "name": "PartialRunState"
+    },
+    "classification_engine._managed.TaskDefinition": {
+      "fields": [
+        "contrast_library",
+        "current_dataset_version",
+        "evaluation",
+        "optimizer",
+        "profile_id",
+        "program_definition",
+        "schema_version",
+        "seed_program_id",
+        "targets",
+        "task_id"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._managed",
+      "name": "TaskDefinition"
+    },
+    "classification_engine._managed._FeedbackSpec": {
+      "fields": [
+        "config",
+        "kind"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._managed",
+      "name": "_FeedbackSpec"
+    },
+    "classification_engine._managed._RunMetadata": {
+      "fields": [
+        "dataset_version",
+        "family_id",
+        "profile_id",
+        "program_id",
+        "run_id",
+        "seen_sample_ids",
+        "split"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine._managed",
+      "name": "_RunMetadata"
+    },
+    "classification_engine.assets.PredictorAsset": {
+      "fields": [
+        "demos",
+        "instructions",
+        "name"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.assets",
+      "name": "PredictorAsset"
+    },
+    "classification_engine.assets.PredictorContract": {
+      "fields": [
+        "config",
+        "fields",
+        "kind",
+        "name"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.assets",
+      "name": "PredictorContract"
+    },
+    "classification_engine.assets.ProgramAsset": {
+      "fields": [
+        "candidate_id",
+        "contract",
+        "definition_id",
+        "predictors",
+        "profile_id",
+        "program_id",
+        "schema_version",
+        "search_run_id"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.assets",
+      "name": "ProgramAsset"
+    },
+    "classification_engine.assets.ProgramContract": {
+      "fields": [
+        "factory_id",
+        "factory_kwargs",
+        "feature_version",
+        "label_versions",
+        "predictors",
+        "program_kind",
+        "spec_data",
+        "targets"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.assets",
+      "name": "ProgramContract"
+    },
+    "classification_engine.assets.ProgramDefinition": {
+      "fields": [
+        "definition_id",
+        "factory_id",
+        "factory_kwargs",
+        "feature_version",
+        "label_versions",
+        "spec",
+        "targets"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.assets",
+      "name": "ProgramDefinition"
+    },
+    "classification_engine.assets.VerificationCase": {
+      "fields": [
+        "case_id",
+        "expected_calls",
+        "expected_prediction",
+        "fixture_version",
+        "inputs",
+        "profile_id",
+        "scripted_responses"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.assets",
+      "name": "VerificationCase"
+    },
+    "classification_engine.assets.VerificationReport": {
+      "fields": [
+        "cases_checked",
+        "profile_id",
+        "rendering_verified",
+        "structure_verified"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.assets",
+      "name": "VerificationReport"
+    },
+    "classification_engine.data.ContrastGroup": {
+      "fields": [
+        "examples",
+        "explanation",
+        "group_id",
+        "source",
+        "tags",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.data",
+      "name": "ContrastGroup"
+    },
+    "classification_engine.data.ContrastLibrary": {
+      "fields": [
+        "groups",
+        "version"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.data",
+      "name": "ContrastLibrary"
+    },
+    "classification_engine.data.DatasetValidationReport": {
+      "fields": [
+        "expected_input_fields",
+        "group_values_by_split",
+        "input_fingerprints_by_split",
+        "sample_ids_by_split",
+        "splits",
+        "warnings"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.data",
+      "name": "DatasetValidationReport"
+    },
+    "classification_engine.data.InputConflict": {
+      "fields": [
+        "distinct_gold_labels",
+        "group_id",
+        "rule_version",
+        "sample_ids",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.data",
+      "name": "InputConflict"
+    },
+    "classification_engine.data.SplitStatistics": {
+      "fields": [
+        "count",
+        "empty_input_counts",
+        "group_counts",
+        "label_counts",
+        "label_ratios",
+        "language_counts",
+        "length_stats",
+        "split"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.data",
+      "name": "SplitStatistics"
+    },
+    "classification_engine.data._Inspection": {
+      "fields": [
+        "collect",
+        "errors",
+        "unavailable"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.data",
+      "name": "_Inspection"
+    },
+    "classification_engine.diagnostics.CollectionRequest": {
+      "fields": [
+        "action",
+        "evidence",
+        "group_ids",
+        "kind",
+        "metric_scope",
+        "reason",
+        "sample_ids",
+        "suggested_count",
+        "target",
+        "unit"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.diagnostics",
+      "name": "CollectionRequest"
+    },
+    "classification_engine.diagnostics.CollectionRequestKind": {
+      "kind": "enum",
+      "module": "sprint.engine.diagnostics",
+      "name": "CollectionRequestKind",
+      "values": [
+        "BOUNDARY_RECALL",
+        "CONFUSION",
+        "CONTRAST_GAP",
+        "SUPPORT_GAP"
+      ]
+    },
+    "classification_engine.diagnostics.DiagnosticPolicy": {
+      "fields": [
+        "collection_hints",
+        "max_confidence",
+        "max_margin",
+        "min_confusions",
+        "min_contrasts",
+        "min_sources",
+        "min_support",
+        "review_limit",
+        "version"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.diagnostics",
+      "name": "DiagnosticPolicy"
+    },
+    "classification_engine.diagnostics.DiagnosticReport": {
+      "fields": [
+        "collection_requests",
+        "contrast_library_version",
+        "dataset_version",
+        "output_issues",
+        "policy_version",
+        "reference",
+        "review_counts_by_priority",
+        "review_items",
+        "sample_sets",
+        "signal_coverage",
+        "signal_unavailable_reasons",
+        "source_refs",
+        "split",
+        "unavailable_checks"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.diagnostics",
+      "name": "DiagnosticReport"
+    },
+    "classification_engine.diagnostics.EvidenceSource": {
+      "fields": [
+        "family_id",
+        "records",
+        "report",
+        "seen_sample_ids",
+        "source_ref"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.diagnostics",
+      "name": "EvidenceSource"
+    },
+    "classification_engine.diagnostics.OutputIssue": {
+      "fields": [
+        "family_id",
+        "sample_ids",
+        "source_ref",
+        "status"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.diagnostics",
+      "name": "OutputIssue"
+    },
+    "classification_engine.diagnostics.ReviewItem": {
+      "fields": [
+        "alternative_label",
+        "conflict_group_id",
+        "conflict_sample_ids",
+        "gold",
+        "priority",
+        "reasons",
+        "sample_id",
+        "source_votes",
+        "suggested_check",
+        "supporting_family_count",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.diagnostics",
+      "name": "ReviewItem"
+    },
+    "classification_engine.diagnostics.ReviewReason": {
+      "kind": "enum",
+      "module": "sprint.engine.diagnostics",
+      "name": "ReviewReason",
+      "values": [
+        "CONFLICT",
+        "CONSISTENT_DISAGREEMENT",
+        "DISAGREEMENT"
+      ]
+    },
+    "classification_engine.diagnostics.SourceVote": {
+      "fields": [
+        "family_id",
+        "predicted",
+        "seen_in_training",
+        "source_ref",
+        "status"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.diagnostics",
+      "name": "SourceVote"
+    },
+    "classification_engine.events.CandidateValidated": {
+      "fields": [
+        "candidate_id",
+        "evaluated",
+        "iteration",
+        "parent_ids",
+        "total",
+        "validation_mean"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "CandidateValidated"
+    },
+    "classification_engine.events.EvaluationFinished": {
+      "fields": [
+        "candidate_id",
+        "invalid_count",
+        "mean_score",
+        "search_run_id",
+        "total_count",
+        "valid_count"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "EvaluationFinished"
+    },
+    "classification_engine.events.EvaluationProgress": {
+      "fields": [
+        "active_candidate_id",
+        "completed_reports",
+        "completed_rows",
+        "expected_rows",
+        "program_count"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "EvaluationProgress"
+    },
+    "classification_engine.events.IterationFinished": {
+      "fields": [
+        "branch",
+        "candidate_id",
+        "iteration",
+        "metric_calls",
+        "minibatch_new_sum",
+        "minibatch_old_sum",
+        "outcome",
+        "parent_ids",
+        "reason_code"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "IterationFinished"
+    },
+    "classification_engine.events.OptimizationEvent": {
+      "fields": [
+        "elapsed_seconds",
+        "kind",
+        "mode",
+        "payload",
+        "run_id",
+        "schema_version",
+        "seq",
+        "state"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "OptimizationEvent"
+    },
+    "classification_engine.events.OptimizationProgress": {
+      "fields": [
+        "cancel_requested",
+        "elapsed_seconds",
+        "evaluation",
+        "mode",
+        "run_id",
+        "runtime_statistics",
+        "search",
+        "state",
+        "stop_search_requested"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "OptimizationProgress"
+    },
+    "classification_engine.events.PartialResult": {
+      "fields": [
+        "active_candidate_id",
+        "completed_reports",
+        "completed_samples",
+        "expected_samples",
+        "runtime_statistics",
+        "search"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "PartialResult"
+    },
+    "classification_engine.events.SearchProgress": {
+      "fields": [
+        "best_validation_mean",
+        "candidate_count",
+        "iteration",
+        "max_metric_calls",
+        "metric_calls",
+        "stop_reason"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "SearchProgress"
+    },
+    "classification_engine.events.SearchStopped": {
+      "fields": [
+        "candidate_count",
+        "metric_calls",
+        "reason"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "SearchStopped"
+    },
+    "classification_engine.events.StageEvent": {
+      "fields": [
+        "details",
+        "stage"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "StageEvent"
+    },
+    "classification_engine.events.StateChanged": {
+      "fields": [
+        "error_code",
+        "previous"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.events",
+      "name": "StateChanged"
+    },
+    "classification_engine.evidence.SearchEvidence": {
+      "fields": [
+        "candidate_id",
+        "dataset_version",
+        "records",
+        "run_id",
+        "source_ref"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.evidence",
+      "name": "SearchEvidence"
+    },
+    "classification_engine.evidence._AlignedSource": {
+      "fields": [
+        "records_by_id",
+        "report_key",
+        "source",
+        "source_ref"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.evidence",
+      "name": "_AlignedSource"
+    },
+    "classification_engine.feedback.FeedbackContext": {
+      "fields": [
+        "contrast_library",
+        "example",
+        "prediction",
+        "predictor_name",
+        "predictor_trace",
+        "record",
+        "targets",
+        "trace"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.feedback",
+      "name": "FeedbackContext"
+    },
+    "classification_engine.gateway.AttemptRecord": {
+      "fields": [
+        "attempt_id",
+        "attempt_no",
+        "call_id",
+        "candidate_id",
+        "elapsed_seconds",
+        "error_code",
+        "model",
+        "outcome",
+        "phase",
+        "provider_request_id",
+        "request_id",
+        "role",
+        "run_id",
+        "sample_id",
+        "usage"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.gateway",
+      "name": "AttemptRecord"
+    },
+    "classification_engine.gateway.ModelStatistics": {
+      "fields": [
+        "accounting_complete",
+        "attempt_count",
+        "attempt_seconds",
+        "in_flight",
+        "lm_call_count",
+        "outcomes",
+        "queue_seconds",
+        "retry_count",
+        "tokens"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.gateway",
+      "name": "ModelStatistics"
+    },
+    "classification_engine.gateway.TokenCount": {
+      "fields": [
+        "known_sum",
+        "reported_count"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.gateway",
+      "name": "TokenCount"
+    },
+    "classification_engine.metrics.Accuracy": {
+      "fields": [
+        "_target_name",
+        "_target_obj",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "Accuracy"
+    },
+    "classification_engine.metrics.BusinessUtility": {
+      "fields": [],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "BusinessUtility"
+    },
+    "classification_engine.metrics.EvaluationComparison": {
+      "fields": [
+        "baseline",
+        "both_correct",
+        "both_wrong",
+        "candidate",
+        "fixed",
+        "mean_score_delta",
+        "metric_deltas",
+        "regressed"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "EvaluationComparison"
+    },
+    "classification_engine.metrics.EvaluationReport": {
+      "fields": [
+        "candidate_id",
+        "custom_metrics",
+        "dataset_version",
+        "exact_match_accuracy",
+        "invalid_count",
+        "mean_score",
+        "prediction_source",
+        "records",
+        "records_digest",
+        "run_id",
+        "runtime_statistics",
+        "search_run_id",
+        "split",
+        "targets",
+        "total_count",
+        "valid_count",
+        "valid_output_rate"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "EvaluationReport"
+    },
+    "classification_engine.metrics.EvaluationStatistics": {
+      "fields": [
+        "exact_match_accuracy",
+        "invalid_count",
+        "mean_score",
+        "records",
+        "targets",
+        "total_count",
+        "valid_count",
+        "valid_output_rate"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "EvaluationStatistics"
+    },
+    "classification_engine.metrics.F1": {
+      "fields": [
+        "_target_name",
+        "_target_obj",
+        "label",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "F1"
+    },
+    "classification_engine.metrics.LabelMetrics": {
+      "fields": [
+        "f1",
+        "fn",
+        "fp",
+        "precision",
+        "predicted_count",
+        "recall",
+        "support",
+        "tp"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "LabelMetrics"
+    },
+    "classification_engine.metrics.MacroF1": {
+      "fields": [
+        "_target_name",
+        "_target_obj",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "MacroF1"
+    },
+    "classification_engine.metrics.ObjectiveContext": {
+      "fields": [
+        "example",
+        "prediction",
+        "record",
+        "scoring_result"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "ObjectiveContext"
+    },
+    "classification_engine.metrics.Precision": {
+      "fields": [
+        "_target_name",
+        "_target_obj",
+        "label",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "Precision"
+    },
+    "classification_engine.metrics.PredictionBatch": {
+      "fields": [
+        "batch_index",
+        "candidate_id",
+        "dataset_version",
+        "records",
+        "run_id",
+        "search_run_id",
+        "split"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "PredictionBatch"
+    },
+    "classification_engine.metrics.Recall": {
+      "fields": [
+        "_target_name",
+        "_target_obj",
+        "label",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "Recall"
+    },
+    "classification_engine.metrics.TargetMetrics": {
+      "fields": [
+        "accuracy",
+        "confusion_matrix",
+        "invalid_by_gold",
+        "label_metrics",
+        "macro_f1",
+        "mean_score"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "TargetMetrics"
+    },
+    "classification_engine.metrics.ValidOutputRate": {
+      "fields": [],
+      "kind": "dataclass",
+      "module": "sprint.engine.metrics",
+      "name": "ValidOutputRate"
+    },
+    "classification_engine.program.AuxiliaryDiagnostic": {
+      "fields": [
+        "field_name",
+        "predictor_name",
+        "reason"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.program",
+      "name": "AuxiliaryDiagnostic"
+    },
+    "classification_engine.program.ClassificationProgramSpec": {
+      "fields": [
+        "confidence_field",
+        "enable_confidence_output",
+        "enable_rationale_output",
+        "inputs",
+        "instructions",
+        "rationale_field",
+        "rationale_instructions",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.program",
+      "name": "ClassificationProgramSpec"
+    },
+    "classification_engine.program.InputSpec": {
+      "fields": [
+        "description",
+        "dtype",
+        "name"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.program",
+      "name": "InputSpec"
+    },
+    "classification_engine.program.PredictorOutputContract": {
+      "fields": [
+        "input_fields",
+        "label_fields",
+        "optional_confidence_fields",
+        "optional_rationale_fields",
+        "output_fields",
+        "predictor_name",
+        "required_typed_fields"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.program",
+      "name": "PredictorOutputContract"
+    },
+    "classification_engine.quality.DataQualityReport": {
+      "fields": [
+        "dataset_version",
+        "errors",
+        "splits",
+        "unavailable_checks",
+        "warnings"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.quality",
+      "name": "DataQualityReport"
+    },
+    "classification_engine.results.EvaluationResult": {
+      "fields": [
+        "comparisons",
+        "reports"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "EvaluationResult"
+    },
+    "classification_engine.results.OptimizationResult": {
+      "fields": [
+        "evaluation",
+        "runtime_statistics",
+        "search"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "OptimizationResult"
+    },
+    "classification_engine.results.PredictionInput": {
+      "fields": [
+        "prediction",
+        "sample_id",
+        "signals",
+        "status"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "PredictionInput"
+    },
+    "classification_engine.results.PredictionRecord": {
+      "fields": [
+        "call_ids",
+        "candidate_id",
+        "entity_ids",
+        "gold",
+        "predicted",
+        "rationale",
+        "sample_id",
+        "score",
+        "signals",
+        "status",
+        "target_scores"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "PredictionRecord"
+    },
+    "classification_engine.results.PredictionStatus": {
+      "kind": "enum",
+      "module": "sprint.engine.results",
+      "name": "PredictionStatus",
+      "values": [
+        "FORMAT_ERROR",
+        "INVALID_LABEL",
+        "INVALID_OUTPUT",
+        "MISSING_LABEL",
+        "VALID"
+      ]
+    },
+    "classification_engine.results.RuntimeStatistics": {
+      "fields": [
+        "attempts",
+        "reflection_requests",
+        "task_requests"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "RuntimeStatistics"
+    },
+    "classification_engine.results.SearchCandidate": {
+      "fields": [
+        "candidate_id",
+        "discovery_metric_calls",
+        "objective_scores",
+        "parent_ids",
+        "program",
+        "program_id",
+        "validation_sample_scores",
+        "validation_score"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "SearchCandidate"
+    },
+    "classification_engine.results.SearchIterationRecord": {
+      "fields": [
+        "branch",
+        "candidate_id",
+        "iteration",
+        "minibatches",
+        "outcome",
+        "parent_ids"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "SearchIterationRecord"
+    },
+    "classification_engine.results.SearchResult": {
+      "fields": [
+        "baseline_id",
+        "candidates",
+        "iterations",
+        "optimizer_best_id",
+        "run_id",
+        "runtime_statistics",
+        "sample_sets",
+        "seed",
+        "statistics",
+        "validation_dataset_version",
+        "validation_records"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "SearchResult"
+    },
+    "classification_engine.results.TargetSignal": {
+      "fields": [
+        "confidence",
+        "probabilities",
+        "profile_id",
+        "unavailable_reason"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.results",
+      "name": "TargetSignal"
+    },
+    "classification_engine.sample_sets.ReviewDecision": {
+      "fields": [
+        "add_tags",
+        "decided_at",
+        "new_label",
+        "outcome",
+        "reason",
+        "remove_tags",
+        "reviewer",
+        "sample_id",
+        "sample_set_ref",
+        "snapshot_ref",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.sample_sets",
+      "name": "ReviewDecision"
+    },
+    "classification_engine.sample_sets.ReviewOutcome": {
+      "kind": "enum",
+      "module": "sprint.engine.sample_sets",
+      "name": "ReviewOutcome",
+      "values": [
+        "CONFIRM",
+        "INVALID",
+        "IN_REVIEW",
+        "MARK_SUSPECT",
+        "RELABEL"
+      ]
+    },
+    "classification_engine.sample_sets.SampleMembership": {
+      "fields": [
+        "group_ids",
+        "reasons",
+        "sample_id",
+        "tags",
+        "target",
+        "trust"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.sample_sets",
+      "name": "SampleMembership"
+    },
+    "classification_engine.sample_sets.SampleSetPlan": {
+      "fields": [
+        "policy",
+        "reference",
+        "source_refs",
+        "split"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.sample_sets",
+      "name": "SampleSetPlan"
+    },
+    "classification_engine.sample_sets.SampleSetResult": {
+      "fields": [
+        "counts",
+        "coverage",
+        "members",
+        "policy_version",
+        "ref",
+        "snapshot_ref",
+        "source_refs",
+        "split",
+        "unavailable_checks",
+        "unique_samples"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.sample_sets",
+      "name": "SampleSetResult"
+    },
+    "classification_engine.sample_sets.TagEvidence": {
+      "fields": [
+        "details",
+        "observed",
+        "reason_code",
+        "related_group_ids",
+        "related_sample_ids",
+        "rule_version",
+        "source_ref",
+        "tag",
+        "threshold",
+        "timestamp"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.sample_sets",
+      "name": "TagEvidence"
+    },
+    "classification_engine.sample_sets.TrustStatus": {
+      "kind": "enum",
+      "module": "sprint.engine.sample_sets",
+      "name": "TrustStatus",
+      "values": [
+        "INVALID",
+        "IN_REVIEW",
+        "PENDING",
+        "SUSPECT",
+        "TRUSTED"
+      ]
+    },
+    "classification_engine.scoring.AggregationContext": {
+      "fields": [
+        "example",
+        "prediction",
+        "scores"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.scoring",
+      "name": "AggregationContext"
+    },
+    "classification_engine.scoring.ExactMatchScorer": {
+      "fields": [],
+      "kind": "dataclass",
+      "module": "sprint.engine.scoring",
+      "name": "ExactMatchScorer"
+    },
+    "classification_engine.scoring.MatrixScorer": {
+      "fields": [
+        "matrix"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.scoring",
+      "name": "MatrixScorer"
+    },
+    "classification_engine.scoring.PrimaryTargetAggregator": {
+      "fields": [
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.scoring",
+      "name": "PrimaryTargetAggregator"
+    },
+    "classification_engine.scoring.ScoringContext": {
+      "fields": [
+        "example",
+        "gold_label",
+        "predicted_label",
+        "prediction",
+        "target"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.scoring",
+      "name": "ScoringContext"
+    },
+    "classification_engine.scoring.ScoringResult": {
+      "fields": [
+        "error_message",
+        "score",
+        "status",
+        "target_scores"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.scoring",
+      "name": "ScoringResult"
+    },
+    "classification_engine.scoring.WeightedAverageAggregator": {
+      "fields": [
+        "_total_weight",
+        "weights"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.scoring",
+      "name": "WeightedAverageAggregator"
+    },
+    "classification_engine.tasks.DatasetSummary": {
+      "fields": [
+        "group_by",
+        "splits",
+        "test_count",
+        "train_count",
+        "validation_count",
+        "version"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.tasks",
+      "name": "DatasetSummary"
+    },
+    "classification_engine.tasks.Page": {
+      "fields": [
+        "items",
+        "next_cursor",
+        "total_count"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.tasks",
+      "name": "Page"
+    },
+    "classification_engine.tasks.RunRecord": {
+      "fields": [
+        "dataset_version",
+        "diagnostic_ref",
+        "error",
+        "has_sample_sets",
+        "mode",
+        "partial",
+        "phase",
+        "program_id",
+        "request_key",
+        "result_ref",
+        "revision",
+        "run_id",
+        "sample_set_ref",
+        "status",
+        "stop_reason"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.tasks",
+      "name": "RunRecord"
+    },
+    "classification_engine.tasks.SampleSetSummary": {
+      "fields": [
+        "counts",
+        "coverage",
+        "policy_version",
+        "ref",
+        "snapshot_ref",
+        "source_refs",
+        "split",
+        "unavailable_checks",
+        "unique_samples"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.tasks",
+      "name": "SampleSetSummary"
+    }
+  }
+}

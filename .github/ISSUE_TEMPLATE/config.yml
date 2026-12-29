@@ -1,0 +1,17 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 贡献指南与标签规范 (CONTRIBUTING.md)
+    url: https://github.com/yushiguang/Sprint/blob/master/CONTRIBUTING.md
+    about: 查看 7 大模块 ID、原生 Issue Type（Feature/Bug/Task）、标签（tech-debt/rfc/docs/area:*）与 PR 流程。
+  - name: 技术债列表 (tech-debt)
+    url: https://github.com/yushiguang/Sprint/issues?q=is%3Aopen+label%3Atech-debt
+    about: 浏览和认领当前跟踪中的技术债 Issues。
+  - name: 架构注册表与 ADR (architecture/)
+    url: https://github.com/yushiguang/Sprint/tree/master/architecture
+    about: 查看模块边界、硬性不变量 (INV-*)、能力清单与 ADR。
+  - name: OpenSpec 规范与变更 (openspec/)
+    url: https://github.com/yushiguang/Sprint/tree/master/openspec
+    about: 查看基线规范与进行中的变更提案。
+  - name: Sprint 文档站 (Handbook)
+    url: https://yushiguang.github.io/Sprint/
+    about: 查阅使用说明、引擎文档与最佳实践。

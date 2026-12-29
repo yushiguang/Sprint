@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sprint.local/schemas/modules.schema.json",
+  "title": "Sprint Architecture Modules Registry",
+  "description": "Maps 100% of Python modules under packages/engine/src/sprint/engine/ into cohesive logical domains.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "package_root", "modules"],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "package_root": {
+      "type": "string",
+      "minLength": 1
+    },
+    "modules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "description",
+          "layer",
+          "likec4_id",
+          "paths",
+          "public_modules",
+          "allowed_dependencies",
+          "primary_tests"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "layer": {
+            "type": "string",
+            "enum": [
+              "foundation",
+              "domain",
+              "runtime",
+              "workflow",
+              "integration",
+              "entrypoint"
+            ]
+          },
+          "likec4_id": {
+            "type": "string",
+            "pattern": "^sprint_engine\\.[a-z][a-z0-9_]*$"
+          },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^packages/engine/src/sprint/engine/.*\\.py$"
+            }
+          },
+          "public_modules": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^sprint\\.engine(\\.[a-zA-Z][a-zA-Z0-9_]*)*$"
+            }
+          },
+          "allowed_dependencies": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]*$"
+            }
+          },
+          "primary_tests": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^packages/engine/tests/.*\\.py$"
+            }
+          }
+        }
+      }
+    }
+  }
+}
