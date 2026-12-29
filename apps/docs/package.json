@@ -7,7 +7,8 @@
     "likec4:validate": "likec4 validate ../../architecture",
     "likec4:gen": "node scripts/build-likec4.mjs --gen-only",
     "likec4:build": "node scripts/build-likec4.mjs",
-    "build": "npm run likec4:validate && npm run likec4:gen && next build && node scripts/build-likec4.mjs --explorer-only",
+    "llms:build": "node scripts/build-llms.mjs",
+    "build": "npm run likec4:validate && npm run likec4:gen && next build && node scripts/build-likec4.mjs --explorer-only && npm run llms:build",
     "typecheck": "next typegen && tsc --noEmit",
     "check": "node scripts/check-export.mjs"
   },
@@ -34,7 +35,8 @@
     "parse5": "^8.1.1",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.5",
-    "typescript": "^7.1.2"
+    "typescript": "^7.1.2",
+    "yaml": "2.9.1"
   },
   "overrides": {
     "katex": "$katex"

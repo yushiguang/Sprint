@@ -37,11 +37,21 @@ assert(pages.get(explorerPath)?.has('likec4-root'), `Missing LikeC4 mount node: 
 assert(existsSync(webcomponentFile), `Missing LikeC4 webcomponent bundle: ${webcomponentFile}`);
 assert(readFileSync(webcomponentFile).byteLength > 0, `Empty LikeC4 webcomponent bundle: ${webcomponentFile}`);
 
+// Verify static LLM index files exist and are non-empty.
+for (const llmsFile of ['out/llms.txt', 'out/llms-full.txt']) {
+  assert(existsSync(llmsFile), `Missing LLM index file: ${llmsFile}`);
+  assert(readFileSync(llmsFile, 'utf8').trim().length > 0, `Empty LLM index file: ${llmsFile}`);
+}
+
 const index = JSON.parse(readFileSync('out/search.json', 'utf8'));
 for (const section of index) links.push({ page: 'search.json', url: base + section.url });
 const articles = globSync('**/*.mdx', { cwd: 'content/docs' });
 const home = `${base}/`;
 const homeLinks = new Set(links.filter((l) => l.page === home && l.tag === 'a').map((l) => l.url));
+// Fumadocs renders nested folders beyond defaultOpenLevel collapsed on /, so also collect
+// sidebar links from an active page inside the frozen archive folder.
+const archiveEntry = `${base}/docs/archive/engine-v0-design/architecture/`;
+const archiveLinks = new Set(links.filter((l) => l.page === archiveEntry && l.tag === 'a').map((l) => l.url));
 for (const path of [home, `${base}/docs/`]) {
   assert(pages.get(path)?.has('nd-page-panel'), `Missing Spacious introduction: ${path}`);
   assert(pages.get(path).has('nd-page'), `Missing article: ${path}`);
@@ -51,9 +61,14 @@ for (const section of index.filter((s) => s.url.startsWith('/docs/#'))) {
 }
 for (const article of articles) {
   const url = `/docs/${article.replace(/(^|\/)index\.mdx$/, '$1').replace(/\.mdx$/, '/')}`;
+  const fullUrl = article === 'index.mdx' ? home : base + url;
   assert(pages.has(base + url), `Not exported: ${article}`);
   assert(index.some((s) => s.url === url), `Not searchable: ${article}`);
-  assert(homeLinks.has(article === 'index.mdx' ? home : base + url), `Not in navigation: ${article}`);
+  const isArchivedChild = article.startsWith('archive/engine-v0-design/');
+  assert(
+    isArchivedChild ? archiveLinks.has(fullUrl) : homeLinks.has(fullUrl),
+    `Not in navigation: ${article}`,
+  );
 }
 
 for (const { page, url, tag, rel } of links) {

@@ -1,0 +1,172 @@
+---
+title: 11.4　工作流、并发与发布验收
+description: 验证任务上下文隔离、失败路径和安装后的最小工作流，明确哪些结论必须由真实业务环境给出。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+两个 Worker 同时处理相同的书评，模型别名也相同。任务一输出 A，任务二输出 B。即使两个最终报告的准确率恰好相同，只要请求、用量或取消信号串到另一个执行，就不能发布。工作流测试要检查调用过程和交付结果两端。
+
+## 先固定一份最小业务用例
+
+沿用[一次反思、两份候选](/docs/archive/engine-v0-design/models)的合成任务。给 `test` 增加三条与搜索隔离的书评，真值依次为 A、B、C。原版回答 A、A、C，新版回答 A、B、C。使用单目标、默认精确匹配、单预测器、单线程、无重试和无缓存。每条预测只发一次请求。
+
+| 公共调用 | 任务模型 | 反思模型 | 交付断言 |
+| --- | ---: | ---: | --- |
+| `search` | 4 | 1 | 种子与候选 1，父代为 0，测试集的合成标记从未进入请求 |
+| `evaluate` 单独评价恢复后的候选 1 | 3 | 0 | 新执行 ID、保留来源，准确率 1，三行唯一明细 |
+| `evaluate_predictions` [回放](/docs/archive/engine-v0-design/replay)原版的三条测试预测 | 0 | 0 | 准确率 `2/3`，与原版测试报告一致，来源为 `replay` |
+| `run` 从头执行 | 10 | 1 | 一次搜索、两份报告、六行明细、一份原版比较；原版不重复评价 |
+
+各行是**相互独立的测试**，每次都重置脚本后端。`run` 的十次任务请求是四次搜索加六次测试。原版准确率 `2/3`，A 类精确率 `1/2`；新版均为 1。逐题比较应为两条都对、一条修复、零退化、零条都错。费用归属按角色、阶段和候选分别核对，不能只检查总数。
+
+另用独立的合成开发快照测试 `diagnose_dataset`，不复用上表测试集。构造同输入异标、同族重复预测、两个来源一致反对金标、单次无效输出和缺一组边界对照。核对[复核顺序与补样单位](/docs/archive/engine-v0-design/diagnostics)，禁用所有模型调用，检查原快照未变。再传入 `test` 分区确认拒绝。用 `compare_reports` 复核分开评价及中断后补评，要求与同条件 `run` 的四格计数、目标指标差和均分差一致。
+
+### 只带存储与主键重开任务
+
+从安装后的包运行三个独立进程。禁止共享内存、全局注册表和上个进程返回的对象。对内存协议替身做单元测试，再用持久化适配器做以下[任务验收](/docs/archive/engine-v0-design/task-storage)：
+
+1. 进程 A 创建任务，登记历史回放、一次成功搜索和一次评价中断。确认同一候选号在不同搜索下能区分，失败执行只有已确认的部分结果。保存预期值用于测试断言，不作为后续恢复输入。
+2. 进程 B 只注入已授权的 `storage`，只传 `task_id`。禁用模型和自定义代码加载，核对数据版本、程序、执行顺序、结果、诊断及明细。记录存储访问，验证列历史不读全部样本。并发写入后旧视图翻页不变，重新加载可见新版本。
+3. 进程 C 先在缺少必要工厂时尝试执行，要求零模型请求。补齐依赖后按稳定程序 ID 开新一轮。重复投递同一执行、并发争抢修订号、提交确认丢失均不能重复计费。分别注入跨任务引用、旧租约、损坏对象、未知格式和撤销权限，确认拒绝读取或提交，不以空结果代替。
+
+### 样本集从写入到下一轮
+
+通过任务视图对不同 `TaskStorage` 实现运行同一组[样本集契约测试](/docs/archive/engine-v0-design/sample-sets)：
+
+1. 同一条记录同时命中疑似错标与低间隔，另一条答对但间隔低。核对并集、交集、跨页去重、分目标计数和截断前全量召回。只有 `confidence`、Top-K 缺类和多 Token 标签时不能伪造间隔。
+2. 分别验证未请求、检查不可用、零命中。混入测试实体、错版本和未授权游标都必须拒绝。模拟发布确认丢失、同键异内容和写入期间取消，核对无半成品可见，失败时零模型请求。
+3. 从最终结果引用恢复快照、集合和历史候选。保留低间隔可信样本，隔离任一必需目标未决的行和残缺对照组。裁决后新旧版本分别可读，新执行重新全验且不继承旧前沿。
+
+为任务输入、人工真值之外的私有元数据、测试集和诊断字段放置不同的合成标记，在每条允许或禁止的通路分别断言。比如 `test` 标记应出现在对应的独立评价请求里，却不能在搜索与反思请求里出现。只断言“没有泄漏”而不确认请求真的执行，会让一个完全没发请求的错误实现通过。
+
+## 离线实验：核对这笔调用账
+
+下面先用官方 `compile` 搜索，再直接执行候选，作为未来 `run` 测试的参照。只在合成环境打开 `DummyLM` 的请求历史。业务输入与测试标记确实进入了相应请求，`metadata` 里的标记则不应出现。
+
+```python
+import dspy
+from dspy.utils import DummyLM
+
+def row(review, label, synopsis=""):
+    return dspy.Example(review=review, synopsis=synopsis, label=label,
+                        metadata={"note": "PRIVATE_NOTE"}).with_inputs(
+        "review", "synopsis"
+    )
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    return dspy.Prediction(score=float(gold.label == pred.label),
+                           feedback=f"Expected {gold.label}")
+
+test = [row("TEST_1 《霜林》情节紧凑。", "A"),
+        row("TEST_2 这本值得读。", "B", "只介绍《渡口》。"),
+        row("TEST_3 那本更好。", "C")]
+task = DummyLM([{"label": p} for p in "AACA" + "AAC" + "ABC"])
+edit = DummyLM([{"new_instruction": "先判断原文是否自足。"}])
+optimizer = dspy.GEPA(
+    metric=metric, track_stats=True, use_merge=False, num_threads=1,
+    max_metric_calls=4, reflection_minibatch_size=1, reflection_lm=edit,
+    gepa_kwargs={"cache_evaluation": False},
+)
+with dspy.context(lm=task, adapter=dspy.JSONAdapter(), disable_history=False):
+    best = optimizer.compile(
+        student=dspy.Predict("review, synopsis -> label"),
+        trainset=[row("还是前一本好。", "C")],
+        valset=[row("《山路》的插图好。", "A")],
+    )
+    candidates = best.detailed_results.candidates
+    assert len(candidates) == 2 and (len(task.history), len(edit.history)) == (4, 1)
+    predictions = ["".join(p(**x.inputs()).label for x in test) for p in candidates]
+
+assert predictions == ["AAC", "ABC"]
+assert (len(task.history), len(edit.history)) == (10, 1)
+messages = [str(call["messages"]) for call in task.history + edit.history]
+assert all("PRIVATE_NOTE" not in msg for msg in messages)
+assert all("TEST_" not in msg for msg in messages[:4] + messages[10:])
+instructions = [p.signature.instructions for p in candidates]
+assert instructions[0] != instructions[1]
+for index, msg in enumerate(messages[4:10]):
+    assert f"TEST_{index % 3 + 1}" in msg
+    assert instructions[index // 3] in msg
+```
+
+这些回答由脚本按顺序提供，不证明模型质量。最后一条断言检查实际发出的指令，防止同一个程序执行两遍也通过测试。接入实际引擎后还应按样本 ID 检查六条明细与两份正式报告。
+
+## 离线实验：强制两个调用同时处于模型上下文中
+
+下面验证 DSPy 3.5.1 在两个宿主线程中显式进入 `dspy.context` 的行为。用屏障确定两边都已绑定，并在两次预测结束前保持上下文重叠。不使用固定睡眠猜测线程调度。第二个线程随后抛出合成异常，检查两边都恢复原设置。
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+import dspy
+from dspy.utils import DummyLM
+
+gate = Barrier(2, timeout=5)
+parent_lm = dspy.settings.lm
+
+class ProbeFailure(Exception):
+    pass
+
+def run(run_id, answer, fail):
+    previous = dspy.settings.lm
+    lm = DummyLM([{"label": answer}])
+    program = dspy.Predict("review -> label")
+    try:
+        with dspy.context(lm=lm, adapter=dspy.JSONAdapter(), disable_history=True):
+            gate.wait()
+            label = program(review="《山路》很好读。").label
+            gate.wait()
+            assert dspy.settings.lm is lm
+            if fail:
+                raise ProbeFailure()
+    except ProbeFailure:
+        outcome = "interrupted"
+    else:
+        outcome = "returned"
+    assert dspy.settings.lm is previous
+    return run_id, label, outcome
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    first = pool.submit(run, "r1", "A", False)
+    second = pool.submit(run, "r2", "B", True)
+    assert first.result(timeout=15) == ("r1", "A", "returned")
+    assert second.result(timeout=15) == ("r2", "B", "interrupted")
+assert dspy.settings.lm is parent_lm
+```
+
+这证明了显式绑定和退出的行为，不证明任意子线程会继承配置，也不证明共享的网关客户端线程安全。实现时还要让两个执行共用一个模型模板和事件接收器，核对各自的 `run_id`、明细与费用；取消其中一个，另一个必须能独立完成。并发后端按执行、角色和输入选择合成回答，不能让多个线程竞争同一个按顺序消费的答案列表。
+
+## 用故障决定测试断言
+
+| 注入位置 | 预期行为 | 不应发生 |
+| --- | --- | --- |
+| 启动前提供重叠实体、缺真值或冲突配置 | 校验失败，模型请求数为零 | 空验证集回退训练集 |
+| 预测器抛错、业务评分函数抛错 | [运行级错误](/docs/archive/engine-v0-design/failures)可追溯，不封存不可信搜索 | 用框架填充的零分报成功 |
+| 轮中请求结束搜索，或评价中取消 | 核对停止检查点、唯一终态和[部分结果](/docs/archive/engine-v0-design/cancellation) | 结束搜索被当成取消，或取消后再报成功 |
+| 进度接收端抛错、丢失最终通知 | 返回值或异常仍可确定真实结果 | 重跑模型以修复日志 |
+| 必需批次写入后丢确认、持续不可用 | 前者重送同一批；后者 `DELIVERY`，不交付该程序的完整报告 | 重复记行或补零 |
+| 旧 Worker 迟到、同键不同内容 | [业务提交](/docs/archive/engine-v0-design/result-delivery)拒绝覆盖，费用保留原归属 | 旧执行改写新任务 |
+
+对各分支同时检查正向证据和禁止的副作用。用受控时钟检查节流，用事件或屏障触发取消与提交冲突，用有界超时发现死锁。多次重跑偶尔通过不能替代能够稳定复现的同步条件。
+
+## 从源码测试到安装验收
+
+以下是未来 Python 包的验收顺序。本仓库目前构建的是文档站，站点检查通过不等于下面这些流水线已建成。
+
+1. **每次变更**：在锁定环境检查类型、公共导入、单元、[上游契约](/docs/archive/engine-v0-design/contract-tests)和离线工作流。禁用外部模型访问，不注入真实网关凭据，测试失败只保留脱敏诊断与合成样本。
+2. **构建制品**：从干净源码构建源码包和 wheel，再从源码包独立构建 wheel。检查元数据、`py.typed`、模块和资源是否齐全，不打包测试原文、模型历史、本地缓存或密钥。记录输入版本与待验制品的对应关系。
+3. **安装验证**：分别在空环境安装两条构建路径得到的 wheel，按受支持组合解析依赖并运行 `python -m pip check`。切换到源码树之外，用 `python -I` 执行只引用公共接口的脚本，核对导入位置，跑通上表四个用例以及诊断、报告比较和跨进程恢复。禁止用可编辑安装替代此测试。
+4. **接入验收**：只在已获授权的业务测试环境中，用同一个待发布制品验证真实网关、存储、并发与限额。没有这些条件时将对应项列为未验证，不能拿模拟结果代签。
+
+### 哪些必须在业务环境验证
+
+| 边界 | 离线可以确认 | 真实接入必须另验 |
+| --- | --- | --- |
+| 模型 | 请求结构、字段、角色和预设响应解析 | 路由与实际模型版本、图片和结构化输出支持、上下文上限、真实分类效果 |
+| 网关 | 合成的超时与重试分支、重复尝试去重 | 配额排队、断连后的实际计费、限流、取消能力与供应商用量对账 |
+| 存储 | 批次键、冲突判断、旧消息不回退进度 | 并发事务、断电恢复、租约失效、缓存过期、访问权限和留存 |
+
+最后保留验证组合、制品标识、测试输入版本、失败项与未验项。发布决策针对**这个包能否按契约运行**；某个教师是否达到业务精确率、召回率和成本目标，仍由[独立报告与业务准出](/docs/archive/engine-v0-design/selection)决定。

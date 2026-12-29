@@ -1,0 +1,32 @@
+---
+title: 能力状态与路线图
+description: "由 Layered SSOT 自动投影的 CAP-001..CAP-012 能力状态矩阵及 Issues #15–#18 演进规划。"
+---
+
+本页直接从 `architecture/registry/capabilities.yaml` 投影 `sprint-engine` 的全部能力台账，避免文档承诺超出当前已交付范围。
+
+## 状态图例
+
+| 状态 | 含义 | 使用建议 |
+| --- | --- | --- |
+| `shipped` | 已在代码库实现并通过离线单元测试、契约测试或打包验证 | 可用于离线联调与 Pilot 准备 |
+| `pilot-pending` | 离线能力已就绪，但真实模型网关、计费、事务或生产数据验收尚未完成 | 不能直接视为上线批准 |
+| `experimental` | 路线图中的证据驱动实验方向，非 V0.1 默认开关 | 须通过对照实验证实收益 |
+| `proposal` | 尚处规划或 RFC 讨论阶段，尚未实现 | 仅用于设计对齐与排期 |
+
+## 能力矩阵（SSOT 自动投影）
+
+支持按状态与所属领域筛选：
+
+<CapabilitiesMatrix />
+
+## 演进路线图与 GitHub Issues
+
+| 阶段 | Issue | 范围与核心原则 |
+| --- | --- | --- |
+| **V0.1 Pilot** | [Issue `#15`](https://github.com/yushiguang/Sprint/issues/15) | 真实业务试验与上线前验收：网关硬限额、计费对账、取消响应、存储事务、对照组复核、候选退化与多预测器合并验证。历史设计背景见[试点方案档案](/docs/archive/engine-v0-design/pilot/)。 |
+| **Phase 2** | [Issue `#16`](https://github.com/yushiguang/Sprint/issues/16) | 基于实验证据增强优化策略：难例采样、多提案、替代优化器后端与局部改写、反思过滤迭代。 |
+| **Phase 3 (RFC)** | [Issue `#17`](https://github.com/yushiguang/Sprint/issues/17) | 无标签批量标注与 SFT 伪标签生产（拟议 `BatchLabeler`）：必须独立于 `DatasetEvaluator`，**不**给评价器增加无标签模式。历史讨论见[生产扩展档案](/docs/archive/engine-v0-design/production/)。 |
+| **Phase 3** | [Issue `#18`](https://github.com/yushiguang/Sprint/issues/18) | 多标签分类、复杂多步程序与客户端 Agent 辅助配置：须先确立多标签集合合法性、损失与指标契约。 |
+
+结构重构与技术债（循环依赖 `#11`、超千行文件拆分 `#12`、PEP 420 多包拆分 RFC `#14`）见 [七大领域与模块边界](/docs/engine/domains/)。

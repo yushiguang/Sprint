@@ -1,0 +1,84 @@
+---
+title: 8.3　并发、速率与费用上限
+description: 用短分类请求和长反思请求共用配额的例子，说明谁负责排队、原子预留、结算与取消。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+把 `num_threads` 设成 4，只能约束一部分[样本并发](/docs/archive/engine-v0-design/execution)。假设每次请求平均 0.2 秒，4 个线程持续工作每分钟就可能完成约 1,200 次请求。另一个 Worker 也设 4，两个任务就可能把同一份供应商配额用两遍。
+
+## 把限制放在真实发送之前
+
+包负责控制单任务的样本并发和独立评价批次，暴露进度与用量。**业务网关负责每次真实尝试的准入**，包括反思、重试、诊断，以及来自其他 Worker 的竞争请求。不在 `GEPAConfig` 中再增加 `qps`、`tpm`、账号列表或金额预算。
+
+| 限制 | 约束的量 | 释放或恢复条件 |
+| --- | --- | --- |
+| 并发槽位 | 现在有多少本地发送在途 | 本次传输结束后释放；若约束远端并发，超时后还需确认远端状态 |
+| QPS / RPM | 单位时间内发出多少请求 | 按供应商约定的窗口或补充速率恢复，完成一次请求不等于退回次数 |
+| TPM | 单位时间内计入配额的 Token | 按供应商的输入、输出、预扣或合并口径扣减；不能默认按账单总量退差 |
+| 硬费用上限 | 该业务预算还能承担多少费用 | 发送前预留可证明的上界，确定结算后释放差额 |
+
+配额键由实际限制决定，例如供应商组织、区域和模型组。同一模型的任务与反思可能共享池；不同模型也可能共用组织上限。不要以 `run_id` 或角色为每个任务重新创建完整配额。多进程下需要共同的准入点，单进程 `Semaphore` 只能保护本机。
+
+### 为什么反思不能只分一个请求名额
+
+假设一个滚动分钟允许 60 次请求、60,000 个配额 Token，每个分类请求按 800 预扣，反思按 12,000 预扣。已经发出 50 次分类后还剩 10 个请求名额、20,000 个 Token。再来两次反思，第一条可以发，第二条即使有空闲线程和 9 个请求名额也必须等。这里的预扣数字仅用于演算，不代表真实供应商算法。
+
+网关可以按任务公平排队，为长请求设置等待上限，防止不断插入的小请求占满余额。如果单条反思本身就超过整个窗口容量，应直接报不可满足，不无限排队，也不私自删掉[反思材料](/docs/archive/engine-v0-design/reflection)。
+
+## 一次尝试的顺序
+
+1. 按实际路由和最终 `Request` 估算速率消耗，计算硬预算所需上界。包含指令、示例、媒体、允许输出、推理和可能的缓存写入费用；不能把尚未命中的折扣当成保证。对不可证明上界的路由，不承诺硬预算。
+2. 在同一个准入决策里校验取消、截止时间、并发槽位、所有速率池和剩余费用。不能先占着发送线程等几分钟再申请 Token。若资源分属不同系统，需有幂等的预留、回滚与失联核对机制。
+3. 分配[尝试标识](/docs/archive/engine-v0-design/usage)，在发送前复查。能确认未发送才可撤销预留。已发出就登记尝试；返回、失败或超时均要收尾。网关等待期间收到整次取消，停止等待；仅请求结束搜索不能截断 GEPA 正在完成的一轮。
+4. 正常返回后，按可信的结算数据更新费用；用量未知的超时保留相应预留，不能因为本地连接已断就退回。每次[重试](/docs/archive/engine-v0-design/retries)重新准入，不持有并发槽位退避。
+
+## 离线实验：两个 Worker 同时读到余额 100
+
+每个请求的费用上界为 70。若只检查已结算费用，两个都能通过，最坏会花 140。以下用整数最小计费单位和单进程锁演示不变量；不实现分布式限流，也不依赖哪个线程先抢到锁。
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
+
+lock, start = Lock(), Barrier(2)
+limit, spent, held = 100, 0, {}
+
+def reserve(key, bound):
+    with lock:
+        if key in held or bound <= 0 or spent + sum(held.values()) + bound > limit:
+            return False
+        held[key] = bound
+        return True
+
+def settle(key, actual):
+    global spent
+    with lock:
+        if not 0 <= actual <= held[key]:
+            raise ValueError("invalid bound")
+        held.pop(key)
+        spent += actual
+
+def send(key):
+    start.wait(timeout=5)
+    return reserve(key, 70)
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    admitted = list(pool.map(send, ["task-1", "reflection-1"]))
+assert sum(admitted) == 1
+winner = next(iter(held))
+assert not reserve("retry-1", 40)  # 尚未结算，不能假定免费
+settle(winner, 45)
+assert reserve("task-2", 55)
+assert spent + sum(held.values()) == limit
+```
+
+生产账本还要保存已结算 ID，防止同一尝试重复预留或结算。如果实际金额突破了上界，说明上界假设失效：保留真实费用，暂停该路由的新准入并告警，不能靠截断账单补救。
+
+## 达到上限之后
+
+[搜索停止函数](/docs/archive/engine-v0-design/budget)可根据已知消耗主动收尾，适合软预算。硬额度在发送前已不足且无法等待释放时，网关明确拒绝；若因此缺了本轮预测，按模型执行失败处理，不把它解释成正常的 `SEARCH_STOPPED` 或分类零分。若是已登记的任务取消导致退出，则走[取消路径](/docs/archive/engine-v0-design/cancellation)。
+
+`run` 的独立评价会继续使用配额。希望先确定候选数再批准评价费用的业务，应先 `search`，以候选数与测试集大小评估下一阶段，再单独安排评价。不要让一个只看搜索快照的停止函数承担全程费用保证。

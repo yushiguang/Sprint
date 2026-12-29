@@ -9,7 +9,7 @@ For GitHub Issues (native types `Feature` / `Bug` / `Task`, labels `tech-debt` /
 | Path | Purpose | Sub-guide |
 | --- | --- | --- |
 | `packages/engine/` | Standalone Python 3.12 package `sprint-engine` (`sprint.engine`, DSPy 3.5.1 + GEPA 0.1.4) | [`packages/engine/AGENTS.md`](packages/engine/AGENTS.md) |
-| `apps/docs/` | Fumadocs static handbook + interactive LikeC4 `/architecture/` explorer & `<LikeC4Embed>` MDX views (`content/docs/engine/` is historical, Issue #13) | [`apps/docs/AGENTS.md`](apps/docs/AGENTS.md) |
+| `apps/docs/` | Fumadocs Living Engine Docs (`content/docs/engine/`), LikeC4 `/architecture/` explorer, `llms.txt` / `llms-full.txt`, and frozen archive (`content/docs/archive/engine-v0-design/`) | [`apps/docs/AGENTS.md`](apps/docs/AGENTS.md) |
 | `architecture/` | Layered SSOT registry, schemas, LikeC4 C4 model (`model/*.c4`), ADRs, MCP config, and generated views | [`architecture/AGENTS.md`](architecture/AGENTS.md) |
 | `tools/harness/` | Deterministic validator (incl. Code↔Registry↔LikeC4 guard), generator, wire-ID guard, and API-snapshot CLI | [`tools/harness/cli.py`](tools/harness/cli.py) |
 | `openspec/` | OpenSpec 2.x baseline domain specs and active change proposals | [`openspec/README.md`](openspec/README.md) |
@@ -24,7 +24,7 @@ For GitHub Issues (native types `Feature` / `Bug` / `Task`, labels `tech-debt` /
 5. **Tech Debt & Roadmap TODOs**: GitHub Issues (`gh issue list --label tech-debt`, Issues #11–#18).
 6. **Code & Tests**: `packages/engine/src/sprint/engine/` and `packages/engine/tests/`.
 
-> Historical docs under `apps/docs/content/docs/engine/` are **not** current API truth (Issue #13). Interactive architecture views live at `/docs/architecture/` and `/architecture/` (built from `architecture/model/*.c4`).
+> `apps/docs/content/docs/engine/` is the SSOT-driven Living Engine Docs (projected from `architecture/generated/*.json` + LikeC4; also exported as `/llms.txt` and `/llms-full.txt`). Frozen read-only historical essays live under `apps/docs/content/docs/archive/engine-v0-design/` — never edit them or cite them as current API truth.
 
 ## Engine Module IDs (7 Domains, 32 Files)
 

@@ -1,0 +1,66 @@
+---
+title: 多 Agent 协同与 OpenSpec 研发流
+description: Layered SSOT 架构、人类/Agent 双视图、Issue↔OpenSpec 联动与 4 个跨工具技能。
+---
+
+Sprint 采用**分层单一权威源（Layered SSOT）**与**人类 / Agent 双视图**，确保开发者与不同 Coding Agent（Antigravity、Cursor、Claude Code、Codex、Copilot、Gemini CLI）围绕同一份真值源协作，彻底消除“文档与代码两张皮”。
+
+## 分层单一权威源（Layered SSOT）
+
+| 层级 | 权威路径 | 职责 |
+| --- | --- | --- |
+| **1. 架构与不变量注册表** | `architecture/registry/{modules,invariants,capabilities}.yaml` | 声明 7 个领域边界、`INV-001`..`INV-015` 硬不变量与 `CAP-001`..`CAP-012` 能力台账（受 Draft 2020-12 JSON Schema 校验） |
+| **2. 交互式架构模型** | `architecture/model/*.c4` | LikeC4 Architecture-as-Code，描述 L1/L2/L3 结构与 3 个动态流程（由 `likec4_guard.py` 强制与代码/注册表对齐） |
+| **3. 确定性生成视图** | `architecture/generated/{agent-index,api-snapshot,wire-types-v1}.json` | 由 `tools/harness/cli.py generate` 生成，**严禁手工编辑** |
+| **4. 行为变更规格** | `openspec/specs/` 与 `openspec/changes/` | OpenSpec 2.x 基线规格与每次变更的增量提案、设计与验收任务 |
+| **5. 路线图与技术债** | GitHub Issues（`#11`–`#18`） | 使用原生 Issue Type（`Feature` / `Bug` / `Task`）与标签（`tech-debt`、`rfc`、`docs`、`area:*`）统一追踪 |
+| **6. 代码与测试** | `packages/engine/src/` 与 `packages/engine/tests/` | 唯一可执行实现与不变量验证证据 |
+
+详见 ADR：`architecture/adr/0001-layered-ssot-and-agent-harness.md`。
+
+## 人类视图与 Agent 视图（双视图）
+
+| 面向受众 | 交付载体 | 获取内容 |
+| --- | --- | --- |
+| **人类开发者** | Fumadocs 活文档（`/docs/engine/`） | 构建期自动投影 SSOT JSON 的模块、能力、不变量、API 与 v1 线协议视图 |
+| **人类开发者** | 交互式 LikeC4 浏览器（`/docs/architecture/` 与 `/architecture/`） | 可缩放、钻取与切换流程图/时序图的实时架构视图 |
+| **人类开发者** | 方法论手册 & 冻结历史档案 | 四本分类系统工程手册及只读历史档案（`/docs/archive/engine-v0-design/architecture/`） |
+| **AI Coding Agent** | `AGENTS.md` 及子包 `AGENTS.md` | 统一跨工具规则（禁止创建重复的 `CLAUDE.md` 或 `.cursor/` / `.claude/` 目录） |
+| **AI Coding Agent** | `architecture/generated/agent-index.json` | 改代码前必读的影响路由索引（32 个文件 → 模块、层级、`likec4_id`、适用 `INV-*`、验证测试、导出符号） |
+| **AI Coding Agent** | `@likec4/mcp`（`architecture/mcp-likec4.example.json`） | 本地 stdio MCP 服务，直接检索组件关系、依赖方向与视图定义 |
+| **外部 LLM / RAG** | `/llms.txt` 与 `/llms-full.txt` | 静态构建时仅由**活文档与 SSOT 摘要**生成，排除 45 篇冻结历史设计稿，防止过期事实污染上下文 |
+
+### 为本地 Agent 启用 `@likec4/mcp`
+
+将仓库模板 `architecture/mcp-likec4.example.json` 合入所用工具的本地 MCP 配置（工作目录保持在仓库根目录）：
+
+```json
+{
+  "mcpServers": {
+    "likec4": {
+      "command": "npx",
+      "args": ["-y", "@likec4/mcp", "architecture"]
+    }
+  }
+}
+```
+
+## GitHub Issue ↔ OpenSpec 2.x 联动流程
+
+1. **认领或新建 Issue**：选定原生 Type（`Feature` / `Bug` / `Task`）、领域标签（`area:*`）与验收标准，获取编号 `#<N>`。
+2. **创建 OpenSpec 变更**：在 `openspec/changes/issue-<N>-<slug>/` 下编写 `proposal.md`（注明 `Refs #<N>`）、增量 `specs/<domain>/spec.md`、`design.md` 与 `tasks.md`。
+3. **域内实现与审计**：严格按模块边界执行任务，补齐 `INV-*` 测试，并由独立干净上下文执行对抗式审计。
+4. **同步视图与闭环 PR**：架构变动时更新注册表与 LikeC4 模型并重新生成 `architecture/generated/`；PR 正文关联 OpenSpec 路径并使用 `Closes #<N>` 关闭 Issue。
+
+> 不要在仓内执行 `openspec init --tools <ide>`，以免生成重复的 IDE 专属目录。跨工具技能统一保存在 `.agents/skills/`。
+
+## 4 个跨工具工作流技能（`.agents/skills/`）
+
+| 技能名称 | 阶段 | 核心职责 |
+| --- | --- | --- |
+| `sprint-planner` | 1. 探索与提案 | 读取 `agent-index.json`、`openspec/specs/`、`invariants.yaml` 与 LikeC4 视图，编写含影响面与 `INV-*` 清单的 OpenSpec 提案 |
+| `sprint-implementer` | 2. 域内实现 | 严格在声明的模块边界内执行 `tasks.md`，新增/更新测试并运行引擎与 Harness 本地检查 |
+| `sprint-auditor` | 3. 独立审计 | 在干净上下文下对照 OpenSpec 增量、`INV-*`、Griffe API 差异与 `import-linter` 做只读对抗式审查（不修改生产代码） |
+| `sprint-view-sync` | 4. 同步与验证 | 更新注册表与 `.c4` 模型，运行 `cli.py generate` / `check` 与 `likec4:validate`，归档已完成的 OpenSpec 变更并同步活文档 |
+
+每次合并至 `master` 且涉及 `architecture/generated/**`、`architecture/registry/**`、`architecture/model/**` 或 `apps/docs/**` 时，GitHub Pages 工作流会自动重建并发布最新活文档、LikeC4 浏览器与 `llms.txt`。

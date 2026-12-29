@@ -1,0 +1,170 @@
+---
+title: 11.5　子代评分、反思失败与中断探针
+description: 用脚本回答复现分母丢失、零分胜场、提案重调和取消信号丢失，分别检查上游行为与首版保护。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+[种子测试](/docs/archive/engine-v0-design/contract-tests)通过，不能推断之后的候选也安全。DSPy 3.5.1 与 GEPA 0.1.4 的种子全验用 `capture_traces=False`；普通变异子代的批量全验调用 `DspyAdapter.batch_evaluate`，默认 `capture_traces=True`。这条路径可能在模块外把失败变成 `FailedPrediction`，跳过业务 Metric。全验结果的下标仍然齐全。
+
+## 离线实验：固定回答，只改变处理边界
+
+以下整段用 Python 3.12 和[锁定版本](/docs/archive/engine-v0-design/dependencies)运行。前两次回答是种子全验，之后是训练小批的父子回答，最后两次是子代全验。训练题真值为 B，父答 A、子答 B，确保真的进入子代全验。部分用例故意触发上游日志。没有真实网关或业务数据。
+
+```python
+from typing import Literal, NamedTuple
+import dspy
+from dspy.teleprompt.gepa import InstructionProposer
+from dspy.utils import DummyLM
+from dspy.utils.exceptions import AdapterParseError
+from gepa.gepa_utils import remove_dominated_programs
+
+class Classify(dspy.Signature):
+    text: str = dspy.InputField()
+    label: Literal["A", "B"] = dspy.OutputField()
+
+class Review(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.p = dspy.Predict(Classify)
+
+    def forward(self, text):
+        return self.p(text=text)
+
+class Invalid(NamedTuple):
+    status: str
+
+class TaskAdapter(dspy.JSONAdapter):
+    # 仅示范单个必需枚举的非空回答。提案解析不能使用样本失败策略。
+    def parse(self, signature, completion):
+        if signature.output_fields.keys() != {"label"}:
+            return super().parse(signature, completion)
+        try:
+            fields = super().parse(signature, completion)
+        except AdapterParseError as error:
+            fields = error.parsed_result
+        if not isinstance(fields, dict):
+            status = "FORMAT_ERROR"
+        elif fields.get("label") is None:
+            status = "MISSING_LABEL"
+        elif fields["label"] not in ("A", "B"):
+            status = "INVALID_LABEL"
+        else:
+            return fields
+        return dict(label=Invalid(status))
+
+    def __call__(self, lm, lm_kwargs, signature, demos, inputs):
+        rows = super().__call__(lm, lm_kwargs, signature, demos, inputs)
+        if signature.output_fields.keys() == {"label"}:
+            for row in rows:
+                value = row["label"]
+                if isinstance(value, Invalid):
+                    row.update(label=None, output_status=value.status)
+                else:
+                    row["output_status"] = "VALID"
+        return rows
+
+def row(text, label):
+    return dspy.Example(text=text, label=label).with_inputs("text")
+
+def run(answers, *, gold="AA", adapter=None, goals="dense", limit=6,
+        instruction="Check the evidence.", guard=False,
+        program=None, frontier="objective"):
+    errors, feedback, validated = [], [], []
+    lm = DummyLM([{"new_instruction": instruction}] * 2)
+
+    class Proposer(InstructionProposer):
+        def __call__(self, *args, **kwargs):
+            if guard and errors:
+                raise errors[0]  # 拦截上游再次进入，不再调用反思模型
+            try:
+                return super().__call__(*args, **kwargs)
+            except Exception as error:
+                errors.append(error)
+                raise
+
+    class Observer:
+        def on_valset_evaluated(self, event):
+            validated.append(event["average_score"])
+
+    def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+        valid = pred.label in ("A", "B")
+        score = float(valid and gold.label == pred.label)
+        if pred_name is not None:
+            feedback.append(pred.get("output_status", "VALID"))
+            return dspy.Prediction(score=score, feedback="Expected B")
+        values = {}
+        if goals == "dense":
+            values["valid"] = float(valid)
+        elif pred.label == "A":
+            values["precision_A"] = score
+        if goals != "precision" and gold.label == "A":
+            values["recall_A"] = score
+        return dspy.Prediction(score=score, objective_scores=values, feedback=None)
+
+    opt = dspy.GEPA(
+        metric=metric, num_threads=1, seed=42, use_merge=False, track_stats=True,
+        reflection_lm=lm, instruction_proposer=Proposer(),
+        max_metric_calls=limit, reflection_minibatch_size=1,
+        gepa_kwargs={"frontier_type": frontier, "cache_evaluation": False,
+                     "callbacks": [Observer()]},
+    )
+    task = DummyLM([{"label": p} for p in answers])
+    with dspy.context(lm=task, adapter=adapter or dspy.JSONAdapter()):
+        best = opt.compile(student=program if program is not None else Review(),
+                           trainset=[row("train", "B")],
+                           valset=[row(f"v{i}", g) for i, g in enumerate(gold)])
+    return best.detailed_results, feedback, len(lm.history), errors, validated
+
+raw = run("ABABDA")[0]
+safe = run("ABABDA", adapter=TaskAdapter())[0]
+assert raw.val_aggregate_scores == safe.val_aggregate_scores == [0.5, 0.5]
+assert raw.val_aggregate_subscores[1] == {"valid": 1., "recall_A": 1.}
+assert safe.val_aggregate_subscores[1] == {"valid": .5, "recall_A": .5}
+assert run("ABDBAA", adapter=TaskAdapter())[1] == ["INVALID_LABEL"]
+
+sparse = run("BBABBA", gold="AB", goals="both")[0]
+assert sparse.val_aggregate_subscores == [
+    {"recall_A": 0.}, {"recall_A": 0., "precision_A": 0.},
+]
+assert remove_dominated_programs(
+    sparse.per_objective_best_candidates, scores=sparse.val_aggregate_scores
+) == {"recall_A": {1}, "precision_A": {1}}
+for mode in ("objective", "hybrid"):
+    partial = run("ABABBB", gold="AB", goals="both", frontier=mode)[0]
+    assert partial.val_aggregate_subscores[1] == {"recall_A": 0.}
+    try:
+        run("ABABBB", gold="AB", goals="precision", frontier=mode)
+    except ValueError as error:
+        assert "objective_scores" in str(error)
+    else:
+        raise AssertionError("empty child objectives accepted")
+
+for guarded, attempts in ((False, 2), (True, 1)):
+    result, _, calls, errors, _ = run("ABA", limit=3, instruction="", guard=guarded)
+    assert calls == len(errors) == attempts
+    assert len(result.candidates) == 1  # 上游仍正常返回；外层须检查 errors
+
+class Interrupted(Review):
+    def forward(self, text):
+        raise InterruptedError("synthetic stop")
+
+try:
+    run("", limit=2, program=Interrupted())
+except ValueError as error:
+    assert "objective_scores" in str(error)
+    assert error.__cause__ is None and error.__context__ is None
+else:
+    raise AssertionError("expected a derived error")
+assert run("", limit=2, program=Interrupted(), frontier="instance")[4] == [0.]
+```
+
+## 从实验到引擎验收
+
+- **状态要穿过字段投影。** 直接在 `parse()` 里多返回一个未声明的 `output_status`，本例中它会在 Adapter 返回前消失。这里先用进程内的 `Invalid` 对象携带原因，通过字段投影后在 `__call__` 出口取出，绝不把保留字符串当非法标签。生产实现按注册的任务组件匹配，不能只看字段名。
+- **先校验，再打分。** 相同标量下，有效输出率和召回率能从 50% 虚高到 100%。在 `Predict` 记录轨迹前归一化，既要保住分母，也要像 `ABDBAA` 那样让失败的训练样本进入反馈。生产解析器还须覆盖空回答、可选字段、多组件与状态冲突，检查[发给反思模型的最终材料](/docs/archive/engine-v0-design/reflection)。
+- **缺键和零分不同。** 第一个稀疏例子中子代多一次误报，却独占父代票；第二个例子中子代未预测 A，有 R 时仍能入池，仅有 P 时直接失败。不要通过补零改变前沿。[搜索目标](/docs/archive/engine-v0-design/objectives)给出配置规则。
+- **提案调用和任务成功分开检查。** GEPA 的 `_propose_texts_batch_safe` 在批量提案失败后逐项重调，即使只有一项。探针保留错误供断言；引擎还必须让停止器与 `compile` 出口检查首个致命错误，返回 `ExecutionFailed`，不能把“没有新候选”当成正常结果。
+- **中断需要独立证据。** 实验只模拟模块中断，未模拟真实网关。`objective` 下外层异常链已丢失原始信号，`instance` 下还能收到均分为零的全验回调。包的测试要另行注入[真实取消协议](/docs/archive/engine-v0-design/retries)，断言中断不增加候选数、无假全验通知，真实故障不会被取消覆盖。

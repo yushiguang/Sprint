@@ -5,6 +5,8 @@ on:
     paths:
       - 'apps/docs/**'
       - 'architecture/model/**'
+      - 'architecture/registry/**'
+      - 'architecture/generated/**'
       - 'architecture/likec4.config.json'
       - '.github/workflows/pages.yml'
   push:
@@ -12,6 +14,8 @@ on:
     paths:
       - 'apps/docs/**'
       - 'architecture/model/**'
+      - 'architecture/registry/**'
+      - 'architecture/generated/**'
       - 'architecture/likec4.config.json'
       - '.github/workflows/pages.yml'
   workflow_dispatch:

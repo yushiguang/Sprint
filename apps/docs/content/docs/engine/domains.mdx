@@ -1,0 +1,76 @@
+---
+title: 七大领域与模块边界
+description: 由 Layered SSOT 自动投影的 7 个领域、32 个源码文件、允许依赖方向与 L3 交互视图。
+---
+
+`sprint-engine` 的全部 32 个源码文件被严格划归到 7 个领域，依赖方向遵循 `foundation → runtime → domain → integration → workflow`，由 `architecture/registry/modules.yaml`、`import-linter` 与 `tools/harness/likec4_guard.py` 三重锁定。
+
+<Callout type="info" title="GEPA 只是内置优化器实现之一">
+  在 `optimization` 领域中，`dspy.GEPA`（`gepa==0.1.4`）仅是当前内置的一种优化器后端。领域契约、反馈检索与诊断隔离反思机制本身不与 GEPA 强绑定，后续可按需接入其他搜索或优化后端（见 Issue `#16`）。
+</Callout>
+
+## L2 引擎 7 大核心领域与依赖方向
+
+<LikeC4Embed
+  viewId="engine_domains"
+  title="L2 引擎 7 大核心领域与依赖方向"
+  height={520}
+  caption="镜像 architecture/registry/modules.yaml 的 7 个领域与 17 条允许依赖边。"
+/>
+
+## 领域与文件目录（SSOT 自动投影）
+
+以下目录在构建期从 `architecture/generated/agent-index.json` 自动生成，点击任意领域可展开该领域全部源码文件，或直接跳转至对应 LikeC4 L3 视图。
+
+<ModulesDirectory />
+
+## 关键领域 L3 内部视图
+
+如需全屏拖拽与关系追踪，可使用以下直链或点击图框右上角展开独立浏览器：
+
+- [`domain_engine`](../../../architecture/#/view/domain_engine/)：入口门面、CAS 编排与 `workflows/` 下 5 个文件
+- [`domain_optimization`](../../../architecture/#/view/domain_optimization/)：反馈检索、诊断隔离反思、回调与内置 `dspy.GEPA` 适配器
+- [`domain_diagnostics`](../../../architecture/#/view/domain_diagnostics/)：证据对齐、离线数据集诊断与纯函数样本集快照
+- [`domain_storage`](../../../architecture/#/view/domain_storage/)：共享契约、五态结果模型、5 操作协议、v1 编解码与只读 `TaskView`
+
+### L3：`engine`（入口与工作流编排）
+
+<LikeC4Embed
+  viewId="domain_engine"
+  title="L3 引擎入口与工作流编排 (engine)"
+  height={420}
+/>
+
+### L3：`optimization`（优化器与搜索集成）
+
+<LikeC4Embed
+  viewId="domain_optimization"
+  title="L3 优化器与搜索集成 (optimization)"
+  height={420}
+/>
+
+### L3：`diagnostics`（离线诊断与样本集）
+
+<LikeC4Embed
+  viewId="domain_diagnostics"
+  title="L3 离线诊断与样本集 (diagnostics)"
+  height={400}
+/>
+
+### L3：`storage`（契约与持久化存储）
+
+<LikeC4Embed
+  viewId="domain_storage"
+  title="L3 契约与持久化存储 (storage)"
+  height={400}
+/>
+
+## 架构重构路线图（GitHub Issues）
+
+存量结构债统一追踪于 GitHub Issues，不在代码或文档中散落临时 TODO：
+
+- [Issue `#11`](https://github.com/yushiguang/Sprint/issues/11)：解除引擎内部循环依赖并清理 `import-linter` 白名单（如 `results ↔ _evaluation`、`_managed ↔ workflows/*`、`diagnostics ↔ evidence`）。
+- [Issue `#12`](https://github.com/yushiguang/Sprint/issues/12)：拆分 10 个超千行引擎源码文件。
+- [Issue `#14`](https://github.com/yushiguang/Sprint/issues/14)：未来按需拆分 PEP 420 多包结构（RFC：`packages/{utils,storage,models,evaluation}/`）。
+
+相关约束与门禁详见 [硬不变量与门禁体系](/docs/engine/invariants/)。

@@ -1,0 +1,84 @@
+---
+title: 6.1　优化器配置与执行边界
+description: 让调用方指定搜索策略，让引擎维护评分与交付契约，并为其他 DSPy 优化器保留接入口。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+对同一份书评任务，业务可以要求“按 A 类精确率和召回率寻找不同方向的好版本”，也可以让每道验证题各自选优。两次运行只需切换搜索配置。无论哪一种，都不能因为调用方关掉了统计而只剩一个最高分程序。
+
+## 统一运行方式，保留不同配置
+
+DSPy 已经定义了 `Module` 和 `compile`。引擎只统一**一次搜索需要什么、搜索结束后交还什么**。比较过三种方案：
+
+| 方案 | 示例 | 取舍 |
+| --- | --- | --- |
+| A 原样透传 | `kwargs={"track_stats": False}` | 接入快，但可能破坏全部候选的交付契约，业务还要跟踪两层库的参数变化 |
+| B 所有优化器共用参数 | `budget=100, batch_size=5` | 看似统一，却无法判断 100 指样本评价、试验轮次还是费用 |
+| C 独立配置、统一执行协议 | `GEPAConfig(max_metric_calls=5000)` | **采用**。每个 Runner 校验并转换自己支持的选项，搜索算法归官方实现 |
+
+第一版只有 `GEPARunner`。未来增加 MIPROv2 时另定义其 trials、指令与 demos 的配置。显式要求多目标前沿或文本反馈时，若优化器无法满足，应在启动前拒绝并指出冲突；不能默默忽略。没有谱系等可选信息则标明不可用。先不建设插件注册中心，也不要求第二种优化器模拟 GEPA 的内部事件。
+
+## 一份完整的配置草案
+
+以下是包拟提供的接口，不是 `dspy.GEPA` 的构造函数。类型标注不代替运行时校验。
+
+```python
+@dataclass(frozen=True)
+class ReflectionConfig:
+    enable_classification_guidance: bool = True
+    additional_instructions: str | None = None
+
+@dataclass(frozen=True)
+class GEPAConfig:
+    max_metric_calls: int
+    reflection_minibatch_size: int = 3
+    candidate_selection_strategy: Literal["pareto", "current_best"] = "pareto"
+    frontier_type: Literal["instance", "objective", "hybrid"] = "instance"
+    component_selector: Literal["round_robin", "all"] = "round_robin"
+    use_merge: bool = False
+    max_merge_invocations: int = 5
+    reflection: ReflectionConfig = field(default_factory=ReflectionConfig)
+    seed: int = 0
+
+class OptimizerRunner(Protocol):
+    def run(self, task: ClassificationTask, context: OptimizationContext) -> SearchResult: ...
+```
+
+`ClassificationTask.optimizer` 在首版只接受 `GEPAConfig`。`OptimizationContext` 按任务创建，携带任务与反思 LM、Adapter、并发设置、单样本评价器、事件接收者、停止条件与错误状态，不持久化连接和密钥。`seed` 控制搜索抽样；如业务希望随机启动，应先生成再记录具体种子。复现实验还需固定数据顺序、模型和解码参数。
+
+## 谁控制哪些参数
+
+| 来源 | 参数或约束 | 原因 |
+| --- | --- | --- |
+| 业务配置 | 上述白名单字段 | [搜索策略](/docs/archive/engine-v0-design/strategy)、[提案指导](/docs/archive/engine-v0-design/reflection)与[预算](/docs/archive/engine-v0-design/budget) |
+| 引擎固定 | `metric`、`failure_score=0`、`perfect_score=1`、`warn_on_score_mismatch=True` | 复用同一评价函数，反馈不得改变总分 |
+| 引擎固定 | `track_stats=True`、`track_best_outputs=False` | 保留候选和谱系；每题最佳输出不能代替每个版本的完整明细 |
+| 引擎固定 | 满分跳过、严格改善、按 epoch 打乱、全量验证、单父代单提案 | 明确首次实现的比较口径 |
+| 运行环境 | 两个 LM、`num_threads`、提案器、事件与停止适配器 | [每次执行独立绑定](/docs/archive/engine-v0-design/models)；线程数不是模型服务的限流器 |
+| 不开放 | 原始 `gepa_kwargs`、Flex 代码优化、任意提案器、W&B / MLflow 配置及凭据 | 避免绕过校验或直接把业务材料发往外部系统 |
+
+例如业务只写 `frontier_type="objective"`，Runner 才把它放入 `gepa_kwargs`。`component_selector` 则是 DSPy 直接参数。不要传两次。运行目录也不作为任务自由参数：DSPy 复用相同 `log_dir` 可能恢复旧检查点，跨任务复用会混入其他状态。
+
+## 搜索结束不等于任务完成
+
+接口草案。临时 `run(task)` 和持久化的 `optimize(task_id=…, mode="run")` 共用这个内部流程。后者已在 `ctx` 绑定任务存储和可选的样本集计划，前者只在内存中封存。省略失败与资源清理分支：
+
+```python
+def _run(self, task, ctx):
+    task = self.validate_for_run(task, ctx)  # 固定快照并在搜索前检查 test
+    sets = self.prepare_sample_sets(task, ctx.sample_plan, ctx)  # 未请求则返回 None
+    ctx.enter_search()
+    search = replace(self.runner.run(task, ctx), sample_sets=sets)
+    ctx.seal_search(search)
+    ctx.enter_evaluation()
+    evaluation = self.evaluate_candidates(search, dataset=task.dataset.test, context=ctx)
+    return ctx.succeed(OptimizationResult(
+        search=search, evaluation=evaluation,
+        runtime_statistics=ctx.statistics.snapshot(),
+    ))
+```
+
+内层 `GEPARunner.run` 只负责配置转换、官方 `compile` 和结果提取，返回公共 `SearchResult`。搜索模式封存后即可提交结果；完整模式不嵌套调用公共 `search`，以免提前写入成功终态。按主键执行时 `ctx.seal_search` 要在测试前确认搜索清单已提交，`ctx.succeed` 要确认[最终目录](/docs/archive/engine-v0-design/task-storage)可读。阶段切换时检查错误与取消，见[生命周期](/docs/archive/engine-v0-design/lifecycle)。三种执行模式见[任务与结果](/docs/archive/engine-v0-design/domain)，Runner 草案见[6.5](/docs/archive/engine-v0-design/compatibility)。

@@ -1,0 +1,122 @@
+---
+title: 6.3　反思模型看什么、改什么
+description: 用官方 InstructionProposer 追加分类指导与执行契约，在进入反思模型前筛选必要证据。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+“这本的译文更好”被判为 A，模型理由里却出现了只能从摘要得知的书名。我们希望模型改写出“先判断原文是否自足，再检查摘要能否补足”，而不是记住这本书。要做到这一点，先把三个位置分清：
+
+| 材料 | 谁读取 | 是否是本次改写对象 |
+| --- | --- | --- |
+| `Signature.instructions` | 执行分类的任务模型 | 是，返回完整替换文本 |
+| 反思指导 | 编写规则的反思模型 | 否，固定本次优化的方法和约束 |
+| `Feedback` | 反思模型 | 否，说明这一条的真值、得分、对照与边界证据 |
+
+## 官方路径与扩展方式
+
+DSPy 3.5.1 默认用 `InstructionProposer`，通过 `dspy.Predict` 和默认 `JSONAdapter` 为每个选中的、有反思材料的组件生成 `new_instruction`。当前指令来自 `candidate[name]`，`examples_with_feedback` 来自 `reflective_dataset[name]`。返回值是组件名到完整指令的映射，不是补丁。反思 LM 与任务 LM 可以不同。
+
+默认提示要求从输入、回答和反馈推断任务、抽取领域知识并写出新指令。它没有内置书评标签边界。完整**当前指令**也不等于供应商的完整请求：字段描述、其他模块、初始种子、历史差异和验证集指标不会自动作为附加材料提供。人工真值要由 [FeedbackProvider](/docs/archive/engine-v0-design/feedback) 给出，测试集始终不可见。
+
+| 方案 | 选择 |
+| --- | --- |
+| A 官方原样运行 | 作为离线对照基线 |
+| B `additional_instructions` | **首版采用**，它是额外输入字段，不替换官方主指令 |
+| C `base_instructions` | 可替换主指令，需独立评估，首版不开放 |
+| D 任意 `ProposalFn` | 联合改写、跨样本去重或多阶段提案留待研究；首版不让业务替换提案逻辑 |
+
+`ReflectionConfig` 只有 `enable_classification_guidance=True` 和可选的 `additional_instructions`。关闭通用指导不关闭执行契约和字段过滤，因此不等于 A。没有要求调用方再提供一份完整反思模板。
+
+## 把固定要求与样本证据分开
+
+每次提案按以下顺序准备额外指导：
+
+1. **可关闭的分类指导**。保留标签语义；区分缺规则、冲突、证据不足与执行失误；对照正反例提炼决定性条件；避免记忆样本 ID 和偶然措辞；保护正确行为；合并冗余规则、说明优先级；用原指令语言返回可独立执行的完整规则。允许重排规则或加入有泛化价值的最小示例。
+2. **自动生成的当前组件契约**。从标准构建参数和 Signature 提取输入、输出顺序、合法枚举、短依据要求。只描述确定的字段，不猜测自定义 `forward` 的语义。多模块时按 Predictor 匹配，不能给语言识别组件套上最终分类标签。
+3. **可选的业务补充**。例如“重点检查是否从摘要借用了原文缺少的信息”。这是软指导；合法枚举仍由程序验证，业务语义的保护要看回归样本。
+
+示例契约：
+
+```text
+Inputs: review (reader's text), synopsis (optional context).
+Outputs in order: rationale (one short piece of evidence), label (A, B or C).
+The framework defines fields and serialization. Improve the decision rules.
+Do not add output fields or repeat JSON formatting instructions.
+```
+
+**不自动附上完整评分矩阵、Objectives 或准出阈值。** 这些数学定义已通过评分和选择影响搜索。业务可在 `Feedback` 中启用局部 `ErrorCostFeedback`，只比较本次误判与反方向的损失。分数告诉模型代价，并不能证明应当收紧整个类别。
+
+## 离线实验：检查实际发给反思 LM 的字段
+
+用 [5.7 的版本](/docs/archive/engine-v0-design/integration)。以下最小子类只演示单个组件的字段投影与官方委托。`DummyLM` 的回答是预设的；测试验证请求边界，不验证改写质量。
+
+```python
+import dspy
+from dspy.teleprompt.gepa import InstructionProposer
+from dspy.utils import DummyLM
+
+class ReviewProposer(InstructionProposer):
+    def __call__(self, candidate, reflective_dataset, components_to_update):
+        filtered = {}
+        if "classify" in components_to_update:
+            rows = []
+            for row in reflective_dataset.get("classify", []):
+                outputs = row["Generated Outputs"]
+                if not isinstance(outputs, dict):
+                    raise ValueError("expected normalized classifier output")
+                status = outputs.get("output_status", "VALID")
+                if status in ("FORMAT_ERROR", "MISSING_LABEL", "INVALID_LABEL"):
+                    projected = {"status": status}
+                elif status == "VALID" and outputs.get("label") in ("A", "B", "C"):
+                    projected = {k: outputs[k] for k in ("rationale", "label") if k in outputs}
+                else:
+                    raise ValueError("inconsistent classifier output")
+                rows.append({
+                    "Inputs": {k: row["Inputs"][k] for k in ("review", "synopsis")},
+                    "Generated Outputs": projected,
+                    "Feedback": row["Feedback"],  # 本例只使用可信模板
+                })
+            if rows:
+                filtered["classify"] = rows
+        return super().__call__(candidate, filtered, components_to_update)
+
+records = {"classify": [{
+    "Inputs": {"review": "这本译得好。", "synopsis": "只介绍《渡口》。"},
+    "Generated Outputs": {"label": "A", "rationale": "摘要给出书名。",
+                          "confidence": 0.98765, "logprobs": ["DIAGNOSTIC_ONLY"]},
+    "Feedback": "Expected B; predicted A.",
+}, {
+    "Inputs": {"review": "这本不错。", "synopsis": ""},
+    "Generated Outputs": {"label": None, "output_status": "FORMAT_ERROR",
+                          "rationale": "RAW_RESPONSE_ONLY"},
+    "Feedback": "No readable object.",
+}]}
+proposer = ReviewProposer(additional_instructions=(
+    "Preserve label meanings. Output contract: rationale, then label (A/B/C)."
+))
+lm = DummyLM([{"new_instruction": "先看原文，缺少对象时再查摘要。"}])
+with dspy.context(lm=lm):
+    updates = proposer({"classify": "Classify review completeness."}, records, ["classify"])
+
+assert updates == {"classify": "先看原文，缺少对象时再查摘要。"}
+assert len(lm.history) == 1
+sent = str(lm.history[0]["messages"])
+assert "Classify review completeness." in sent and "Expected B" in sent
+assert "Output contract" in sent
+assert "DIAGNOSTIC_ONLY" not in sent and "0.98765" not in sent
+assert "FORMAT_ERROR" in sent and "RAW_RESPONSE_ONLY" not in sent
+assert "confidence" in records["classify"][0]["Generated Outputs"]
+```
+
+为什么继承而非写一个普通函数？这个版本的 `DspyAdapter` 用 `isinstance(..., InstructionProposer)` 判断是否保留结构化值。继承让引擎可以在 `super().__call__` 前过滤副本，同时保留官方对 `dspy.Image` 等对象的处理路径。多组件可为各自构造带对应契约的提案器，逐个委托，不能并发修改共享的 `additional_instructions`。
+
+正式实现默认只发送标签、显式短依据和必要中间输出，不发置信度、原生推理或摘要正文、逐 Token 数组。还要校验输入和反馈正文、处理无可用记录，以及测试多模态路径。字段名白名单不能清洗嵌套值。原始回调可能先于提案器收到未过滤数据，不能将原始事件、日志或轨迹直接传给业务。
+
+## 长度与后续对照
+
+引擎**不提供 `max_chars`**，沿用 DSPy 默认值 `None`。官方选项限制的是新指令字符数，不是输入 Token；启用后首次超长会额外请求一次压缩，仍不合格则校验失败。`truncate_history_outputs` 针对 History 工具结果和 REPL 输出，不会帮忙截短普通摘要或对照组。
+
+首版通过短依据和单条反馈的对照组数控制材料规模；完整指令不得静默截断。超过模型上下文时记录提案失败。固定数据与消耗，分别比较通用指导、契约注入、局部代价与仅当前分数、原始种子对照、最小修改与自由重写。观察全验改善、原版正确样本退化、候选行为差异和单位费用改善。整批去重、Token 预算及语义压缩另做实验。

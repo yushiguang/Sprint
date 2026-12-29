@@ -20,7 +20,7 @@ Use this skill after `sprint-auditor` reports **CONVERGED** (or whenever `archit
    ```sh
    uv run --directory packages/engine python ../../tools/harness/cli.py generate
    ```
-   - This updates `architecture/generated/{api-snapshot,agent-index,wire-types-v1}.json`.
+   - This updates `architecture/generated/{api-snapshot,agent-index,wire-types-v1}.json`, which automatically feeds both Agent views and the Living Engine Docs + `llms.txt` / `llms-full.txt` in `apps/docs/`.
    - It refuses silent v1 wire deletions/renames unless `--allow-breaking-wire-change` is explicitly passed (requires an ADR).
 3. **Sync and archive OpenSpec change** (if completing an active change):
    - Merge delta specs from `openspec/changes/<change-name>/specs/<domain>/spec.md` into `openspec/specs/<domain>/spec.md`.
@@ -30,5 +30,7 @@ Use this skill after `sprint-auditor` reports **CONVERGED** (or whenever `archit
    npm --prefix apps/docs run likec4:validate
    uv run --directory packages/engine python ../../tools/harness/cli.py check
    uv run --directory packages/engine pytest ../../tools/harness/tests -v
+   # When docs, registry, generated JSON, or LikeC4 views changed:
+   npm --prefix apps/docs run build && npm --prefix apps/docs run check
    ```
    - Confirm zero drift, Code↔Registry↔LikeC4 alignment, clean UTF-8 JSON (no absolute local paths or timestamps), and clean `git status`.

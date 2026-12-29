@@ -1,0 +1,132 @@
+---
+title: 11.3　从数学规则到框架回归测试
+description: 穷举三条书评的评分组合，再让真实 GEPA 分别处理精确率为零、缺键和整批无目标。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+一次改动后，所有样本的标量分数都没变，搜索选出的父代却变了。仅断言最后的 `best_idx` 很难定位原因。可以按三层排查：先看每条贡献与报告是否一致，再看 DSPy 是否正确转发，最后看引擎是否按承诺交付。
+
+| 测试目录 | 被测对象 | 如何判断对错 |
+| --- | --- | --- |
+| `tests/unit` | 纯评分、聚合、统计、覆盖和状态转换 | 手工算例与独立参考算法，不请求模型 |
+| `tests/contracts` | 固定版本的 DSPy、GEPA 及接入层 | 脚本化 LM，真实 Adapter、`compile`、回调、结果和状态恢复 |
+| `tests/workflows` | 从业务公共入口到结果或异常 | 捕获请求、事件、明细和结果，按执行 ID 核对 |
+| `tests/packaging` | 安装后的发行包 | 离开源码目录，在干净环境跑[最小业务流程](/docs/archive/engine-v0-design/release-tests) |
+
+以下两个实验可以独立运行。第一项是数学参考，第二项直接验证上游行为；都不假定拟议 Python 包已经存在。将来要把真实实现接入相同用例，不能只让参考代码自己通过。
+
+## 离线实验：穷举 1,728 组小数据
+
+三种真值 A、B、C，预测可为三种标签或无效。每条有 12 种组合，三条共有 `12³ = 1,728` 组。分别用[逐条目标贡献](/docs/archive/engine-v0-design/objectives)和[报告混淆矩阵](/docs/archive/engine-v0-design/evaluation)计算每类 P、R。选择穷举是为了覆盖平时容易遗漏的“从未预测该类”“没有该类真值”“全部无效”。
+
+```python
+from collections import Counter
+from itertools import product
+from statistics import mean
+
+labels = ("A", "B", "C")
+outcomes = labels + (None,)
+
+def contributions(rows, label):
+    precision = [int(g == label) for g, p in rows if p == label]
+    recall = [int(p == label) for g, p in rows if g == label]
+    return (mean(precision) if precision else None,
+            mean(recall) if recall else None)
+
+def report(cm, label):
+    tp = cm[label, label]
+    predicted = sum(cm[g, label] for g in labels)
+    actual = sum(cm[label, p] for p in outcomes)
+    return (tp / predicted if predicted else None,
+            tp / actual if actual else None)
+
+count = 0
+for rows in product(product(labels, outcomes), repeat=3):
+    cm = Counter(rows)
+    for label in labels:
+        assert contributions(rows, label) == report(cm, label), (rows, label)
+    count += 1
+
+assert count == 1728
+assert contributions([("A", None)], "A") == (None, 0)
+assert contributions([("B", "A")], "A") == (0, None)
+```
+
+把 `actual` 的求和范围从 `outcomes` 改成 `labels`，只要某类真值对应的预测无效，就可能少算召回率分母。此类错误不一定改变整体平均分。正式测试应把每组输入送给真实 `contribution` 和 `compute`，分别对照参考结果。`None` 只能和 `None` 相等；含小数的效用比较使用明确容差，计数必须完全相同。
+
+这个穷举只针对单目标。多目标另加反例：语言字段失效、完整性正确，仍要对两个目标都记无效；只有可选的短依据缺失则不能判零。验证[整体失败优先级](/docs/archive/engine-v0-design/aggregation)时也要断言正常 Scorer 和聚合器没有被调用。
+
+## 离线实验：让真实搜索遇到空分母
+
+只追踪 `precision_A`，两条验证题的真值固定为 A、B。为隔离前沿初始化，直接调用上游接口，令预算等于验证集大小。这个设置只用于探针，[业务搜索入口](/docs/archive/engine-v0-design/budget)会拒绝它。每组都新建优化器和 LM，不复用缓存或上次的回答位置。
+
+```python
+import dspy
+from dspy.utils import DummyLM
+
+def row(review, label, synopsis=""):
+    return dspy.Example(review=review, synopsis=synopsis, label=label).with_inputs(
+        "review", "synopsis"
+    )
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    goals = {}
+    if pred.label == "A":
+        goals["precision_A"] = float(gold.label == "A")
+    return dspy.Prediction(score=float(gold.label == pred.label),
+                           objective_scores=goals, feedback=None)
+
+def seed(answers):
+    optimizer = dspy.GEPA(
+        metric=metric, track_stats=True, use_merge=False, num_threads=1,
+        max_metric_calls=2, reflection_minibatch_size=1,
+        reflection_lm=DummyLM([]),
+        gepa_kwargs={"frontier_type": "objective", "cache_evaluation": False},
+    )
+    lm = DummyLM([{"label": p} for p in answers])
+    with dspy.context(lm=lm, adapter=dspy.JSONAdapter(), disable_history=True):
+        best = optimizer.compile(
+            student=dspy.Predict("review, synopsis -> label"),
+            trainset=[row("还是那本好。", "C")],
+            valset=[row("《山路》值得读。", "A"),
+                    row("这本译得好。", "B", "书单唯一条目：《渡口》。")],
+        )
+    result = best.detailed_results
+    assert result.total_metric_calls == 2 and len(result.candidates) == 1
+    return result.val_aggregate_subscores[0]
+
+assert seed("AA") == {"precision_A": 0.5}
+assert seed("AB") == {"precision_A": 1.0}
+assert seed("BA") == {"precision_A": 0.0}
+try:
+    seed("BB")
+except ValueError as exc:
+    assert "objective_scores" in str(exc)
+else:
+    raise AssertionError("expected empty-objective frontier to fail")
+```
+
+`BA` 有一次 A 类误报，P 为 0，目标存在；`BB` 没有预测 A，P 无定义，而且没有其他目标可用。在这组固定版本中，后一种情况在种子全验后直接抛出 `ValueError`，不是得到一个分数为零的候选。
+
+上例的答案是按位置给定的，只为测试统计。探针检查异常文本用于识别这次实验的失败位置，生产代码不解析英文错误消息。对 `objective` 和 `hybrid`，种子和后续候选全验允许部分缺键；全部缺键才因缺目标失败。给出阶段和目标名，不能擅自改为按实例选父代，也不能自动加一个目标来避免报错。另见[子代与提案失败探针](/docs/archive/engine-v0-design/adapter-tests)。
+
+## 哪些事实值得固定为回归用例
+
+| 固定输入或操作 | 必须检查的事实 |
+| --- | --- |
+| [缺字段的六次评价](/docs/archive/engine-v0-design/integration) | 首次验证召回率为 0.5，六次评价、一次额外反馈，计费不按 Metric 次数推断 |
+| [三种搜索分支](/docs/archive/engine-v0-design/observers) | 满分跳过、等分拒绝、改善接受分开；候选只登记一次，接受分不是验证分 |
+| [预算阈值 3](/docs/archive/engine-v0-design/budget) | 实际消耗 6，不能把阈值改写成实耗，也不把测试集计入搜索 |
+| [反思材料过滤](/docs/archive/engine-v0-design/reflection) | 检查最终发给反思 LM 的请求，允许的依据存在，诊断标记缺席，原对象未被修改 |
+| [旧状态调换字段](/docs/archive/engine-v0-design/restoration) | 上游可加载不等于语义兼容；包须在发请求前拒绝不兼容结构 |
+| 多目标、业务标签也叫 `INVALID` | 局部正确不能加分；合法同名标签与独立无效计数分别往返 |
+| `objective` / `hybrid`，种子与子代 | 无真值的 Recall 在请求前拒绝；部分缺键、零分胜场、全空失败分别验证 |
+| 双预测器、`component_selector="all"`、`use_merge=True` | 各组件收到自己的契约；构造有共同祖先的两个可合并父代，实际触发合并并断言双亲、全验和入池只计一次 |
+| 非空 `demos` 与跨进程恢复 | 改动模板或前缀应在推理前被发现；演示内容与顺序不变 |
+| [五态回放](/docs/archive/engine-v0-design/replay)与补评 | 单目标、多目标、批次外存都能重建同口径对比；矛盾输入、重复批次冲突和缺行被拒绝 |
+| 网关中断与迟到尝试 | 种子前、子代全验中途拦截不发假全验；并发真故障优先，旧阶段迟到异常不改变已封存结果 |
+
+上游探针记录“这个版本实际上做什么”；包的测试记录“业务必须得到什么”。例如 DSPy 把异常转成零分的探针应该复现原行为，而引擎测试必须确认该次执行失败。两层预期不同，不能为了让测试通过而同时把它们改成接受零分。

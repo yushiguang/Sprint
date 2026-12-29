@@ -1,4 +1,4 @@
 {
   "title": "分类系统工程手册",
-  "pages": ["index", "architecture", "foundations", "semantics", "optimization", "operations", "engine", "reference"]
+  "pages": ["index", "architecture", "engine", "foundations", "semantics", "optimization", "operations", "reference", "archive"]
 }

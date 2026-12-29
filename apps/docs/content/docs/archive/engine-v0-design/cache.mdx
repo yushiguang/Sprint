@@ -1,0 +1,117 @@
+---
+title: 8.4　评价缓存、响应复用与前缀缓存
+description: 实测两个自定义后端共用响应时的行为，区分缓存命中、重复采样和供应商缓存输入。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+同一条书评又跑了一遍，返回值一模一样。可能是模型再次给出了相同判断，也可能是根本没有再请求模型。用十次相同的缓存答案计算 Vote Margin，会把缓存稳定性误写成模型稳定性。
+
+## 哪一层省掉了什么
+
+| 层次 | 命中后省掉的工作 | 首版选择 |
+| --- | --- | --- |
+| GEPA `cache_evaluation` | 可复用候选和样本对应的评价，不再执行相应预测和评分 | 固定 `False`，保持[预算实验](/docs/archive/engine-v0-design/budget)的口径 |
+| DSPy `LM(cache=...)` | 直接复用整份模型响应，不进入后端；上层仍可解析和评分 | 生产路径显式 `False`，不依赖默认值 |
+| 业务网关的整答缓存 | 进入网关，但不再向供应商请求 | 标准搜索、评价与独立重采样均不启用 |
+| 供应商提示词前缀缓存 | 复用部分输入计算，仍须发请求并生成答案 | 遵循业务的留存及路由政策，按 `Usage` 的缓存读写字段统计 |
+
+`cache=False` 不能控制供应商是否自动缓存前缀。DSPy 3.5.1 的 `prompt_cache` 和 `Request.config.cache` 也是供应商侧提示，不是本地整答开关；显式调用 `lm(request)` 使用该请求自己的生成配置。网关若无法满足必需的留存限制，应在接入时拒绝该路由。
+
+## 离线实验：更换后端不一定换答案
+
+在独立 Python 进程运行，`configure_cache` 会替换进程级缓存。只启用内存，用两个离线后端模拟同一模型名下的不同版本。真实数据不能拿来做这个实验。
+
+```python
+import dspy
+from dspy.lm15 import Config, Message, Request, Response, Usage
+
+dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=True)
+
+class Backend:
+    def __init__(self, name):
+        self.name, self.calls = name, []
+
+    def complete(self, request):
+        self.calls.append(request)
+        return Response(id=self.name, model=request.model,
+                        message=Message.assistant(self.name), finish_reason="stop",
+                        usage=Usage(input_tokens=100, output_tokens=30,
+                                    cache_read_tokens=40, reasoning_tokens=12))
+
+a, b = Backend("A"), Backend("B")
+first = dspy.LM("offline/review", engine=a, cache=True, num_retries=0)
+second = first.copy(engine=b)
+req = Request(model=first.model, messages=[Message.user("《新雪》值得读。")],
+              config=Config(temperature=0.7))
+
+with dspy.context(disable_history=True), dspy.track_usage() as tracker:
+    original = first(req, rollout_id=1)
+    cached = second(req, rollout_id=1)
+    assert original.id == cached.id == "A"
+    assert len(a.calls) == 1 and not b.calls
+    assert cached.usage.total_tokens == 130
+    totals = tracker.get_total_tokens()[first.model]
+    assert totals["total_tokens"] == 130
+    assert totals["prompt_tokens_details"]["cached_tokens"] == 40
+    assert totals["completion_tokens_details"]["reasoning_tokens"] == 12
+
+    assert second(req, rollout_id=2).id == "B"
+    assert second(req, rollout_id=1, cache=False).id == "B"
+    assert second(req, rollout_id=1).id == "A"
+    assert b.calls == [req, req]
+    assert tracker.get_total_tokens()[first.model]["total_tokens"] == 390
+```
+
+五次 LM 调用，后端只收到三次。第二次从缓存读出的 `Response.usage` 仍有原来的 130 Token，但 `track_usage()` 不会重复累计。第四次明确绕过缓存，既不读也不覆盖旧值。最后一次仍得到 A。只遍历每次返回的响应求和会得到 650，实际脚本后端只报告了 390。
+
+在该版本的 `dspy/clients/execution.py` 中，`PreparedCall.key` 包含规范请求、模型类型、`rollout_id` 等信息，**不以自定义后端对象身份隔离**。`api_key`、`api_base`、`base_url` 也不应被当作缓存隔离键。`disable_history=True` 并没有阻止上面的响应复用。不要在共享进程中按任务反复重设全局缓存。
+
+## 三种随机性不要混用
+
+- `GEPAConfig.seed` 控制搜索抽样，不是供应商解码种子。
+- `Request.config.seed` 是交给后端的采样设置，是否生效取决于真实模型；即使固定也不保证远端逐字一致。
+- `rollout_id` 区分 DSPy 缓存位置。上例中两个不同调用交到 B 的 `Request` 完全相同。它不会作为供应商采样指令发送。关闭整答缓存后，只改 `rollout_id` 不能保证得到独立样本。
+
+### 离线实验：`n=3` 会怎样改变配置
+
+用同一个预测器请求三份答案，观察后端实际收到的配置。此处的三份回答不是三个 GEPA 候选，也不是多标签输出。
+
+```python
+import dspy
+from dspy.lm15 import Message, Response, Usage
+
+class Probe:
+    def __init__(self):
+        self.configs = []
+
+    def complete(self, request):
+        self.configs.append((request.config.temperature, request.config.seed))
+        return Response(id=None, model=request.model, finish_reason="stop",
+                        message=Message.assistant('{"label":"A"}'), usage=Usage())
+
+def observed(temperature, n):
+    probe = Probe()
+    lm = dspy.LM("offline/review", engine=probe, temperature=temperature, seed=42,
+                 cache=False, num_retries=0)
+    with dspy.context(lm=lm, adapter=dspy.JSONAdapter(), disable_history=True):
+        pred = dspy.Predict("review -> label", n=n)(review="《山路》好读。")
+    assert pred.completions.label == ["A"] * n
+    assert lm.kwargs.get("temperature") == temperature
+    return probe.configs
+
+assert observed(0, 1) == [(0, 42)]
+for temp in (None, 0, 0.15):
+    assert observed(temp, 3) == [(0.7, 42), (0.7, 43), (0.7, 44)]
+assert observed(0.2, 3) == [(0.2, 42), (0.2, 43), (0.2, 44)]
+```
+
+这里温度只在 LM 上设置。DSPy 3.5.1 的 `Predict._forward_preprocess` 在 `n > 1` 且判断温度未设或不高于 `0.15` 时，把本次生成温度调到 `0.7` 以增加多样性，不修改 LM 默认值。若同时设置调用级与 LM 级温度，源码用 `config.get("temperature") or defaults.get("temperature")` 判断，显式的零可能回落到 LM 默认值做判断，须验证最终请求。同步 Adapter 依次调用 LM，并递增显式种子。
+
+`n` 是每份输入要几份回答，`reflection_minibatch_size` 是一批有几条训练题，`num_threads` 控制[样本评价并发](/docs/archive/engine-v0-design/execution)。首版正式分类和反思均限制 `n=1`，未来的 SFT 标注默认沿用单回答。需要[投票稳定性诊断](/docs/archive/engine-v0-design/program)时另开一批，显式记录每次采样设置与有效率，避免无意更改正式评价条件。
+
+## 未来要省掉重复预测怎么办
+
+先用合成数据比较无复用与受控复用对候选谱系、评价分布、费用和延迟的影响。若以后开放整答复用，至少要按数据授权范围、用途、模型与路由版本、最终结构化请求、媒体内容版本、解码和采样身份隔离；明确保存范围、过期与删除策略。固定 URL 不能证明图片未改变，`sample_id` 也不能代表同一份请求。不复用未完成、失败或被截断的响应，不用搜索缓存替代独立测试。
