@@ -11,7 +11,7 @@
 | 路径 | 职责 |
 | --- | --- |
 | `packages/engine/` | 独立 Python 3.12 发行包 `sprint-engine`（导入名 `sprint.engine`，基于 DSPy 3.5.1 + GEPA 0.1.4） |
-| `apps/docs/` | Fumadocs 静态工程手册（注意：`content/docs/engine/` 为历史设计稿，待 Phase 4 替换，不作为当前 API 权威源） |
+| `apps/docs/` | Fumadocs 静态工程手册、SSOT 驱动的新版引擎文档（`content/docs/engine/`）、LikeC4 `/architecture/` 浏览器与 `llms.txt`（旧设计稿已只读归档于 `content/docs/archive/engine-v0-design/`） |
 | `architecture/` | 架构注册表（`registry/*.yaml`）、Schema、ADR 与确定性生成视图（`generated/*`） |
 | `tools/harness/` | 校验器、生成器、v1 Wire ID 守卫与公共 API 快照 CLI |
 | `openspec/` | OpenSpec 2.x 基线规格与进行中的变更提案 |

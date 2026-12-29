@@ -1,0 +1,157 @@
+---
+title: 安装与接入指南
+description: sprint-engine 的业务侧安装方式、旧版迁移说明与五步接入清单。
+---
+
+本页基于 `packages/engine/README.md` 与离线示例 `packages/engine/examples/offline.py`，说明如何在业务项目中安装并正确接入 `sprint-engine`。
+
+## 安装方式
+
+`sprint-engine` 仅声明 `dspy==3.5.1` 与 `gepa==0.1.4` 两个运行期依赖，要求 **CPython 3.12**（`>=3.12,<3.13`），尚未发布到公共包索引。
+
+### 1. 同仓本地联调（Editable）
+
+假设业务项目 `pyproject.toml` 位于 `apps/api/`：
+
+```sh
+uv add --editable ../../packages/engine
+```
+
+或在仓库根目录直接用 `pip` 安装源码目录：
+
+```sh
+python -m pip install ./packages/engine
+```
+
+### 2. 构建并安装 wheel（推荐跨仓与部署环境）
+
+在 `packages/engine/` 中构建，再将制品交付业务环境安装：
+
+```sh
+# 在 packages/engine/ 中构建
+uv build
+
+# 在业务环境中安装已验证的 wheel
+python -m pip install ./sprint_engine-0.1.0-py3-none-any.whl
+```
+
+### 3. 从指定 Git 提交安装
+
+将 `COMMIT_SHA` 替换为经过验证的完整提交号：
+
+```sh
+python -m pip install 'sprint-engine @ git+https://github.com/yushiguang/Sprint.git@COMMIT_SHA#subdirectory=packages/engine'
+```
+
+### 从旧版包名迁移
+
+- 将依赖名 `classification-engine` 替换为 `sprint-engine`，导入前缀 `classification_engine` 改为 `sprint.engine`。
+- 旧导入路径不再提供；`sprint` 为 PEP 420 共享命名空间，无需另装名为 `sprint` 的包。
+- 已保存的 v1 任务数据无需重写，引擎按 `INV-003` 原样读取既有线协议类型标识。
+
+## 五步接入流程
+
+### 第 1 步：建档与实现 `TaskStorage`
+
+业务侧实现 `TaskStorage` 的五个存储操作（`packages/engine/examples/sqlite_storage.py` 仅作示例），并通过 `OptimizationEngine(storage=storage).create_task(task_id, task)` 登记 `ClassificationTask`。数据分区使用 `dspy.Example(...).with_inputs(...)` 明确输入字段：`sample_id` 必须唯一，金标与保留预测字段严禁进入输入（`INV-002`）。权限、保留策略、真实网关重试与费用上限均由业务侧掌控。
+
+### 第 2 步：零推理数据预检（`validate_dataset`）
+
+建档前可从 `sprint.engine` 导入 `validate_dataset` 执行静态预检；建档后可调用 `engine.validate_dataset(task_id, dataset_version="v1")`。两者均不触发模型推理，返回 `DataQualityReport`（含 `ok`、`errors`、`warnings`、`splits` 与 `unavailable_checks`）。需要用户级隔离时必须显式传入 `group_by=("user_id",)`。
+
+> 预检用于尽早暴露数据问题，**不替代**执行阶段的数据与留出隔离门禁。
+
+### 第 3 步：并发搜索与独立评价
+
+注入 `task_lm` 与 `reflection_lm` 后，调用 `engine.optimize(task_id, expected_revision=task.revision, mode="search")` 或一次完成搜索与独立测试的 `mode="run"`；也可调用 `evaluate_program` 评价已有程序，或用 `replay_predictions` 零推理复算历史预测。
+
+- 使用 `RuntimeConfig(num_threads=4, evaluation_num_threads=8)` 分别控制搜索与独立评价并发数。搜索默认单线程；并发时请确保模型客户端与评分器线程安全，并为网关配置请求超时。
+- 使用 `RuntimeConfig(capture_search_predictions=True)` 显式采集合规的 `validation` 全验预测，不增加额外评分或模型调用。即时结果位于 `search.validation_records[candidate_id]`；持久化后通过 `view.results.get(run_id).records(source="search", candidate_id=candidate_id)` 分页读取。旧运行未开启采集时报不可用，不自动补跑。
+- 默认结果来源仍是独立评价（包括 `mode="run"` 的 `test` 报告）。
+
+### 第 4 步：离线诊断与人工复核
+
+构造 `SampleSetPlan` 传入 `optimize(..., sample_plan=plan)` 或显式调用 `engine.diagnose(task_id, plan=plan)`：
+
+- 对搜索期验证明细做分析时，使用 `SampleSetPlan(split="validation", source_refs=(f"search:{run_id}:{candidate_id}",), policy=policy)`。同一搜索的多个候选不视为独立来源。
+- 同来源按 `family_id` 去重；`LOW_MARGIN` 需要完整可比的类别概率，仅提供置信度时改用 `LOW_CONFIDENCE`。
+- 诊断输出的 `SUSPECTED_LABEL` 仅是复核建议，**不会自动改标**。通过 `view.samples.query(...)` 召回后，由人工提交 `ReviewDecision`，再调用 `apply_reviews` 或 `add_samples` 生成新版本数据快照（如 `v2`）。
+
+### 第 5 步：三进程恢复、并发冲突与真实试验前检查
+
+- **跨进程只读恢复**：新进程仅需 `view = OptimizationEngine(storage=storage).load_task(task_id)` 即可固定一次修订，按需访问 `view.datasets`、`programs`、`runs`、`results`、`samples` 与 `diagnostics`（列表按 `next_cursor` 翻页）。用 `baseline_program_id` 指定历史候选启动新执行，而不是续跑搜索内部状态（完整三进程测试见 `packages/engine/tests/workflows/test_persisted.py`）。
+- **并发与提交恢复**：所有写入均传入 `expected_revision=view.revision`。同一逻辑请求重试须复用原 `run_id` 并创建新的 `ExecutionControl`。一旦收到 `CommitUnconfirmed`，必须先调用 `resolve_commit` 核对真实提交状态，**严禁更换 `run_id` 重跑**。已确认的部分结果可从 `view.runs.get(run_id).partial` 读取。
+
+#### 真实试验（Pilot）前检查清单
+
+- 冻结授权数据、实体分组隔离规则、原版程序、评价指标、模型配置与预算，分别为搜索和独立评价配置网关硬限额。
+- 使用**同一待验 wheel** 核对真实请求、计费对账、取消响应、存储事务、对照组复核与候选退化情况。
+- 严禁将真实业务样本、凭据或原始模型调用日志提交到仓库；自定义程序须通过可信工厂恢复，不可安全序列化的闭包不作为任务资产保存。
+- 离线单测与合成示例通过**不等于**业务验收或上线批准（追踪见 Issue `#15`）。
+
+## 最小离线示例（摘自 `examples/offline.py`）
+
+以下命令在 `packages/engine/` 目录下可无 API Key 完整跑通合成任务（准确率由预设回答决定，不代表业务效果）：
+
+```sh
+uv sync --locked
+uv run python examples/offline.py
+```
+
+核心调用骨架如下：
+
+```python
+import dspy
+from sprint.engine import (
+    ClassificationTarget,
+    ClassificationTask,
+    Dataset,
+    DiagnosticPolicy,
+    EvaluationPolicy,
+    GEPAConfig,
+    OptimizationEngine,
+    ReviewDecision,
+    RuntimeConfig,
+    SampleSetPlan,
+    validate_dataset,
+)
+
+# 1. 建档前零推理预检
+quality = validate_dataset(task.dataset, task.targets, program=task.program, require_test=True)
+if not quality.ok:
+    raise ValueError(quality.errors)
+
+# 2. 注入模型与并发采集配置，执行建档与搜索+独立评价
+engine = OptimizationEngine(
+    storage=storage,
+    runtime=RuntimeConfig(capture_search_predictions=True),
+    task_lm=task_lm,
+    reflection_lm=reflection_lm,
+)
+engine.create_task("reviews", task)
+result = engine.optimize("reviews", mode="run", sample_plan=plan)
+
+# 3. 跨连接/进程仅凭 task_id 恢复固定修订并读取验证明细、复核项与提交裁决
+reader = OptimizationEngine(storage=storage)
+view = reader.load_task("reviews")
+search = view.results.get(result.search.run_id)
+records = search.records(source="search", candidate_id=result.search.baseline_id).items
+
+validation_plan = SampleSetPlan(
+    "validation",
+    DiagnosticPolicy("validation-v1"),
+    source_refs=tuple(f"search:{result.search.run_id}:{c.candidate_id}" for c in result.search.candidates),
+    reference=(result.search.run_id, result.search.baseline_id),
+)
+validation = reader.diagnose("reviews", plan=validation_plan)
+ref = search.sample_sets.ref
+updated = reader.apply_reviews(
+    "reviews",
+    sample_set_ref=ref,
+    expected_revision=view.revision,
+    decisions=[ReviewDecision("t", "quality", "CONFIRM")],
+    new_version="v2",
+)
+```
+
+完整函数签名与返回结构见 [公共 API 与持久化契约](/docs/engine/api/)。

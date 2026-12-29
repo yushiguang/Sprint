@@ -90,7 +90,7 @@ description: 基于 LikeC4 Architecture-as-Code 的 Sprint 引擎实时架构视
 3. **确定性生成视图**：`architecture/generated/agent-index.json`、`api-snapshot.json` 与 `wire-types-v1.json` 由 `tools/harness/cli.py generate` 生成，严禁手工编辑。
 4. **行为变更规格（OpenSpec）**：`openspec/specs/` 与 `openspec/changes/` 记录每次行为演进的设计与验收契约。
 
-> `content/docs/engine/` 下仍保留历史设计阶段文档（含旧包名 `classification_engine`），不作为当前 API 或架构真值；当前接口与依赖关系以本页、Registry 与 `packages/engine/README.md` 为准。
+> `content/docs/engine/` 已切换为由 Layered SSOT 自动投影的[新版引擎活文档](/docs/engine/)（覆盖[七大领域](/docs/engine/domains/)、[核心执行链路](/docs/engine/workflows/)、[硬不变量](/docs/engine/invariants/)与[多 Agent 协同规范](/docs/engine/governance/)）。早期 V0.1 逐章设计稿（含旧包名 `classification_engine`）已冻结移至[历史设计档案](/docs/archive/engine-v0-design/architecture/)，不作为当前 API 或架构真值。
 
 ## 为本地 AI Agent 接入 `@likec4/mcp`
 

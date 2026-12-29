@@ -33,6 +33,7 @@ Read the root [`AGENTS.md`](../AGENTS.md) and [`CONTRIBUTING.md`](../CONTRIBUTIN
    - Never rewrite accepted historical ADRs; supersede them with a new ADR.
 3. **Generated views**:
    - Always regenerate via the harness CLI after modifying `registry/*.yaml`, public exports, or wire types.
+   - Regenerating `architecture/generated/*.json` automatically feeds both Agent views (`agent-index.json`, `api-snapshot.json`, `wire-types-v1.json`) and the Living Engine Docs + `llms.txt` / `llms-full.txt` in `apps/docs/` (via `apps/docs/lib/ssot.ts`).
    - Never commit absolute local paths or timestamps in `generated/`.
 
 ## Verification & Query Commands (from repo root)

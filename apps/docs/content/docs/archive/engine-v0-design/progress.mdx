@@ -1,0 +1,152 @@
+---
+title: 9.3　进度快照推送与业务查询
+description: 引擎通过事件发送完整快照，业务缓存后提供查询；搜索看预算，评价看覆盖。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+搜索预算 3，GEPA 已经用了 6，之后还有两个程序各 1,000 条独立测试。此时若显示“任务已完成 200%”，显然不对；改为“100%”也会让人误以为全部结束。首版不提供跨阶段的 `overall_percent`，分别展示搜索消耗和独立评价覆盖。
+
+## 引擎推送，业务缓存，客户端查询
+
+引擎负责计算进度，只通过现有的 `event_handler` 推送 `kind="PROGRESS"` 的事件。业务从 `event.payload` 取得完整的只读 `OptimizationProgress`，不需要重放轮次或累加预算。包不提供独立的进度查询方法，也不为进度再增加一个回调。
+
+这是实时进度的通道。[`engine.load_task(task_id)`](/docs/archive/engine-v0-design/task-storage) 查询的是持久化的执行历史、已确认阶段和结果，并非每个时刻的进度缓存。客户端刷新或 Worker 重启后，以任务视图核对执行 ID 和正式结果，缓存不能覆盖已提交终态。
+
+```text
+执行 Worker：引擎 → event_handler → 业务消费者 → 按 run_id 缓存最新快照
+客户端：查询任务进度 → 业务 API → 确认当前 run_id 与任务状态 → 读取缓存
+```
+
+Worker 和 API 可以部署在不同进程或机器。缓存可以是业务已有的 Redis 或其他存储，包不依赖具体产品。客户端不需要拿到执行对象；[控制器](/docs/archive/engine-v0-design/cancellation)只用于请求结束搜索或取消任务。
+
+接口草案：
+
+```python
+@dataclass(frozen=True)
+class SearchProgress:
+    iteration: int
+    metric_calls: int | None
+    max_metric_calls: int
+    candidate_count: int
+    best_validation_mean: float | None
+    stop_reason: str | None
+
+@dataclass(frozen=True)
+class EvaluationProgress:
+    program_count: int
+    completed_reports: int
+    active_candidate_id: str | None
+    completed_rows: int
+    expected_rows: int
+
+@dataclass(frozen=True)
+class OptimizationProgress:
+    run_id: str
+    mode: Literal["search", "run", "evaluate"]
+    state: str
+    elapsed_seconds: float
+    stop_search_requested: bool
+    cancel_requested: bool
+    search: SearchProgress | None
+    evaluation: EvaluationProgress | None
+    runtime_statistics: RuntimeStatistics
+```
+
+业务把[事件序号](/docs/archive/engine-v0-design/events) `seq` 和整份快照一起缓存。同一 `run_id` 内只接受比已缓存快照更新的 `PROGRESS`。其他类型的事件不会推进快照的序号。`elapsed_seconds` 是快照生成时的耗时，不因客户端刷新而改写。快照不持有候选程序、原始样本或历史事件。
+
+### 搜索：只展示已经知道的量
+
+- 种子全验期间 `iteration=0`、`candidate_count=0`，尚无可信预算读数时 `metric_calls=None`。不要把尚未注册的预算回调当作零消耗。
+- 种子全验后，按[已验证的预算边界](/docs/archive/engine-v0-design/budget)读取累计量。`iteration` 是当前或最近启动的轮号，不是成功提案数。`candidate_count` 数唯一全验候选，含种子；封存时再用正式结果核对。
+- `best_validation_mean` 是已观察的最高验证均分，不是本轮小批总分、独立测试分或业务推荐。多个目标的前沿可能继续改善，而这个数不变。
+- `stop_search_requested` 和 `cancel_requested` 是意图，`stop_reason` 只在正常封存后填写。`run` 进入评价时保留已封存的搜索摘要，不再增加搜索消耗。
+
+`SearchSnapshot` 是交给停止函数的算法边界输入，`OptimizationProgress` 是交给业务展示的输出。即使没有注册事件处理器，预算、停止判断和正式统计仍正常工作。客户端查询不触发任何搜索逻辑。
+
+### 独立评价：按唯一正式记录计数
+
+`run` 封存搜索结果后才知道程序总数。每个程序在同一份 `test` 上执行一次，`expected_rows = program_count × len(test)`。单独 `evaluate` 的程序数为 1。评价尚未开始时 `evaluation=None`，不要先填一份分母为零的评价。
+
+`completed_rows` 是整次评价已确认的唯一 `(candidate_id, sample_id)` 数。正式无效输出也计一行；网络尝试、重复提交、反馈评分和未执行项不计。需要确认交付的批次在确认后才增加。若同键内容冲突，按完整性错误处理。它与[中断结果](/docs/archive/engine-v0-design/cancellation)里仅针对当前程序的 `completed_samples` 不同。
+
+### 离线实验：预算超量、重复记录与分母
+
+下面是进度计数的纯 Python 验收模型。用三个样本、两个程序，模拟先完成原版，再收到一条重复投递的无效输出。
+
+```python
+from itertools import product
+
+def budget_view(used, limit):
+    if used is None:
+        return None, None
+    return min(used / limit, 1.0), max(used - limit, 0)
+
+assert budget_view(None, 3) == (None, None)
+assert budget_view(6, 3) == (1.0, 3)
+
+expected = set(product(("0", "1"), ("r1", "r2", "r3")))
+confirmed = {}
+
+def confirm(candidate, sample, status):
+    key = (candidate, sample)
+    if key not in expected or (key in confirmed and confirmed[key] != status):
+        raise ValueError("unexpected or conflicting row")
+    confirmed[key] = status
+
+for sample in ("r3", "r1", "r2"):
+    confirm("0", sample, "VALID")
+for _ in range(2):
+    confirm("1", "r1", "INVALID_LABEL")
+assert (len(confirmed), len(expected)) == (4, 6)
+assert expected - confirmed.keys() == {("1", "r2"), ("1", "r3")}
+try:
+    confirm("1", "r1", "VALID")
+except ValueError:
+    pass
+else:
+    raise AssertionError("a conflicting replay must not advance progress")
+```
+
+预算条可以封顶，界面仍显示“实际 6 / 阈值 3，超出 3”。评价条显示“4/6 条，1/2 份报告已完成”，前提是原版报告已经通过校验。即使到了 6/6，仍要等指标、原版比较及必要交付完成才可报成功。生产中按正式记录核对内容，不只比状态；可按快照位置用位图记覆盖，无需在内存中复制全量原文。
+
+## 更新频率与长时间无变化
+
+主控、网关和评价线程在运行级同步保护下更新内部计数。主控在搜索回调、评价批次等安全点检查是否需要发事件，复制一致的快照，在锁外调用处理器。已经发送的负载不能再被后台修改。
+
+| 时机 | 发送规则 |
+| --- | --- |
+| 进入校验、搜索或独立评价 | `STATE_CHANGED` 后立即推送该阶段的完整快照 |
+| 种子或新候选完成全验并登记 | `CANDIDATE_VALIDATED` 后立即推送；同一候选的接受回调不重复触发 |
+| 预算、用量、评价覆盖等高频变化 | 合并为最新值，距上次快照至少一秒才发送；无变化不发 |
+| 成功、失败或取消 | 主控先确定唯一终态，再依次尝试发送最终 `PROGRESS` 和终态 `STATE_CHANGED`，之后不再发送 |
+
+一秒只限制普通更新。阶段、候选和终态可以在一秒内连续产生快照，并重置普通更新的计时起点。引擎没有专门的定时线程。长时间阻塞在网关时，业务只能展示上次收到的进度和更新时间；Worker 是否存活由[宿主租约和心跳](/docs/archive/engine-v0-design/execution)确认，不能用事件静默时间判死。
+
+### 离线实验：节流不丢掉最后一次更新
+
+用模拟的单调时钟验证发送决策。跳过的普通更新仍保留在累计值中；最后一次变化即使不足一秒，也要随终态发送。
+
+```python
+sent = []
+
+def publish(now, state, completed, *, immediate=False):
+    if not immediate and sent:
+        last, old_state, old_count = sent[-1]
+        if now - last < 1 or (state, completed) == (old_state, old_count):
+            return
+    sent.append((now, state, completed))
+
+publish(0, "EVALUATING", 0, immediate=True)
+publish(0.2, "EVALUATING", 30)
+publish(0.8, "EVALUATING", 70)
+publish(1, "EVALUATING", 80)
+publish(1.1, "EVALUATING", 100)
+publish(1.2, "SUCCEEDED", 100, immediate=True)
+assert sent == [(0, "EVALUATING", 0), (1, "EVALUATING", 80),
+                (1.2, "SUCCEEDED", 100)]
+```
+
+这里验证的是引擎尝试通知的时机，不保证业务已经收到。漏收中间快照时，下一份完整快照可以直接替换旧值；若连最终通知也丢失，由业务依据[返回值或异常更新任务记录](/docs/archive/engine-v0-design/event-delivery)。

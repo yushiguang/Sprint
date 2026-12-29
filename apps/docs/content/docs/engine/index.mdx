@@ -1,0 +1,64 @@
+---
+title: 总览与定位
+description: sprint-engine V0.1 的当前能力边界、系统依赖上下文与权威文档导航。
+---
+
+import { Boxes, Code2, GitBranch, Rocket, ShieldCheck, Sparkles, Workflow } from 'lucide-react';
+
+`sprint-engine`（导入入口 `sprint.engine`）是一个可独立安装的分类提示词优化、评价与数据集诊断引擎，运行环境为 **Python 3.12**、**DSPy 3.5.1** 与 **GEPA 0.1.4**，不依赖文档站点或 Node.js。
+
+本目录是与代码库分层单一权威源（Layered SSOT）自动同步的**活文档**：领域文件、能力状态、硬不变量、公共 API 与 v1 持久化线协议均在构建期直接从 `architecture/generated/*.json` 与 `architecture/model/*.c4` 投影，不再手工抄写易漂移的签名或清单。
+
+<Callout type="info" title="当前版本基线（V0.1，含 PR #8）">
+  引擎已完成离线可用闭环：支持并发 GEPA 搜索（批次锁定、慢任务不重投、中止时隔离在途请求）、严格 JSON 响应 schema（不向模型暴露解析默认值）、并发搜索验证预测按需采集合并、引用格式双提示诊断、零推理数据预检 `validate_dataset` 与三进程 CAS 恢复。真实模型网关与生产数据 Pilot 仍待执行（见 [能力状态与路线图](/docs/engine/capabilities/) / Issue `#15`）。
+</Callout>
+
+## 系统职责边界
+
+| 参与方 | 职责范围 | 明确不负责 |
+| --- | --- | --- |
+| **业务应用（Business App）** | 持有业务权限、模型网关限额与计费、5 操作 `TaskStorage` 实现、数据集授权与人工裁决交互 | 不直接导入私有 `_` 模块；不得将 `test` 分区传入搜索 |
+| **Sprint 引擎（`sprint-engine`）** | 编排分类程序构建、零推理预检、搜索与独立评价、离线回放、诊断与复核快照、CAS 幂等与取消裁决 | 不托管真实模型网关、鉴权、账单数据库或生产在线流量 |
+| **DSPy（`3.5.1`）** | 提供 `Signature`、`Example`、`Prediction`、`Predict`、JSON Adapter 与每线程上下文机制 | 不直接承担任务持久化、修订冲突控制或证据摘要对齐 |
+| **优化器后端（当前内置 `GEPA 0.1.4`）** | 作为 `optimization` 领域下的一种内置搜索实现，执行候选演化与合并 | 领域语义与契约不与 GEPA 强绑定，不直接读写存储 |
+
+<ArchitectureExplorerCard />
+
+## L1 系统边界与外部依赖全景
+
+<LikeC4Embed
+  viewId="index"
+  title="L1 系统边界与外部依赖全景"
+  height={420}
+  caption="关键约束：独立 test 分区严禁进入优化搜索（INV-001）；调用方仅从 sprint.engine 导入（INV-011）。"
+/>
+
+## 文档导航
+
+<Cards>
+  <Card icon={<Rocket />} title="安装与接入指南" href="/docs/engine/quickstart/">
+    包安装方式、旧版迁移说明与基于 examples/offline.py 的五步接入流程。
+  </Card>
+  <Card icon={<Boxes />} title="七大领域与模块边界" href="/docs/engine/domains/">
+    自动投影 7 个领域与 32 个源码文件、允许依赖方向及 L3 交互视图。
+  </Card>
+  <Card icon={<Workflow />} title="核心执行链路" href="/docs/engine/workflows/">
+    optimize(mode="run")、诊断复核闭环与跨进程恢复的动态流程与并发围栏。
+  </Card>
+  <Card icon={<Sparkles />} title="能力状态与路线图" href="/docs/engine/capabilities/">
+    CAP-001..CAP-012 能力矩阵、状态图例与 Issues #15–#18 演进规划。
+  </Card>
+  <Card icon={<ShieldCheck />} title="硬不变量与门禁体系" href="/docs/engine/invariants/">
+    INV-001..INV-015 硬不变量清单与确定性 Harness 校验门禁。
+  </Card>
+  <Card icon={<Code2 />} title="公共 API 与持久化契约" href="/docs/engine/api/">
+    稳定性承诺、Griffe 自动投影公共 API 参考与 103 项 v1 线协议类型守卫。
+  </Card>
+  <Card icon={<GitBranch />} title="多 Agent 协同与 OpenSpec" href="/docs/engine/governance/">
+    Layered SSOT、人类/Agent 双视图、Issue↔OpenSpec 联动与 4 个跨工具技能。
+  </Card>
+</Cards>
+
+<Callout type="warn" title="历史设计档案说明">
+  早期的 45 篇 V0.1 逐章设计稿（含旧包名 `classification_engine`）已冻结为只读档案，请前往 [V0.1 历史设计方案（已冻结）](/docs/archive/engine-v0-design/architecture/) 查阅设计演化背景；当前实现与契约一律以本目录、`architecture/registry/` 及 [交互式架构浏览器](/docs/architecture/) 为准。
+</Callout>

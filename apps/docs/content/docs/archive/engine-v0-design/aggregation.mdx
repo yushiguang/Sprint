@@ -1,0 +1,78 @@
+---
+title: 5.2　多 Target 如何合成单个 Score
+description: 明确主目标、加权平均、自定义级联与任一必需输出失败时的处理顺序。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+假设同一条短评需要识别语言和独立完整性。两个 Target 都有真值，前者用精确匹配，后者用[评分矩阵](/docs/archive/engine-v0-design/scoring)。两个得分并不等于两次 GEPA 样本评估；一次执行整份程序仍需要一个标量。
+
+## 先判断能不能评分
+
+**任一必需 Target 输出缺失、解析失败或标签越界，整条样本判零。** 所有 Target 正式得分置零，跳过正常 Scorer 和聚合器。可观察到的局部正确结果仅用于诊断。该规则优先于主目标选择，即使非法字段权重为零也不能绕过。
+
+| 输出 | 程序状态 | 正式处理 |
+| --- | --- | --- |
+| 两个标签都合法，语言判错 | `VALID` | 正常评分和聚合 |
+| 缺语言标签，完整性正确 | `MISSING_LABEL` | 全部为零 |
+| 未知语言标签 | `INVALID_LABEL` | 全部为零 |
+| 无法解析结构 | `FORMAT_ERROR` | 全部为零，另记格式失败 |
+| [历史预测](/docs/archive/engine-v0-design/replay)已确认为无效输出，具体原因未保留 | `INVALID_OUTPUT` | 全部为零，不推断具体失败类型 |
+| 标签合法，缺可选依据或置信度 | `VALID` | 正常评分，不因辅助字段缺省扣分 |
+| 服务超时或鉴权失败 | 执行异常 | 由运行层处理，不能假装成业务误判或已完成报告 |
+
+只有真正有监督要求的字段才应声明为 Target。若语言只是可选中间特征，根本不需要把它注册成第二个分类目标。
+
+## 再决定如何聚合
+
+单 Target 直接使用其得分，多 Target 必须显式指定策略。`EvaluationPolicy.scorers` 按 Target 名称配置，未指定的使用 `ExactMatchScorer`。以下为接口草案：
+
+```python
+@dataclass(frozen=True)
+class AggregationContext:
+    example: dspy.Example
+    prediction: dspy.Prediction
+    scores: Mapping[str, float]
+
+class ScoreAggregator(Protocol):
+    def __call__(self, context: AggregationContext) -> float: ...
+
+primary = PrimaryTargetAggregator(target="completeness")
+weighted = WeightedAverageAggregator(weights={"language": 3, "completeness": 7})
+
+def cascade(context):
+    if context.scores["language"] < 1:
+        return 0.0
+    return context.scores["completeness"]
+```
+
+主目标只读指定分数。若修复上游不改变下游，标量持平，默认严格改善不会放行；整批已满分甚至可能跳过。自定义级联可以规定上游必须正确。聚合结果必须是 `[0, 1]` 内的有限值。
+
+加权平均为 $s=\sum_i w_i s_i/\sum_i w_i$。初始化检查权重与 Target 对齐，均非负且有限、总和为正，再归一化。`3:7` 与 `0.3:0.7` 等价。
+
+| 语言得分 | 完整性得分 | 主目标 | 加权平均 | 上游必须正确 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | 1 | 0.70 | 0 |
+| 1 | 0.6 | 0.6 | 0.72 | 0.6 |
+| 1 | 1 | 1 | 1 | 1 |
+
+第一行变成第二行，完整性由对变错，整体加权分却上升。因为 A→B 的实际损失是 `0.7 × 0.4 = 0.28`，小于修好语言带来的 0.30。配置权重要结合矩阵看，不能仅按模块重要程度排序。
+
+## 保留分解，不累计全局计数
+
+```python
+@dataclass(frozen=True)
+class ScoringResult:
+    score: float
+    target_scores: Mapping[str, float]
+    status: PredictionStatus
+    error_message: str | None = None
+
+    @property
+    def valid(self) -> bool:
+        return self.status == PredictionStatus.VALID
+```
+
+`VALID` 表示预测合法，不等于正确。比如合法误报和格式失败可能同为零分，但反思材料、有效率及错误分析完全不同。`ScoringResult` 是计算结果，不是一次新增推理事件。同一轨迹再次请求反馈时不得重复记账。

@@ -1,0 +1,96 @@
+---
+title: 11.2　依赖锁定与兼容范围
+description: 核对已安装的 DSPy、GEPA 元数据，区分上游允许安装、离线实验通过和业务支持的版本组合。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+业务服务准备升级 Python。只看 DSPy 的安装要求，Python 3.15 似乎可用；但本方案还要运行 GEPA。应该以两者的交集，还是以实际跑过的版本为准？
+
+**安装时先看交集，声明支持时再看验证结果。** 首版以 CPython 3.12、`dspy==3.5.1`、`gepa==0.1.4` 为初始验证组合。本手册离线实验使用 Linux x86-64、CPython 3.12.3。这里记录的是复现实验的版本，不要求业务把安全补丁降回 3.12.3。
+
+## 离线实验：读取已安装包的声明
+
+在[第 5.7 节的独立环境](/docs/archive/engine-v0-design/integration)中运行。`importlib.metadata` 读取本地安装信息，不访问包索引。断言针对这两个固定版本，升级时重新核对，不把字符串比较当作通用依赖解析器。
+
+```python
+from importlib.metadata import distribution
+from sys import version_info
+
+dspy = distribution("dspy")
+gepa = distribution("gepa")
+assert version_info[:2] == (3, 12)
+assert (dspy.version, gepa.version) == ("3.5.1", "0.1.4")
+assert set(dspy.metadata["Requires-Python"].split(",")) == {">=3.10", "<3.16"}
+assert set(gepa.metadata["Requires-Python"].split(",")) == {">=3.10", "<3.15"}
+rules = [r for r in dspy.requires if r.startswith("gepa") and "extra ==" not in r]
+assert rules == ['gepa<0.2.0,>=0.1.4; python_version < "3.15"']
+```
+
+| 范围 | 能得出的结论 |
+| --- | --- |
+| DSPy 3.5.1 | 声明 Python 3.10 至 3.15；常规安装只在 Python 低于 3.15 时要求 GEPA |
+| GEPA 0.1.4 | 声明 Python 3.10 至 3.14 |
+| 两者交集 | 3.10 至 3.14 只是候选范围，不代表所有平台、间接依赖和本包都通过测试 |
+| 首版设计 | 先把发行包限制在已验证的 3.12 系列，其他小版本逐项扩展 |
+
+业务若运行 Python 3.15，不能因为能 `import dspy` 就认为可运行本方案。遇到宿主依赖冲突，先尝试在隔离的 Worker 环境安装已验组合，通过[业务任务和结果引用](/docs/archive/engine-v0-design/execution)交接。不使用 `--no-deps` 掩盖版本冲突，也不改业务主进程的全局环境。
+
+## 发行声明和环境锁是两件事
+
+拟议 `pyproject.toml` 的运行时片段，示例名与版本号用于说明，并非已发布的包：
+
+```toml
+[project]
+name = "classification-engine"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "dspy==3.5.1",
+  "gepa==0.1.4",
+]
+```
+
+DSPy 已依赖 GEPA，为什么显式再列一次？包直接依赖其回调、停止行为和结果语义。DSPy 允许的 `0.1.x` 范围可能解析到从未验过的版本。先精确约束这两个直接依赖，代价是与已有业务环境更容易冲突；验证通过多个组合后再考虑放宽。
+
+- **运行时依赖**只声明直接使用的库。模型边界从 `dspy.lm15` 导入请求和响应，不依赖 `dspy._vendor` 私有路径。当前[自定义模型后端](/docs/archive/engine-v0-design/models)不要求另装某个供应商 SDK；由业务网关决定它自己的依赖。
+- **开发与构建依赖**分开管理。拟用 `pytest` 管理用例和测试数据，构建工具与类型、风格检查工具不放进业务运行时依赖。发布时检查 wheel 元数据，防止测试依赖意外进入安装要求。
+- **可复现环境**另外锁定经解析的间接依赖、来源与制品校验信息，区分运行和测试环境。锁文件随实现代码评审，记录 Python、平台和安装工具版本。发行包本身不会替宿主强制采用这份锁；业务应在自己的环境中再做兼容性验证。
+
+## 离线实验：检查依赖接口是否仍存在
+
+以下仅检查本方案实际使用的部分参数。用 `bind` 核对位置参数和关键字形式；不构造优化器，不发请求。若把底层 `frontier_type` 直接当成 `dspy.GEPA` 构造参数，应当能在这一步发现。
+
+```python
+from inspect import signature
+import dspy
+import gepa
+from dspy.lm15 import Request, Response, Usage
+from dspy.teleprompt.gepa import InstructionProposer
+
+options = {"frontier_type": "objective", "cache_evaluation": False,
+           "callbacks": [], "stop_callbacks": []}
+signature(dspy.GEPA).bind(
+    metric=object(), max_metric_calls=10, track_stats=True,
+    num_threads=1, use_merge=False, reflection_lm=object(),
+    instruction_proposer=object(), gepa_kwargs=options,
+)
+signature(dspy.GEPA.compile).bind(object(), student=object(),
+                                  trainset=[], valset=[])
+assert options.keys() <= signature(gepa.optimize).parameters.keys()
+assert "frontier_type" not in signature(dspy.GEPA).parameters
+assert {"engine", "cache", "num_retries"} <= signature(dspy.LM).parameters.keys()
+signature(InstructionProposer.__call__).bind(object(), {}, {}, [])
+assert all(isinstance(cls, type) for cls in (Request, Response, Usage))
+```
+
+`bind` 不验证值域，也不说明参数真的被转发。比如 `track_stats` 仍可传入，但若某次升级改变了候选顺序或缺键平均方式，签名检查仍会通过。下一节用[真实 `compile` 和独立算法对照](/docs/archive/engine-v0-design/contract-tests)验证行为。
+
+## 版本升级的顺序
+
+1. 先在原锁定环境运行旧用例并保留结构化结果，再新建候选环境。尽量只改变一个变量；解析器要求联动升级时记录整个变更集合。
+2. 检查依赖一致性、公共导入、签名和默认值，再运行[搜索、事件与恢复用例](/docs/archive/engine-v0-design/compatibility)。依赖管理器报告无冲突，只说明已安装版本满足声明。
+3. 在新环境读取旧版合成资产并验证渲染、预测和评分。分清发行包版本、`OptimizationEvent.schema_version`、`ProgramAsset.schema_version` 与业务数据版本；它们不必同步递增。旧数据读不回来时明确迁移或保留旧环境。
+4. 核对[接入验收](/docs/archive/engine-v0-design/release-tests)后，才更新支持矩阵、运行锁和实验说明。未通过的组合不进入支持范围。遇到必须升级的安全修复时加速这套验证，不能因为已有精确锁就长期忽略上游修复。

@@ -1,0 +1,155 @@
+---
+title: 5.5　独立评价、报告和原版对比
+description: 按统一分母计算核心指标，逐条保留失败和退化证据，让评价器能够脱离优化运行。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+`DatasetEvaluator` 是独立公共能力。新标注到达、人工改了指令、模型版本更换或需要复核历史候选时，都可以单独执行 `evaluator.evaluate(program=program, dataset=testset)`，不启动 GEPA。已经有同批预测时，用 [`evaluate_predictions`](/docs/archive/engine-v0-design/replay) 直接复算。两种方式都需要真值；生成学生训练标签是[另一个用例](/docs/archive/engine-v0-design/production)。
+
+## 先对齐，再统计
+
+`engine.run` 在同一份 `test` 上独立评价全部入池程序，包括索引 0 的原版，不能再次单独执行一遍原版。每条预测经过同一个 `SampleEvaluator`，一边累计 `EvaluationStatistics`，一边输出 `PredictionRecord`。如果 50 个版本各跑 10,000 条，就有 50 万次样本执行，不能用搜索预算代替这个开销，也不能为了节省成本擅自截取验证均分 Top-K。
+
+若需另行安排这笔开销，改用 [`engine.search`](/docs/archive/engine-v0-design/domain) 并保存候选。业务随后可逐个恢复程序，用同一评价策略和快照调用 `DatasetEvaluator`。只评价部分程序时报告必须说明覆盖范围。不能从 `validation_sample_scores` 逆推预测和理由，更不能把验证得分填入独立报告。
+
+沿用[六条预测](/docs/archive/engine-v0-design/objectives)。行是真值，列是预测，K 个业务标签外再加一个内部无效列：
+
+| 真值 / 预测 | A | B | C | INVALID | 真实数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 1 | 1 | 0 | 1 | 3 |
+| B | 1 | 0 | 0 | 0 | 1 |
+| C | 0 | 1 | 1 | 0 | 2 |
+| 预测数 | 2 | 2 | 1 | 1 | 6 |
+
+多 Target 任一必需目标失效，每个 Target 都记入自身真值行的 `INVALID` 列。行和为真实支持数，列和为预测数，对角线是 TP。`INVALID` 不是业务标签，不算入宏平均的类别集合。实际存储用独立状态避免与用户的同名标签碰撞。
+
+### 离线实验：分母与缺失值
+
+```python
+def ratio(n, d):
+    return n / d if d else None
+
+def summarize(cm):
+    n = len(cm)
+    assert n and all(len(row) == n + 1 for row in cm)
+    total = sum(map(sum, cm))
+    assert total > 0
+    stats = []
+    for i, row in enumerate(cm):
+        tp = row[i]
+        actual = sum(row)
+        predicted = sum(r[i] for r in cm)
+        stats.append((ratio(tp, predicted), ratio(tp, actual),
+                      ratio(2 * tp, actual + predicted)))
+    macro = sum(s[2] for s in stats) / n if all(map(sum, cm)) else None
+    accuracy = sum(row[i] for i, row in enumerate(cm)) / total
+    valid_rate = (total - sum(row[-1] for row in cm)) / total
+    return stats, macro, accuracy, valid_rate
+
+rows, macro, accuracy, valid = summarize([[1,1,0,1], [1,0,0,0], [0,1,1,0]])
+assert rows == [(1/2, 1/3, 2/5), (0, 0, 0), (1, 1/2, 2/3)]
+assert round(macro, 4) == 0.3556 and accuracy == 2/6 and valid == 5/6
+assert summarize([[0,1,0], [0,1,0]])[0][0] == (None, 0, 0)
+assert summarize([[1,0,0], [0,0,0]])[1] is None
+```
+
+P、R、F1 各按自己的分母处理，不能因为 P 未定义就把 F1 也判空。正式报告采用以下规则：
+
+| 真实数 | 预测数 | P | R | F1 |
+| --- | --- | --- | --- | --- |
+| 正 | 零 | `None` | 0 | 0 |
+| 零 | 正 | 0 | `None` | 0 |
+| 零 | 零 | `None` | `None` | `None` |
+
+预定类别中只要有一类真实支持数为零，Macro-F1 就标为 `None`，即使该类存在误报。这样所有版本都用同一类别集合。部分教学算例会将未定义项按零处理；本方案不沿用那个口径。
+
+## 报告契约
+
+核心字段默认全部计算，不要求用户逐项点选。接口草案：
+
+```python
+@dataclass(frozen=True)
+class LabelMetrics:
+    precision: float | None
+    recall: float | None
+    f1: float | None
+    support: int
+    predicted_count: int
+    tp: int
+    fp: int
+    fn: int
+
+@dataclass(frozen=True)
+class TargetMetrics:
+    accuracy: float
+    macro_f1: float | None
+    mean_score: float
+    confusion_matrix: Mapping[str, Mapping[str, int]]
+    invalid_by_gold: Mapping[str, int]
+    label_metrics: Mapping[str, LabelMetrics]
+
+@dataclass(frozen=True)
+class EvaluationReport:
+    run_id: str
+    search_run_id: str | None
+    candidate_id: str
+    prediction_source: Literal["program", "replay"]
+    dataset_version: str | None
+    split: str
+    total_count: int
+    valid_count: int
+    invalid_count: int
+    valid_output_rate: float
+    mean_score: float
+    exact_match_accuracy: float
+    targets: Mapping[str, TargetMetrics]
+    custom_metrics: Mapping[str, float | None]
+    runtime_statistics: RuntimeStatistics
+    records: tuple[PredictionRecord, ...] | None
+```
+
+`confusion_matrix` 只存合法标签之间的计数。展示时附加的无效列取自 `invalid_by_gold`；若业务标签本身叫 `INVALID`，展示为两个有明确来源的列。每行合法格之和加上该行无效数才是支持数。每个 Target 的 `sum(invalid_by_gold.values())` 必须等于报告的 `invalid_count`。
+
+`run_id` 标识本次评价执行。`run` 内部评价时 `search_run_id` 与它相同；独立评价历史候选时可传 `candidate_ref=(search.run_id, candidate.candidate_id)` 保留来源。直接评价没有搜索来源的程序时，`search_run_id=None`，`candidate_id="0"` 只在本次调用内有效。详见[执行标识](/docs/archive/engine-v0-design/lifecycle)。[运行统计](/docs/archive/engine-v0-design/usage)只包含这次评价此程序的耗时与用量，不混入搜索费用。
+
+程序级 `mean_score` 是聚合后的平均分，目标级的是该目标分数平均值。`exact_match_accuracy` 要求所有 Target 同时合法且正确，不能由多个目标各自的混淆矩阵反推，必须逐条累计。自定义 `additional_metrics` 允许基于已有统计和预测计算，不允许额外模型推理。复杂切片或小众指标可在包外计算；没有记录概率就无法事后重建概率校准曲线。
+
+## Baseline 是修复与退化的坐标
+
+默认按快照、分区、`sample_id` 一一对齐，先确认覆盖一致且无重复。原版答对 850/1000，新版答对 880/1000，可以同时发生以下四件事：
+
+| 两者都对 | 旧错新对 | 旧对新错 | 两者都错 |
+| ---: | ---: | ---: | ---: |
+| 780 | 100 | 70 | 50 |
+
+净改善 30 条不代表只变了 30 条。`EvaluationComparison` 保留原版与候选 ID、指标差值（新减旧）、四类计数。任一侧指标未定义则差值也未定义。另记 Score 变化：两者都错也可能从高损失改成低损失。首版不做所有版本的两两比较。
+
+### 分开执行也能比较
+
+接口草案。`run` 与[中断补评](/docs/archive/engine-v0-design/result-delivery)共用 `compare_reports` 的对齐和统计规则。`baseline_records`、`candidate_records` 缺省时取报告内的记录。按任务主键调用 `engine.compare_results` 时，引擎自动从存储按冻结顺序读取已确认明细。只有直接调用下面的纯函数且使用外存时，才需要提供迭代器，不给只写的 `PredictionSink` 强加读取职责。
+
+```python
+@dataclass(frozen=True)
+class EvaluationComparison:
+    baseline: tuple[str, str]   # (评价 run_id, candidate_id)
+    candidate: tuple[str, str]
+    both_correct: int
+    fixed: int
+    regressed: int
+    both_wrong: int
+    mean_score_delta: float
+    metric_deltas: Mapping[tuple[str, ...], float | None]
+
+comparison = compare_reports(
+    baseline_report, candidate_report, dataset=testset,
+    baseline_records=load_confirmed(baseline_report),
+    candidate_records=load_confirmed(candidate_report),
+)
+```
+
+`dataset` 为[单分区快照](/docs/archive/engine-v0-design/data)。调用方先核实模型、程序来源与策略版本，函数核对快照版本、分区、目标、标签和指标集合。按 `sample_id` 对齐，逐条核对候选 ID、金标、状态和唯一覆盖，拒绝缺失、额外、重复或来源不明的明细。正确指整体合法且所有标签同时答对，不是 `score > 0`。`metric_deltas` 按路径索引，如 `("targets", "completeness", "A", "recall")`。自定义指标缺少任一侧值时差值为 `None`。汇总对不上明细则拒绝比较，不重新推理。
+
+逐样本记录另带候选 ID、样本 ID、实体 ID、真值和预测映射、总分及分目标得分、状态、可选短依据和置信度、调用关联 ID。默认由 `records` 返回，配置[批次接收端](/docs/archive/engine-v0-design/prediction-delivery)时由业务确认保存，`records=None`。两种方式都不要求报告持有全量原文。有效与无效预测之和应等于应评数；服务中断造成未执行的行要明确报告未完成，不能删行后出一份看似正常的完成报告。

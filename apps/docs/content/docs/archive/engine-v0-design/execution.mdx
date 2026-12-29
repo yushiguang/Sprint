@@ -1,0 +1,112 @@
+---
+title: 7.2　同步入口、异步调用与业务调度
+description: 同步的 compile 怎样在异步服务里运行？区分等待者、执行线程、DSPy 样本并发和网关限额。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+`engine.search`、`engine.run` 及 `DatasetEvaluator` 的 `evaluate` 和 [`evaluate_predictions`](/docs/archive/engine-v0-design/replay) 都是同步方法。调用方拿到返回值时，对应工作已完成；需要后台运行的业务负责持有执行句柄。包内没有任务队列，也没有另一套异步搜索循环。
+
+## 为什么同步入口仍可并发
+
+以同时评价两份书评提示词为例：业务给两个 Worker 各派一个独立评价任务，每个任务指定 `num_threads=4`。两批合计最多可占用 8 个样本执行线程。若网关只允许 5 个并发请求，其他请求仍要等。一个样本还可能先识别语言再分类，重试和反思也会产生请求，不能把 8 当成每秒请求数。
+
+| 层次 | 控制对象 | 首版约定 |
+| --- | --- | --- |
+| 业务调度 | 同时执行的任务数 | 领取任务、排队、公平性、进程隔离和租约由业务负责；任务历史由引擎写入注入的存储 |
+| 引擎 | 一个任务的阶段与候选顺序 | 搜索完成后才评价。`run` 先评原版，再按候选顺序逐个评，不套第二层候选线程池 |
+| DSPy / 样本执行器 | 单批样本并发 | 搜索由官方实现调度；独立评价采用有界批次，按样本 ID 收集，不按完成顺序拼接 |
+| 模型网关 | 每次真实请求 | 跨任务共享配额，区分任务与反思模型；限流、超时和计费不由线程数代替 |
+
+接口草案。线程数属于运行环境，不是 `GEPAConfig` 的业务策略：
+
+```python
+@dataclass(frozen=True)
+class RuntimeConfig:
+    num_threads: int = 1
+    evaluation_num_threads: int | None = None
+
+runtime = RuntimeConfig(num_threads=1, evaluation_num_threads=16)
+engine = OptimizationEngine(task_lm=task_lm, reflection_lm=reflection_lm,
+                            runtime=runtime, event_handler=on_event)
+```
+
+显式设置的线程数必须为正整数，排除布尔值。DSPy 3.5.1 的全局线程数默认是 8；包显式把 `runtime.num_threads` 传给 `dspy.GEPA`，首版默认 1。未通过[慢项隔离门禁](/docs/archive/engine-v0-design/failures)时搜索只接受 1。独立评价优先用 `evaluation_num_threads`，未指定则沿用 `num_threads`。上例 `run` 串行搜索，随后每个候选的评价批次最多并行 16 条；[同一输入生成三份回答](/docs/archive/engine-v0-design/cache)不会因此变成三线程。提高并发前需验证 LM、Adapter、自定义模块和策略的线程安全。
+
+业务网关可以阻塞等待配额，但等待期间仍占用样本线程。假设等了 100 秒才获准发送，推理又花了 40 秒；即使网关请求没有超时，DSPy 观察到的这条样本也已运行约 140 秒。在并行批次只剩少量任务时，可能触发[慢样本重复提交](/docs/archive/engine-v0-design/failures)。网关的[排队、传输超时与重试](/docs/archive/engine-v0-design/retries)和 DSPy 的样本重投是两套机制。
+
+## 运行环境在哪里绑定
+
+每次调用独占运行上下文、控制器和统计对象。需要推理时按任务独立构建或复制程序，在实际执行线程中进入 `dspy.context(lm=..., adapter=...)`。只有搜索才新建优化器，反思走单独指定的 LM。独立评价的自建线程也显式绑定相应上下文；历史预测回放不绑定模型。不要在各 Worker 间轮流调用全局 `dspy.configure`。
+
+DSPy 3.5.1 的 `dspy/utils/parallelizer.py` 在并行 Worker 内设置并恢复父级 DSPy 覆盖值。这不等于任意线程池都会传播业务自己的上下文，也不保证被引用的客户端被复制。直接把 `run_id`、错误记录和用量接收者绑定到本次执行的适配器；不要从全局“当前任务”推断归属。共享的连接池由创建方关闭。
+
+## 异步服务中，谁在等待谁
+
+短任务可以在线程里执行。以下为业务接口草案：`jobs` 由宿主管理，以强引用保留执行句柄，接收最终返回或异常，并在完成后释放并发名额。先取得名额再提交，避免把不受限的任务堆到默认线程池。
+
+```python
+async def submit_review_job(task, jobs):
+    slot = await jobs.reserve()
+    control = ExecutionControl()
+    worker = asyncio.create_task(
+        asyncio.to_thread(engine.run, task, control=control)
+    )
+    jobs.track(control.run_id, worker, control, slot)
+    return control.run_id
+
+async def wait_for_result(run_id, jobs):
+    return await asyncio.shield(jobs.worker(run_id))
+
+def cancel_job(run_id, jobs):
+    return jobs.control(run_id).request_cancel()
+```
+
+这里只展示所有权；实际宿主还需处理提交失败回收名额、注册原子性与已完成任务查询。`shield` 隔离的是等待者的取消。HTTP 断开、等待超时，默认只结束本次等待。用户明确取消任务时，业务发送[协作取消请求](/docs/archive/engine-v0-design/cancellation)，仍要接收 Worker 的最终结果。不要对执行句柄直接 `cancel()`：可能丢掉最终异常或部分结果，线程却继续产生费用。
+
+### 离线实验：取消等待不等于停止线程
+
+Python 3.12 脚本。用 `started`、`release` 和 `finished` 分别标记启动、放行和结束，不依赖模型延迟。特意不加 `shield`，演示直接取消 `to_thread` 外层任务的后果。
+
+```python
+import asyncio
+from threading import Event
+
+async def probe():
+    loop = asyncio.get_running_loop()
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = Event()
+    completed = []
+
+    def work():
+        loop.call_soon_threadsafe(started.set)
+        if release.wait(timeout=10):
+            completed.append("书评评价结束")
+        loop.call_soon_threadsafe(finished.set)
+
+    waiter = asyncio.create_task(asyncio.to_thread(work))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        waiter.cancel()
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            pass
+        assert waiter.cancelled() and not finished.is_set()
+    finally:
+        release.set()
+    await asyncio.wait_for(finished.wait(), timeout=5)
+    assert completed == ["书评评价结束"]
+
+asyncio.run(probe())
+```
+
+这证明的是 Python 的线程行为，不是远端模型一定会完成。若请求真的需要被中断，要看供应商与网关能力；客户端断开也不能证明服务端没有计费。
+
+## 长任务交给独立 Worker
+
+生产上建议由业务 Worker 直接同步调用。队列消息携带 `task_id`、预分配的 `run_id`、操作、期望修订号及可选基线程序 ID。Worker 注入已授权的存储、可信注册表与本次所需模型，传入 `ExecutionControl(run_id=…)`。引擎按主键恢复配置、校验引用并提交结果。不要通过队列发送带锁、连接或闭包的 `ClassificationTask`，也不要在 Worker 里重写历史关联逻辑。
+
+控制器是进程内对象。跨进程控制由业务把带 `run_id` 的命令转给持有该次执行的 Worker，由本地监听线程设置标记；不要在 Metric 或停止函数里逐题访问数据库。过期命令不能取消下一次重试。若 Worker 丢失，按[异常与恢复约定](/docs/archive/engine-v0-design/failures)核对结果，不能假装已协作取消。

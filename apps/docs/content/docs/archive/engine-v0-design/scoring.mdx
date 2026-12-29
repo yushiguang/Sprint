@@ -1,0 +1,81 @@
+---
+title: 5.1　Scorer：给一次分类定价
+description: 从 A 类误报与漏判的交换比例，推导评分矩阵、默认值和可注入的单目标评分函数。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+对单个 Target，Scorer 只回答“这一次预测值多少分”。它不累积混淆矩阵，不生成反思材料，也不决定是否交付。默认精确匹配；需要区别对待不同方向的错误时，再配置矩阵或自定义函数。
+
+## 从业务代价反推矩阵
+
+短评任务希望提高 A 的 Precision。把实际为 B 或 C 的短评判为 A 都会向正例混入噪声，因此重点惩罚 **A 列**的非对角元素。如果要减少 A 漏判，则关注 **A 行**。下面是教学数值：
+
+| 真值 / 预测 | A | B | C |
+| --- | ---: | ---: | ---: |
+| A | 1 | 0.6 | 0.4 |
+| B | 0 | 1 | 0.5 |
+| C | 0 | 0.5 | 1 |
+
+混淆矩阵 $C$ 是实测次数，评分矩阵 $S$ 是运行前给定的效用。合法预测的得分为 $S_{y,\hat y}$，损失为 $1-S_{y,\hat y}$。整批均分为 $\sum_{ij} C_{ij} S_{ij}/N$，失败样本贡献 0，仍计入总数。对角线为 1、其余为 0 就是精确匹配。
+
+### 离线实验：正确数下降，为什么还会接受？
+
+```python
+matrix = {
+    "A": {"A": 1, "B": 0.6, "C": 0.4},
+    "B": {"A": 0, "B": 1, "C": 0.5},
+    "C": {"A": 0, "B": 0.5, "C": 1},
+}
+gold = "AAAABBBCCC"
+parent, child = "AAAAABBCCC", "BBAABBBCCC"
+
+def total(pred):
+    return sum(matrix[y][p] for y, p in zip(gold, pred, strict=True))
+
+assert total(parent) == 9.0
+assert total(child) == 9.2
+```
+
+| 版本 | Accuracy | A Precision | A Recall | 平均效用 |
+| --- | ---: | ---: | ---: | ---: |
+| 父代 | 90% | 80% | 100% | 0.90 |
+| 子代 | 80% | 100% | 50% | 0.92 |
+
+修复 1 次 B→A 收回 1 分，新增 2 次 A→B 只损失 0.8。GEPA 默认在相同小批比较标量总分，子代通过只是取得全验资格。若这不是业务愿意接受的交换，应调整代价，而不是期望一个 Precision 目标自动保证 Recall。[搜索目标](/docs/archive/engine-v0-design/objectives)和[业务准出](/docs/archive/engine-v0-design/selection)分别解决不同问题。
+
+## 接口与校验
+
+接口草案，内置与自定义 Scorer 使用同一上下文：
+
+```python
+@dataclass(frozen=True)
+class ScoringContext:
+    example: dspy.Example
+    prediction: dspy.Prediction
+    target: ClassificationTarget
+    gold_label: str
+    predicted_label: str
+
+class Scorer(Protocol):
+    def __call__(self, context: ScoringContext) -> float: ...
+
+class ExactMatchScorer:
+    def __call__(self, context):
+        return float(context.gold_label == context.predicted_label)
+
+@dataclass
+class MatrixScorer:
+    matrix: Mapping[str, Mapping[str, float]]
+
+    def __call__(self, context):
+        return self.matrix[context.gold_label][context.predicted_label]
+```
+
+- 初始化时检查矩阵行列恰好覆盖该 Target 的全部标签，无未知键或隐式补零。分值有限且在 `[0, 1]`，正确为 1，错误严格小于 1。对应 DSPy 的 `perfect_score=1` 和 `failure_score=0`，避免错误样本被当成满分而跳过反思。
+- 自定义函数可读取已知语言或风险特征，仍要满足同一分数契约。每次返回都校验；NaN 或越界代表策略错误，应中止并指出配置问题，不能裁剪成合法预测。
+- 预测是否合法由 `SampleEvaluator` 先判定。缺失或非法不交给矩阵查表。人工缺标在任务启动前就应被发现。
+
+假设 500 条中 A 有 450 条、C 只有 10 条。两类召回都提高 10 个百分点，分别多答对 45 条与 1 条。改变样本配比影响反思机会，改变矩阵影响单次错误代价，类别加权又会改变汇总贡献。三者可能重复补偿。引擎不依据标签分布静默修改用户的数学定义。

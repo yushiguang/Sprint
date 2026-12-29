@@ -1,0 +1,183 @@
+---
+title: 10.6　只凭任务主键恢复与查询
+description: 业务注入一个存储适配器，Engine 按任务版本管理数据集、程序、样本集、执行历史与结果。只读查询不需要模型。
+---
+
+<Callout type="warn" title="历史设计档案（已冻结）">
+  本文档为 V0.1 早期设计方案的只读归档，不再随代码同步更新。当前权威实现与架构请查阅[新版引擎文档](/docs/engine/)与[交互式架构视图](/docs/architecture/)。
+</Callout>
+
+标注服务重启后只拿到一个 `task_id`。它要查上轮哪些书评可能标错，不应该先找搜索记录、反序列化模型、拼接样本表，再实现一遍筛选规则。**业务提供已授权的存储；引擎保存对象、维护关联，按任务主键还原只读视图。** 这条路径是 V0.1 的常规接入方式。
+
+## 在另一个进程打开任务
+
+接口草案。`storage` 已绑定当前租户和调用者权限。以下代码既不需要创建模型客户端，也不需要业务进程持有上次返回的任何 Python 对象。
+
+```python
+reader = OptimizationEngine(storage=storage)
+task = reader.load_task(task_id)
+datasets = task.datasets.list()
+programs = task.programs.list()
+history = task.runs.list()
+
+for run in history.items:
+    if run.status == "SUCCEEDED" and run.has_sample_sets:
+        result = task.results.get(run.run_id)
+        page = task.samples.query(
+            ref=result.sample_sets.ref, target="completeness",
+            any_tags=("SUSPECTED_LABEL",), limit=30,
+        )
+        break
+```
+
+`load_task` 获取该任务最新一次**已提交**的目录，返回固定在 `task.revision` 的 `TaskView`。指定 `revision=` 可重读旧版本。目录保存各类对象的索引引用，不是把所有明细塞进一行。旧视图在翻页时不跟着新提交漂移；看新数据再次调用 `load_task`。示例只查看首屏，完整遍历沿 `next_cursor` 继续。
+
+| 从 `task` 访问 | 引擎还原什么 |
+| --- | --- |
+| `definition`、`revision` | 任务定义、分类目标、标签与特征版本、当前数据快照、默认种子和各项策略的版本引用 |
+| `datasets.list()`、`datasets.get(version)` | 所有已登记的数据版本、分区、原始顺序、人工标注、可信状态、对照组及来源；按分区分页读取样本 |
+| `programs.list()`、`programs.get(program_id)` | 初始程序与历次入池候选的结构、参数、演示、父代及验证证据；返回程序资产视图，不执行自定义代码 |
+| `runs.list()`、`runs.get(run_id)` | 新到旧的搜索、完整运行、独立评价和回放，含执行条件、阶段、状态、用量、停止或错误原因及已封存部分 |
+| `results.get(run_id)` | 该次成功结果的只读视图，按模式提供搜索、报告、比较、样本集等；`records(candidate_id=…, cursor=…)` 分页读预测明细 |
+| `samples.list()`、`samples.query(...)` | [样本集](/docs/archive/engine-v0-design/sample-sets)版本、成员与依据，按目标和标签筛选；标注员首次查看时只返回获准的输入与规则 |
+| `diagnostics.get(ref)` | 该集合版本的完整诊断、复核理由与补样建议，包括没有任何成员的覆盖缺口 |
+
+列表和明细按需加载。游标绑定任务、修订号、排序和过滤条件。每次读取重新检查访问权限和引用归属；只允许沿当前目录可达的引用读取，不把拿到某个 ID 当作授权。跨租户、跨任务和错误版本不能串读。对象损坏、已过保留期或格式不兼容要指出不可用范围，不能返回空成功、换成最新版或悄悄请求模型重建。列表可读不代表该候选仍可执行。
+
+## 第一次创建和下一次执行
+
+创建时业务提供一次[任务定义、建模规则与数据](/docs/archive/engine-v0-design/domain)，引擎把 `ClassificationTask` 中可持久化的值和受控引用写成第一版，连同初始程序资产一起提交。首次创建只允许任务不存在，冲突不能覆盖旧任务。以后调用者不必重建 `ClassificationTask`。
+
+```python
+engine = OptimizationEngine(storage=storage, task_lm=task_lm,
+                            reflection_lm=reflection_lm)
+task = engine.load_task(task_id)
+selected = task.programs.get(program_id)
+search = engine.optimize(
+    task_id=task_id, baseline_program_id=selected.program_id,
+    expected_revision=task.revision,
+)
+```
+
+- `optimize` 默认 `mode="search"`，返回 `SearchResult`；显式 `mode="run"` 才追加测试评价，返回 `OptimizationResult`。省略基线时使用任务定义中指定的种子，**不自动选择上次的最高分程序**。任务内稳定的 `program_id` 由引擎分配并映射到原始资产；局部候选号 `"0"` 在不同执行中会重复，不能单独当主键。
+- 引擎在启动时锁定任务修订号，解析所选基线与当前数据、策略及执行配置，做[程序恢复验证](/docs/archive/engine-v0-design/restoration)和分区隔离检查。旧程序与新标注语义不兼容时拒绝执行。新一轮另分配 `run_id`，候选 `"0"` 关联所选历史程序，不复用旧搜索前沿。读取任务不启动执行。
+- `engine.add_samples(task_id, examples=…, expected_revision=…)` 和 `engine.apply_reviews(task_id, sample_set_ref=…, decisions=…, expected_revision=…)` 只接收新增开发数据或裁决，不要求业务回传整个数据集。引擎检查分区、重复、分组与标注版本，派生新快照，保留历史版本和未决复核记录。原执行始终指向它启动时的输入。
+- 同一任务下的 `engine.evaluate_program(task_id, program_id=…, split=…)` 和 `engine.replay_predictions(task_id, predictions=…, split=…)` 也登记历史，复用独立评价模式。前者只需任务模型，后者不请求模型。`engine.diagnose(task_id, plan=…)` 读取已登记的开发集报告与明细，提交诊断及样本集版本，不创建搜索。单独使用没有任务主键的底层接口，不自动进入任何任务历史。
+- 读取历史只需 `storage`。执行时另注入所需的模型、Adapter，以及自定义程序工厂和策略的可信注册表。引擎只存版本化标识和可校验配置，不保存密钥、活连接、任意闭包或可执行源码。创建时拒绝无法表示的定义；执行时缺依赖或版本不符，在请求模型前失败。业务仍决定权限、预算、复核、调度及发布。
+
+## 存储适配器不需要认识分类对象
+
+首版只要求一个 `TaskStorage`。它是业务实现的读写协议，不是业务模块要直接使用的查询接口。接口草案，`bytes` 表示由引擎编码的版本化内容，数据库与对象存储可以组合实现：
+
+```python
+class TaskStorage(Protocol):
+    def read_root(self, task_id: str, *, revision: int | None = None
+                  ) -> tuple[int, bytes] | None: ...
+    def put_object(self, task_id: str, key: str, data: bytes) -> None: ...
+    def read_object(self, task_id: str, key: str) -> bytes: ...
+    def commit_root(self, task_id: str, *, expected_revision: int,
+                    commit_id: str, data: bytes) -> int: ...
+    def find_commit(self, task_id: str, commit_id: str) -> int | None: ...
+```
+
+引擎负责领域格式、索引、分片、迁移兼容性与校验。存储负责权限、不可变读写、持久化和原子条件提交。`PredictionSink` 和样本集读写由引擎在这个适配器上实现，不再要求业务另外维护样本、程序或报告表。
+
+1. **写对象。** 引擎生成任务内唯一键，按类型、格式版本、所属任务和内容校验对象。相同键同内容可重送，异内容拒绝。先写数据、资产和索引页，确认可读，再发布新目录。暂存的孤立对象不对查询可见。
+2. **提交目录。** `expected_revision=0` 只用于创建。存储原子核对当前修订号与写入资格，追加新目录、记录提交号并推进当前版本。旧目录不可改。相同 `commit_id` 及相同请求重送先返回原修订号，异内容拒绝；其他过期写入报冲突，不能覆盖人工裁决。
+3. **处理确认丢失。** 用原提交号调用 `find_commit` 并核对原内容；需要重送时只发原提交。存储仍无法确认则报告提交待核对，不伪造成功或写相反终态。应用按任务主键和执行 ID 重新查询；不因一次网络超时重跑模型。
+
+## 执行历史什么时候可见
+
+首版同一任务只允许一个活动写入执行。引擎在首个模型请求前用条件提交登记 `run_id`、输入版本和执行归属。队列重送须用原 `ExecutionControl(run_id=…)` 中的 ID 创建新控制器；同 ID 同请求只核对原记录，参数冲突拒绝，不能再次计费。省略 `expected_revision` 时以入口读取的修订号为准，不同请求抢同一修订号只有一个能启动。运行期间可读历史，修改任务、提交裁决或启动下一轮需等当前执行释放占用。不同任务可并行。
+
+搜索封存、每份完整评价报告和最终结果分别提交。成功目录必须能解析所有必需引用；失败或取消保留已确认的[部分结果](/docs/archive/engine-v0-design/cancellation)，通过 `runs.get(run_id).partial` 读取，不从 `results.get` 冒充成功。`run` 进入测试前已持久化搜索资产。最终提交与释放占用在同一目录版本完成。实时进度仍由[事件推送](/docs/archive/engine-v0-design/progress)，不能从事件重建历史。
+
+若 Worker 突然消失，旧目录只说明最后确认的阶段。业务调度器先确认原租约失效、撤销旧写权限，再调用 `engine.mark_interrupted(task_id, run_id=…, expected_revision=…)`。引擎核对活动执行和提交记录后，把未完成执行记为异常中断并释放占用。过期 Worker 不得继续提交，未确认的提交不抢先改判。是否重新计费由业务决定。
+
+## 离线实验：重开任务、按需读取、拒绝旧写入
+
+下面用临时 SQLite 文件模拟目录和不可变对象。关闭写入连接后，用新连接和任务主键重建视图，不依赖先前的对象。实验验证版本固定、幂等、按需读取和引用隔离，不替代线上权限、故障注入或整包验收。
+
+```python
+import json
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from contextlib import closing
+
+def commit(db, task, expected, operation, index):
+    data = json.dumps(index, sort_keys=True)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        old = db.execute("SELECT rev, data FROM roots WHERE task=? AND op=?",
+                         (task, operation)).fetchone()
+        if old:
+            if old != (expected + 1, data):
+                raise ValueError("conflicting retry")
+            return old[0]
+        current, = db.execute("SELECT coalesce(max(rev),0) FROM roots WHERE task=?",
+                              (task,)).fetchone()
+        if current != expected:
+            raise ValueError("stale revision")
+        db.execute("INSERT INTO roots VALUES(?,?,?,?)",
+                   (task, expected + 1, operation, data))
+        return expected + 1
+
+class View:
+    def __init__(self, db, task):
+        self.db, self.task = db, task
+        self.revision, data = db.execute(
+            "SELECT rev,data FROM roots WHERE task=? ORDER BY rev DESC LIMIT 1",
+            (task,)).fetchone()
+        self.index = json.loads(data)
+        self.objects_read = 0
+
+    def get(self, kind, key):
+        ref = self.index[kind][key]
+        row = self.db.execute("SELECT data FROM objects WHERE task=? AND ref=?",
+                              (self.task, ref)).fetchone()
+        if row is None:
+            raise LookupError("missing object")
+        self.objects_read += 1
+        return json.loads(row[0])
+
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "tasks.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE roots(task,rev,op,data,PRIMARY KEY(task,rev),UNIQUE(task,op))")
+        db.execute("CREATE TABLE objects(task,ref,data,PRIMARY KEY(task,ref))")
+        db.executemany("INSERT INTO objects VALUES(?,?,?)", [
+            ("book", "d", '["r1","r2"]'), ("book", "p", '"seed"'),
+            ("book", "s", '["r2"]'), ("book", "r", '{"score":0.5}'),
+            ("other", "r", '{"score":1.0}'), ("other", "private", '"other"'),
+        ])
+    with closing(sqlite3.connect(path)) as db:
+        first = {"datasets": {"v1": "d"}, "programs": {"p1": "p"}, "runs": {}}
+        assert commit(db, "book", 0, "create", first) == 1
+        old = View(db, "book")
+        final = dict(first, runs={"run1": "SUCCEEDED"}, results={"run1": "r"},
+                     samples={"LOW_MARGIN": "s"})
+        assert commit(db, "book", 1, "finish", final) == 2
+        assert commit(db, "book", 1, "finish", final) == 2
+        assert old.revision == 1 and not old.index["runs"]
+        for operation in ("late", "finish"):
+            try:
+                commit(db, "book", 1, operation, first)
+            except ValueError:
+                continue
+            raise AssertionError("history overwritten")
+    with closing(sqlite3.connect(path)) as db:
+        task = View(db, "book")
+        assert task.index["runs"]["run1"] == "SUCCEEDED" and task.objects_read == 0
+        assert task.get("results", "run1") == {"score": 0.5} and task.objects_read == 1
+        assert task.get("programs", "p1") == "seed"
+        assert task.get("datasets", "v1") == ["r1", "r2"]
+        assert task.get("samples", "LOW_MARGIN") == ["r2"]
+        task.index["results"]["broken"] = "private"
+        try:
+            task.get("results", "broken")
+        except LookupError:
+            pass
+        else:
+            raise AssertionError("read object from a different task")
+```
