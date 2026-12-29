@@ -1,0 +1,172 @@
+schema_version: 1
+capabilities:
+  - id: CAP-001
+    name: 分类程序构建器、严格受控 JSON Adapter 与可信自定义工厂
+    status: shipped
+    module_ids:
+      - core
+      - storage
+    verification_tests:
+      - tests/unit/test_program.py::test_builder_dynamic_signature_and_ordering
+      - tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]
+      - tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields
+      - tests/unit/test_program_assets.py::test_custom_module_factory_registry_swapped_fields_and_information_isolation
+      - tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration
+    notes: >-
+      支持标准多目标构建器、普通 dspy.Predict 及跨进程恢复的可信自定义模块工厂。
+      PR #8 已移除严格 DSPy 响应 schema 中的解析默认值，同时保持已存储签名不变。
+
+  - id: CAP-002
+    name: 数据集快照校验、对照库与零推理预检
+    status: shipped
+    module_ids:
+      - core
+    verification_tests:
+      - tests/unit/test_program_data.py::test_validate_dataset_happy_path_and_statistics
+      - tests/unit/test_program_data.py::test_validate_contrast_library_sources_and_isolation
+      - tests/unit/test_quality.py::test_preflight_accumulates_boundary_errors_without_weakening_execution
+      - tests/unit/test_quality.py::test_persisted_inspection_is_read_only_and_uses_versioned_contrasts
+    notes: >-
+      V0.1 已交付并在 PR #7 拆出独立的 validate_dataset，支持建档前后无推理返回
+      DataQualityReport。
+
+  - id: CAP-003
+    name: 版本化任务持久化、CAS 提交与分页 TaskView 查询
+    status: shipped
+    module_ids:
+      - storage
+      - engine
+    verification_tests:
+      - tests/unit/test_storage.py::test_sqlite_reopen_in_separate_connection_by_task_id_only
+      - tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]
+      - tests/unit/test_storage_queries.py::test_cursor_binding_rejects_mismatched_task_revision_scope_and_filters[sqlite]
+      - tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow
+    notes: >-
+      仅注入 5 操作的 TaskStorage 协议；SQLite 适配器仅位于 examples/sqlite_storage.py。
+      完整保留 schema v1 线协议标识。
+
+  - id: CAP-004
+    name: 独立评价评分、核心/自定义指标、报告对比与零 LM 离线回放
+    status: shipped
+    module_ids:
+      - evaluation
+      - storage
+    verification_tests:
+      - tests/contracts/test_reference.py::test_exhaustive_1728_evaluate_predictions_against_oracle
+      - tests/unit/test_evaluation_metrics.py::test_compare_reports_alignment_deltas_and_rejections
+      - tests/unit/test_evaluation_dataset.py::test_replay_six_samples_shuffled_two_policies_and_no_lm_binding
+      - tests/unit/test_evaluation_dataset.py::test_concurrent_bounded_batch_evaluation_preserves_order_and_uses_threads
+    notes: >-
+      支持精确匹配、评分矩阵、自定义评分器与聚合器、顺序无关摘要及多线程独立评价。
+
+  - id: CAP-005
+    name: 官方 dspy.GEPA 优化搜索（含并发批次、反思隔离、多目标与合并）
+    status: shipped
+    module_ids:
+      - optimization
+      - runtime
+      - engine
+    verification_tests:
+      - tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation
+      - tests/contracts/test_gepa_search.py::test_search_official_merge_combines_two_parents
+      - tests/contracts/test_gepa_reflection_feedback.py::test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score
+      - tests/contracts/test_gepa_reflection_feedback.py::test_contrast_feedback_retrieval_and_composite_end_to_end_in_search
+      - tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[BudgetExceededError]
+      - tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage
+    notes: >-
+      封装官方 GEPA 0.1.4，提供契约注入、内部诊断与定向修改分离、停止/错误回调、
+      多目标支持及候选谱系。PR #8（ce6337a）已安全开放并发 GEPA 搜索，包含慢任务不重投、
+      批次锁定、迟到结果拦截及失败快速取消后的在途请求隔离。GEPA 仅作为 optimization
+      领域当前的内置优化器实现之一。
+
+  - id: CAP-006
+    name: 按需封存 GEPA 搜索验证预测（含并发采集合并）
+    status: shipped
+    module_ids:
+      - optimization
+      - engine
+      - diagnostics
+    verification_tests:
+      - tests/contracts/test_search_capture.py::test_parallel_validation_overlaps_and_captures_seed_and_child
+      - tests/contracts/test_search_capture.py::test_real_gepa_capture_preserves_calls_and_adopted_records
+      - tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation
+      - tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[eval-run-reference0]
+      - tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only
+      - tests/workflows/test_persisted.py::test_capture_recovers_unconfirmed_commit_and_missing_history
+    notes: >-
+      通过 RuntimeConfig(capture_search_predictions=True) 显式开启；PR #8 支持并发验证
+      批次下种子与子代预测的独立采集合并，并在计划引用错误时同时提示两种合法引用格式。
+
+  - id: CAP-007
+    name: 离线诊断、多样本集、按标签召回与人工裁决快照更新
+    status: shipped
+    module_ids:
+      - diagnostics
+      - engine
+    verification_tests:
+      - tests/unit/test_diagnostics.py::test_low_margin_low_confidence_and_boundary_recall
+      - tests/unit/test_diagnostics.py::test_contrast_gaps_with_real_contrast_library_and_type_check
+      - tests/unit/test_diagnostic_sample_sets.py::test_prepare_next_snapshot_isolates_pending_and_applies_reviews_purely
+      - tests/workflows/test_managed.py::test_apply_reviews_and_add_samples_workflow
+    notes: >-
+      输出 SUSPECTED_LABEL、LOW_MARGIN、LOW_CONFIDENCE 和对照缺口建议，不会自动修改金标。
+
+  - id: CAP-008
+    name: 网关绑定、去重用量记账、事件与取消控制
+    status: shipped
+    module_ids:
+      - runtime
+      - engine
+    verification_tests:
+      - tests/unit/test_runtime_gateway.py::test_gateway_bind_retries_duplicate_and_failed_attempt_usage
+      - tests/unit/test_runtime_gateway.py::test_gateway_cancellation_interception_and_scope_phase_isolation
+      - tests/unit/test_runtime.py::test_events_sequence_canonical_payloads_and_nonfatal_handler
+      - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]
+    notes: >-
+      提供版本化执行事件、LM 惰性插桩、协作式停止与取消及 attempt 级用量去重。
+
+  - id: CAP-009
+    name: V0.1 真实业务试验与上线前验收（Pilot）
+    status: pilot-pending
+    module_ids:
+      - engine
+      - optimization
+      - runtime
+      - storage
+    verification_tests: []
+    notes: >-
+      离线测试与打包验证已通过，但真实模型网关硬限额、计费对账、取消、存储事务、
+      对照组复核、候选退化与多预测器合并验证尚待执行（追踪于 GitHub Issue #15）。
+
+  - id: CAP-010
+    name: 第二阶段优化策略增强实验（难例采样、多提案、替代优化器与局部改写）
+    status: experimental
+    module_ids:
+      - optimization
+      - diagnostics
+    verification_tests: []
+    notes: >-
+      路线图中的证据驱动实验方向（非 V0.1 默认开关），追踪于 GitHub Issue #16。
+
+  - id: CAP-011
+    name: 无标签批量标注与 SFT 伪标签生产（拟议 BatchLabeler）
+    status: proposal
+    module_ids:
+      - evaluation
+      - core
+    verification_tests: []
+    notes: >-
+      apps/docs/content/docs/engine/production.mdx 中的扩展提议，必须独立于
+      DatasetEvaluator（不给评价器增加无标签模式），追踪于 GitHub Issue #17。
+
+  - id: CAP-012
+    name: 多标签分类、复杂多步程序与客户端 Agent 辅助配置
+    status: proposal
+    module_ids:
+      - core
+      - optimization
+      - engine
+    verification_tests: []
+    notes: >-
+      第三阶段路线图规划，需先确立多标签集合合法性、损失与指标契约，追踪于
+      GitHub Issue #18。

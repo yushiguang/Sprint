@@ -1,0 +1,57 @@
+schema: spec-driven
+
+context: |
+  Sprint is a multi-project monorepo containing:
+  - `packages/engine`: standalone Python 3.12 package (`sprint-engine`, import path `sprint.engine`)
+    built on DSPy 3.5.1 and GEPA 0.1.4 for classification prompt optimization, evaluation, and
+    dataset diagnostics (7 domains: `storage`, `runtime`, `core`, `evaluation`, `diagnostics`,
+    `optimization`, `engine`; GEPA is one built-in optimizer backend under `optimization`).
+  - `apps/docs`: Fumadocs static engineering handbook (`content/docs/engine/` is historical and
+    pending Phase 4 freeze/replacement; never cite it as current API truth — see GitHub Issue #13).
+  - `architecture/`: Layered SSOT registry (`registry/*.yaml` + JSON Schemas), ADRs (`adr/`), and
+    deterministic generated projections (`generated/agent-index.json`, `api-snapshot.json`,
+    `wire-types-v1.json`).
+  - `tools/harness/`: deterministic validation, generation, and drift-checking CLI.
+  - Tech debt & roadmap TODOs are tracked in GitHub Issues (`gh issue list --label tech-debt`,
+    native types `Task` / `Bug` / `Feature` + secondary labels `tech-debt`, `rfc`, `docs`, `area:*`;
+    Issues #11-#18), not in a local YAML file. See `CONTRIBUTING.md`.
+
+  Hard constraints:
+  - Always consult `architecture/generated/agent-index.json` before proposing or editing engine code.
+  - Preserve v1 storage wire type IDs (guarded by `architecture/generated/wire-types-v1.json`).
+  - Keep `sprint` as a PEP 420 namespace package (no `src/sprint/__init__.py`).
+  - Keep `[project].dependencies` in `packages/engine/pyproject.toml` minimal (do not add dev/harness deps).
+  - Do not create `CLAUDE.md` or IDE-duplicated skill folders (`.cursor/`, `.claude/`); use `AGENTS.md` and `.agents/skills/` only.
+
+rules:
+  proposal:
+    - Reference exact affected module IDs from `architecture/registry/modules.yaml` (`storage`, `runtime`, `core`, `evaluation`, `diagnostics`, `optimization`, `engine`).
+    - List every impacted hard invariant (`INV-*`) from `architecture/registry/invariants.yaml`.
+    - Name Issue-linked changes `openspec/changes/issue-<N>-<slug>/` and cite `Refs #<N>` in `proposal.md` (related `tech-debt` / `rfc` / `docs` issues, e.g. #11-#18); PRs link the OpenSpec change/archive and close via `Closes #<N>`.
+    - State explicit non-goals and whether public API or v1 wire compatibility is affected.
+    - Keep proposals concise and actionable (under 500 words).
+  specs:
+    - Write normative requirements using SHALL / MUST with concrete Given/When/Then scenarios.
+    - Map each changed requirement to at least one verification test or harness check.
+    - Explicitly call out any change that touches test-split isolation, gold-label exclusion, or v1 storage compatibility.
+  design:
+    - Include blast-radius summary citing module IDs, `allowed_dependencies`, and `primary_tests` from `architecture/registry/modules.yaml`.
+    - List impacted `INV-*` invariants and confirm enforcement strategy (pytest / import-linter / wire-ID guard / griffe).
+    - Do not introduce new circular imports (Issue #11) and avoid growing existing >1,000 LOC files unnecessarily (Issue #12).
+    - Specify exact harness verification checks required before merge (pytest, ruff, mypy, lint-imports, packaging verify, harness check).
+  tasks:
+    - Organize tasks in small, independently verifiable steps strictly scoped to declared module boundaries.
+    - Include explicit test tasks covering every touched `INV-*` invariant.
+    - Include a final verification step running the engine checks and harness `check` command.
+
+operations:
+  apply:
+    guidance:
+      - Execute tasks strictly inside declared module boundaries; stop and escalate if blast radius expands.
+      - Never edit `architecture/generated/` by hand; run the harness `generate` command when registry or public API changes.
+      - Never weaken, delete, or skip invariant verification tests or import-linter contracts to make checks pass.
+  archive:
+    guidance:
+      - Verify independent audit (`sprint-auditor`) has converged with zero blocking findings.
+      - Confirm harness `check` passes cleanly before moving the change to `openspec/changes/archive/`.
+      - Merge delta specs into `openspec/specs/<domain>/spec.md` and summarize the archived outcome.
