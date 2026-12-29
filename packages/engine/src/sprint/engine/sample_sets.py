@@ -142,11 +142,19 @@ class SampleSetResult:
             raise ValueError("unique_samples must be a non-negative integer")
 
 
+_VALIDATION_REFS = (
+    "validation requires source_refs entries of the form 'search:<run_id>:<candidate_id>'; "
+    "reference, if provided, must be a 2-tuple (run_id, candidate_id) without the 'search:' prefix"
+)
+
+
 def _parse_search_ref(ref: str) -> tuple[str, str]:
-    prefix, _, payload = _require_nonblank(ref, "source_ref").partition(":")
+    if not isinstance(ref, str) or not ref.strip():
+        raise ValueError(_VALIDATION_REFS)
+    prefix, _, payload = ref.partition(":")
     run_id, _, candidate_id = payload.rpartition(":")
     if prefix != "search" or not run_id.strip() or not candidate_id.strip():
-        raise ValueError("expected search:<run_id>:<candidate_id> source_ref")
+        raise ValueError(_VALIDATION_REFS)
     return run_id, candidate_id
 
 
@@ -166,13 +174,12 @@ class SampleSetPlan:
         if self.policy is None:
             raise ValueError("policy is required")
         if self.split == "validation" and not self.source_refs:
-            raise ValueError("validation split requires explicit search source_refs")
+            raise ValueError(_VALIDATION_REFS)
         seen: set[str] = set()
         for ref in self.source_refs:
-            _require_nonblank(ref, "source_ref")
             if self.split == "validation":
                 _parse_search_ref(ref)
-            elif ref.startswith("search:"):
+            elif _require_nonblank(ref, "source_ref").startswith("search:"):
                 raise ValueError("search evidence requires the validation split")
             if ref in seen:
                 raise ValueError(f"duplicate source_ref: {ref!r}")
@@ -182,6 +189,8 @@ class SampleSetPlan:
             or len(self.reference) != 2
             or not all(isinstance(x, str) and x.strip() for x in self.reference)
         ):
+            if self.split == "validation":
+                raise ValueError(_VALIDATION_REFS)
             raise ValueError(
                 "reference must be a 2-tuple of nonblank strings (run_id, candidate_id)"
             )

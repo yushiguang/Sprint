@@ -155,6 +155,13 @@ class ModuleExecutionMonitor(BaseCallback):
         self._check_cancelled = check_cancelled
         self._local = threading.local()
 
+    def on_evaluate_start(self, call_id: str, instance: Any, inputs: dict[str, Any]) -> None:
+        # DSPy constructs its executor after this callback. A speculative retry
+        # could otherwise leave the original worker alive into the next batch.
+        if instance.num_threads and instance.num_threads > 1:
+            instance.timeout = 0
+            instance.max_errors = 1
+
     def _state(self) -> tuple[list[str], int]:
         stack = getattr(self._local, "stack", None)
         if stack is None:
@@ -202,6 +209,9 @@ class ModuleExecutionMonitor(BaseCallback):
             del stack[idx]
 
         if not is_outermost or not isinstance(exception, Exception):
+            return
+
+        if self._errors.has_error or self._errors.is_cancelled:
             return
 
         if self._is_cancellation_exception(exception):
@@ -450,6 +460,9 @@ class GEPACallbackAdapter:
         )
 
     def on_error(self, event: Mapping[str, Any]) -> None:
+        # Don't replace a worker's cancellation with DSPy's generic batch error.
+        if self._errors.is_cancelled:
+            return
         iteration = int(event.get("iteration", 0))
         if iteration > 0 and self._current is not None and self._current.iteration == iteration:
             self._current.error_seen = True

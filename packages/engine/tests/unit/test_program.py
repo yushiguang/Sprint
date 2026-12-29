@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Literal
 
 import dspy
@@ -180,6 +181,30 @@ def test_builder_dynamic_signature_and_ordering() -> None:
     # Credentials rejected in predict_config
     with pytest.raises(ProgramContractError):
         ClassificationProgramBuilder.build(spec, api_key="sk-secret")
+
+
+@pytest.mark.parametrize("score", ["confidence", "custom_score"])
+def test_strict_response_schema_does_not_expose_parser_defaults(score):
+    target = _target()
+    program = build_classification_program(ClassificationProgramSpec(
+        instructions="Choose a label.", inputs=(InputSpec("review", str),), target=target,
+        enable_rationale_output=True, enable_confidence_output=True, confidence_field=score,
+    ))
+    adapter = ClassificationJSONAdapter.for_program(program, (target,))
+    kwargs = {}
+    lm = SimpleNamespace(supported_params=["response_format"], supports_response_schema=True)
+    adapter._prepare_response_format(lm, kwargs, program.signature)
+    schema = kwargs["response_format"].model_json_schema()
+    assert schema["required"] == ["rationale", "label", score]
+    assert schema["additionalProperties"] is False
+    props = schema["properties"]
+    assert all("default" not in field for field in props.values())
+    assert props["rationale"]["type"] == "string"
+    assert props["label"]["enum"] == ["A", "B", "C"]
+    assert props[score]["anyOf"] == [{"type": "number"}, {"type": "null"}]
+    for raw in ('{"label":"A"}', f'{{"label":"A","{score}":2}}'):
+        parsed = adapter.parse(program.signature, raw)
+        assert parsed["label"] == "A" and parsed["rationale"] == "" and parsed[score] is None
 
 
 def test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields() -> None:

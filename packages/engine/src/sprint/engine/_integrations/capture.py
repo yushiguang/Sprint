@@ -1,10 +1,11 @@
-"""Join serial DSPy Evaluate results to GEPA's official validation events."""
+"""Join parallel DSPy Evaluate results to GEPA's official validation events."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from threading import Lock
 from typing import Any
 
 import dspy
@@ -24,6 +25,9 @@ class ValidationCapture(BaseCallback):
         self._validation = tuple(validation)
         self._ids = sample_ids
         self._errors = errors
+        # GEPA lifecycle events and Evaluate start/end run on the compile
+        # thread. Only the active batch and metric map cross into workers.
+        self._lock = Lock()
         self._proposal = False
         self._active: str | None = None
         self._metrics: dict[int, tuple[Any, Any, Any, PredictionRecord]] = {}
@@ -52,10 +56,11 @@ class ValidationCapture(BaseCallback):
             actual is not expected for actual, expected in zip(batch, self._validation)
         ):
             return
-        if self._active is not None or self._pending:
-            self._fail("ambiguous full validation")
-            return
-        self._active = call_id
+        with self._lock:
+            if self._active is not None or self._pending:
+                self._fail("ambiguous full validation")
+                return
+            self._active = call_id
 
     def remember(
         self,
@@ -64,7 +69,9 @@ class ValidationCapture(BaseCallback):
         metric: dspy.Prediction,
         record: PredictionRecord,
     ) -> None:
-        if self._active is not None:
+        with self._lock:
+            if self._active is None or self._errors.has_error or self._errors.is_cancelled:
+                return
             # A retry may score the same sample twice. Only Evaluate's adopted
             # result is authoritative, never the first or last metric call.
             self._metrics[id(metric)] = (gold, pred, metric, replace(record, rationale=None))
@@ -72,9 +79,14 @@ class ValidationCapture(BaseCallback):
     def on_evaluate_end(
         self, call_id: str, outputs: Any, exception: BaseException | None = None
     ) -> None:
-        if call_id != self._active:
+        with self._lock:
+            if call_id != self._active:
+                return
+            self._active = None
+            metrics, self._metrics = self._metrics, {}
+        if self._errors.has_error or self._errors.is_cancelled:
             return
-        self._active = None
+        pending = []
         try:
             if exception is not None:
                 self._fail("failed DSPy evaluation")
@@ -83,7 +95,7 @@ class ValidationCapture(BaseCallback):
                 gold, output, metric = row
                 # bootstrap_trace returns (prediction, trace) for non-seed programs.
                 pred = output[0] if isinstance(output, tuple) else output
-                seen_gold, seen_pred, seen_metric, record = self._metrics[id(metric)]
+                seen_gold, seen_pred, seen_metric, record = metrics[id(metric)]
                 if (
                     gold is not example
                     or gold is not seen_gold
@@ -95,11 +107,10 @@ class ValidationCapture(BaseCallback):
                 ):
                     self._fail("DSPy adopted result mismatch")
                     return
-                self._pending.append((pred, record))
+                pending.append((pred, record))
+            self._pending = pending
         except Exception:  # noqa: BLE001 - dispatch swallows errors; never log raw results
             self._fail("missing or malformed DSPy adopted result")
-        finally:
-            self._metrics.clear()
 
     def on_valset_evaluated(self, event: Mapping[str, Any]) -> None:
         if self._errors.has_error or self._errors.is_cancelled:
