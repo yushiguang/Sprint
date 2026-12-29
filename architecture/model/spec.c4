@@ -1,0 +1,95 @@
+specification {
+  color purple #9333ea
+
+  // === Semantic Element Kinds ===
+  element actor {
+    style {
+      shape person
+      color slate
+    }
+  }
+
+  element external {
+    style {
+      shape rectangle
+      color muted
+      border dashed
+    }
+  }
+
+  element system {
+    style {
+      shape rectangle
+      color primary
+    }
+  }
+
+  element domain {
+    style {
+      shape rectangle
+      color indigo
+    }
+  }
+
+  element component {
+    style {
+      shape component
+      color sky
+    }
+  }
+
+  element store {
+    style {
+      shape storage
+      color green
+    }
+  }
+
+  // === Layer & Status Tags ===
+  tag foundation {
+    color #16a34a
+  }
+  tag runtime {
+    color #d97706
+  }
+  tag domain {
+    color #2563eb
+  }
+  tag integration {
+    color #9333ea
+  }
+  tag workflow {
+    color #0891b2
+  }
+  tag shipped {
+    color #0f766e
+  }
+  tag proposal {
+    color #64748b
+  }
+
+  // === Relationship Kinds ===
+  relationship depends {
+    color slate
+    line solid
+    head normal
+  }
+
+  relationship persists {
+    color green
+    line solid
+    head diamond
+  }
+
+  relationship invokes {
+    color amber
+    line solid
+    head open
+  }
+
+  relationship observes {
+    color sky
+    line dashed
+    head open
+  }
+}

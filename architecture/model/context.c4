@@ -1,0 +1,81 @@
+model {
+  // === External Actors ===
+  business_app = actor '业务程序' {
+    description '调用 sprint.engine 公共门面执行任务建档、优化搜索、独立评价、离线诊断与恢复。不直连底层存储对象或私有模块（INV-011）。'
+    metadata {
+      boundary 'public-api-only'
+      invariants 'INV-001, INV-004, INV-011, INV-012'
+    }
+  }
+
+  review_team = actor '人工标注与复核团队' {
+    description '复核 SUSPECTED_LABEL / LOW_MARGIN / LOW_CONFIDENCE 与对照缺口清单，提交人工裁决（不会自动改标）。'
+    metadata {
+      boundary 'human-in-the-loop'
+      invariants 'INV-002, INV-009'
+    }
+  }
+
+  // === Core System ===
+  sprint_engine = system 'Sprint 引擎 (sprint-engine)' {
+    #shipped
+    description '独立可安装的 Python 3.12 分类提示词优化、独立评价与离线数据诊断引擎（PEP 420 命名空间 sprint.engine）。'
+    link https://github.com/yushiguang/Sprint/tree/main/packages/engine 'packages/engine'
+    metadata {
+      package 'sprint-engine 0.1.0'
+      runtime 'CPython 3.12'
+      dependencies 'dspy==3.5.1, gepa==0.1.4'
+      invariants 'INV-001..INV-015'
+    }
+  }
+
+  // === External Systems & Adapters ===
+  task_storage = store 'TaskStorage 业务存储适配器' {
+    description '由业务方实现的 5 操作存储协议（read_root / put_object / read_object / commit_root / find_commit），示例适配器为 examples/sqlite_storage.py。'
+    link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/storage.py 'storage.py'
+    metadata {
+      protocol 'TaskStorage (5 ops)'
+      wire_version 'v1 (classification_engine.*)'
+      invariants 'INV-003, INV-004, INV-015'
+    }
+  }
+
+  model_gateway = external '模型网关 (Task LM / Reflection LM)' {
+    description '承载任务推理与反思提案的模型服务；真实网关限额、计费对账、超时与授权由业务方控制。'
+    metadata {
+      isolation 'per-thread DSPy context, lazy LM instrumentation'
+      invariants 'INV-005, INV-006, INV-012, INV-014'
+    }
+  }
+
+  dspy_framework = external 'DSPy 3.5.1' {
+    description '底层签名、适配器与多模态预测运行时；引擎通过每线程隔离上下文封装，并在严格响应 schema 中隐藏解析默认值。'
+    metadata {
+      version '3.5.1'
+      invariants 'INV-007, INV-014'
+    }
+  }
+
+  gepa_optimizer = external 'GEPA 0.1.4 优化器' {
+    description '当前内置的反思式提示词搜索优化器依赖。仅接收 train/validation 数据，严禁传入 test 分区（INV-001）。'
+    metadata {
+      version '0.1.4'
+      role 'built-in optimizer backend dependency'
+      invariants 'INV-001, INV-005, INV-006, INV-013'
+    }
+  }
+
+  // === L1 System Context Relationships ===
+  business_app -[invokes]-> sprint_engine '仅经 sprint.engine 公共入口调用' {
+    technology 'Python API'
+  }
+  review_team -[invokes]-> business_app '提交人工复核裁决与新样本'
+  sprint_engine -[persists]-> task_storage 'CAS 修订提交与 v1 白名单 JSON 读写' {
+    technology 'TaskStorage Protocol'
+  }
+  sprint_engine -[invokes]-> model_gateway '按 attempt 去重记账与线程隔离调用' {
+    technology 'Task LM / Reflection LM'
+  }
+  sprint_engine -[depends]-> dspy_framework '受控 JSON Adapter 与每线程上下文隔离'
+  sprint_engine -[invokes]-> gepa_optimizer '仅传 train/validation 搜索（INV-001）'
+}

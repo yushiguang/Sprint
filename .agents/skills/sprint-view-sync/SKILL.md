@@ -13,6 +13,7 @@ Use this skill after `sprint-auditor` reports **CONVERGED** (or whenever `archit
    - `architecture/registry/modules.yaml`: add/move any new/renamed `.py` file under `packages/engine/src/sprint/engine/` so coverage stays 100%.
    - `architecture/registry/invariants.yaml`: add/update `INV-*` entries and ensure every pytest nodeid starts with `tests/` and exists in `uv run pytest --collect-only`.
    - `architecture/registry/capabilities.yaml`: update capability `status` (`shipped` | `pilot-pending` | `experimental` | `proposal`) if milestone state changed.
+   - `architecture/model/*.c4`: when domain boundaries, dependencies, key sub-components, or dynamic flows change, update `context.c4`, `domains.c4`, or `views.c4` so domain edges match `modules.yaml` `allowed_dependencies` exactly.
    - Update/close corresponding GitHub Issues (native type `Task` / `Bug` / `Feature`; labels `tech-debt`, `rfc`, `docs`, `area:*`, e.g., Issues #11–#18) via `Closes #<N>` in the PR.
    - Add a new numbered MADR under `architecture/adr/` if a breaking API change, wire migration, or new layer was introduced.
 2. **Regenerate deterministic projections** (never edit `architecture/generated/` by hand):
@@ -26,7 +27,8 @@ Use this skill after `sprint-auditor` reports **CONVERGED** (or whenever `archit
    - Move `openspec/changes/<change-name>/` to `openspec/changes/archive/<YYYY-MM-DD>-<change-name>/` (or run `npx --yes @fission-ai/openspec archive <change-name>` if using the CLI), and link the archived path + `Closes #<N>` in the PR.
 4. **Verify freshness & integrity** (from repo root):
    ```sh
+   npm --prefix apps/docs run likec4:validate
    uv run --directory packages/engine python ../../tools/harness/cli.py check
    uv run --directory packages/engine pytest ../../tools/harness/tests -v
    ```
-   - Confirm zero drift, clean UTF-8 JSON (no absolute local paths or timestamps), and clean `git status`.
+   - Confirm zero drift, Code↔Registry↔LikeC4 alignment, clean UTF-8 JSON (no absolute local paths or timestamps), and clean `git status`.

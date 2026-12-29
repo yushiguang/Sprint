@@ -12,7 +12,8 @@ Use this skill **before** editing code for any feature, bugfix touching engine i
 1. [`architecture/generated/agent-index.json`](../../../architecture/generated/agent-index.json) — look up every candidate file to get `module_id`, `layer`, `likec4_id`, applicable `INV-*` IDs, `primary_tests`, and exported symbols.
 2. Relevant baseline specs in `openspec/specs/<domain>/spec.md` (`task-management`, `evaluation-scoring`, `optimization`, `diagnostics`).
 3. [`architecture/registry/invariants.yaml`](../../../architecture/registry/invariants.yaml) and open GitHub tech-debt issues (`gh issue list --label tech-debt`, Issues #11–#18).
-4. [`openspec/config.yaml`](../../../openspec/config.yaml) for mandatory artifact rules.
+4. For cross-domain changes, consult LikeC4 views in `architecture/model/views.c4` (`index`, `engine_domains`, `domain_*`, `flow_*`) via `@likec4/mcp` ([`architecture/mcp-likec4.example.json`](../../../architecture/mcp-likec4.example.json)) or `npx --prefix apps/docs likec4 export json architecture`.
+5. [`openspec/config.yaml`](../../../openspec/config.yaml) for mandatory artifact rules.
 
 Do **not** cite `apps/docs/content/docs/engine/` as current API truth (Issue #13).
 

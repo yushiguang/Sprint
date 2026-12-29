@@ -57,6 +57,18 @@ class HarnessPaths:
         return self.generated_dir / "agent-index.json"
 
     @property
+    def pyproject_path(self) -> Path:
+        return self.engine_dir / "pyproject.toml"
+
+    @property
+    def likec4_config_path(self) -> Path:
+        return self.repo_root / "architecture" / "likec4.config.json"
+
+    @property
+    def likec4_model_dir(self) -> Path:
+        return self.repo_root / "architecture" / "model"
+
+    @property
     def wire_baseline_path(self) -> Path:
         return self.generated_dir / "wire-types-v1.json"
 

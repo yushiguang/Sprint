@@ -1,0 +1,117 @@
+---
+title: 交互式架构浏览器
+description: 基于 LikeC4 Architecture-as-Code 的 Sprint 引擎实时架构视图、核心动态流程与 Layered SSOT 说明。
+---
+
+本页嵌入的架构图直接由仓库根目录下 `architecture/model/*.c4` 编译生成，**不是静态截图**。点击任一图框即可展开交互式浏览器（缩放、拖拽、层级钻取、关系追踪），动态流程视图还支持在**流程图**与**时序图**之间切换。
+
+<ArchitectureExplorerCard />
+
+## L1 系统边界与外部依赖全景
+
+展示 `sprint-engine`（唯一公共入口 `sprint.engine`）与业务程序、人工复核团队、`TaskStorage` 适配器、模型网关、DSPy 3.5.1 以及 GEPA 0.1.4 的职责边界。
+
+<LikeC4Embed
+  viewId="index"
+  title="L1 系统边界与外部依赖全景"
+  height={420}
+  caption="关键约束：独立 test 分区严禁进入优化搜索（INV-001）；调用方仅从 sprint.engine 导入（INV-011）。"
+/>
+
+## L2 引擎 7 大核心领域与依赖方向
+
+`sprint-engine` 由 7 个领域、32 个源码文件组成，依赖方向严格遵循 `architecture/registry/modules.yaml`（`foundation → runtime → domain → integration → workflow`）。其中 `gepa` 只是 `optimization` 领域下内置的优化器实现之一，领域语义不与 GEPA 强绑定。
+
+<LikeC4Embed
+  viewId="engine_domains"
+  title="L2 引擎 7 大核心领域与依赖方向"
+  height={520}
+  caption="如需下钻单个领域内部组件，可点击节点或直接在全屏浏览器中打开 domain_engine、domain_optimization、domain_diagnostics 与 domain_storage。"
+/>
+
+| 领域 ID | 分层 | 职责摘要 | L3 视图 |
+| --- | --- | --- | --- |
+| `storage` | `foundation` | 不可变契约、五态结果模型、v1 白名单 JSON 编解码与修订固定只读 `TaskView` | [打开 `domain_storage`](../../architecture/#/view/domain_storage/) |
+| `runtime` | `runtime` | `ExecutionControl` 取消裁决、线程级 DSPy 上下文隔离、网关绑定与 attempt 去重记账 | 全屏浏览器查看 |
+| `core` | `domain` | 受控 JSON Adapter、安全程序资产序列化、分组隔离快照与零推理质量预检 | 全屏浏览器查看 |
+| `evaluation` | `domain` | 单/多目标评分、报告摘要与对比、零 LM 调用历史回放及有界批并发评价 | 全屏浏览器查看 |
+| `diagnostics` | `domain` | 证据摘要对齐、离线数据集诊断与纯函数复核快照生成 | [打开 `domain_diagnostics`](../../architecture/#/view/domain_diagnostics/) |
+| `optimization` | `integration` | 反馈检索、递归诊断隔离反思、停止回调、按需 validation 捕获与内置 `dspy.GEPA` 后端 | [打开 `domain_optimization`](../../architecture/#/view/domain_optimization/) |
+| `engine` | `workflow` | 公共门面 `sprint.engine`、`OptimizationEngine`、幂等 CAS 编排与工作流组合 | [打开 `domain_engine`](../../architecture/#/view/domain_engine/) |
+
+> 上表的相对路径 `../../architecture/#/view/...` 会在本地开发（`/architecture/`）与 GitHub Pages 子路径（`/Sprint/architecture/`）下自动解析，请勿手工硬编码 `/Sprint`。
+
+## 核心动态流程
+
+以下三个动态视图均可一键切换**流程图 / 时序图**，或在全屏浏览器中逐步回放每一步调用。
+
+### 1. 一站式优化与测试：`optimize(mode="run")`
+
+恢复固定修订 → 零推理预检与缺失 `test` 拦截（`INV-001`）→ 并发搜索与按需 `validation` 捕获 → 独立 `test` 集评价与原版对照 → CAS 原子提交。
+
+<LikeC4Embed
+  viewId="flow_optimize_run"
+  title="一站式优化与测试 optimize(mode=&quot;run&quot;)"
+  dynamicVariant="sequence"
+  height={540}
+  caption="搜索阶段仅传 train/validation，且排除 merge 探测；取消发生时按 INV-005 封存并拒绝发布残缺明细。"
+/>
+
+### 2. 离线诊断与人工复核闭环
+
+`diagnose()` 仅读取封存证据（不将搜索验证预测升格为独立报告）→ 生成复核清单与补样建议 → `view.samples.query(...)` 召回 → 人工裁决 → `apply_reviews` 生成下一版快照。
+
+<LikeC4Embed
+  viewId="flow_diagnose_review"
+  title="离线诊断与人工复核闭环"
+  dynamicVariant="sequence"
+  height={520}
+  caption="证据摘要与仅 validation 约束由 INV-009 / INV-013 强制校验，不自动改写金标。"
+/>
+
+### 3. 跨进程恢复、并发防重与 `CommitUnconfirmed` 核对
+
+新进程仅凭 `task_id` 恢复固定修订 → 携带 `expected_revision` 与原 `run_id` 提交 → 确认丢失时向上传播 `CommitUnconfirmed` → 调用 `resolve_commit` 查证真实提交状态，绝不盲目换 `run_id` 重跑。
+
+<LikeC4Embed
+  viewId="flow_recovery_commit"
+  title="跨进程恢复、并发防重与 CommitUnconfirmed 核对"
+  dynamicVariant="sequence"
+  height={520}
+  caption="CAS 修订控制、陈旧 worker 围栏与单次计费语义由 INV-004 / INV-012 保障。"
+/>
+
+## Layered SSOT：架构真值如何保持不漂移
+
+本仓库采用分层单一真值源（详见 `architecture/adr/0001-layered-ssot-and-agent-harness.md`）：
+
+1. **机器真值（Registry YAML）**：`architecture/registry/{modules,invariants,capabilities}.yaml` 声明 7 个领域边界、15 条硬不变量（`INV-001`..`INV-015`）与能力状态。
+2. **代码与交互视图（LikeC4 DSL）**：`architecture/model/*.c4` 描述 L1/L2/L3 结构与动态流程，由 CI 中的 `likec4 validate` 与 Python `harness check` 双重校验，避免代码与图脱节。
+3. **确定性生成视图**：`architecture/generated/agent-index.json`、`api-snapshot.json` 与 `wire-types-v1.json` 由 `tools/harness/cli.py generate` 生成，严禁手工编辑。
+4. **行为变更规格（OpenSpec）**：`openspec/specs/` 与 `openspec/changes/` 记录每次行为演进的设计与验收契约。
+
+> `content/docs/engine/` 下仍保留历史设计阶段文档（含旧包名 `classification_engine`），不作为当前 API 或架构真值；当前接口与依赖关系以本页、Registry 与 `packages/engine/README.md` 为准。
+
+## 为本地 AI Agent 接入 `@likec4/mcp`
+
+本地研发时可启用 LikeC4 MCP 服务器，让支持 MCP 的 AI Agent 直接检索组件关系、依赖方向、视图定义与源码映射，而无需手动通读全部 `.c4` 文件。
+
+仓库已提供可直接复用的配置模板 `architecture/mcp-likec4.example.json`：
+
+```json
+{
+  "mcpServers": {
+    "likec4": {
+      "command": "npx",
+      "args": ["-y", "@likec4/mcp", "architecture"]
+    }
+  }
+}
+```
+
+将该片段合入你所用工具的本地 MCP 配置（确保工作目录为仓库根目录）即可启动。本地也可以在 `apps/docs/` 下运行：
+
+```sh
+npm run likec4:validate   # 校验 architecture/model/*.c4 语法、语义与布局
+npm run likec4:build      # 生成嵌入式 WebComponent 与 out/architecture/ 独立站点
+```

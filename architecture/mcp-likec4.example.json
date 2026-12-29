@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "likec4": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@likec4/mcp",
+        "architecture"
+      ]
+    }
+  }
+}

@@ -235,6 +235,20 @@ def _make_synthetic_repo(tmp_path: Path) -> HarnessPaths:
             ],
         },
     )
+    _write_json(paths.likec4_config_path, {"name": "synthetic", "title": "Synthetic"})
+    paths.likec4_model_dir.mkdir(parents=True, exist_ok=True)
+    (paths.likec4_model_dir / "domains.c4").write_text(
+        "specification {\n"
+        "  element system\n"
+        "  element domain\n"
+        "}\n"
+        "model {\n"
+        "  sprint_engine = system 'Engine' {\n"
+        "    core = domain 'Core'\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
     return paths
 
 

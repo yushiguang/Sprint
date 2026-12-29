@@ -1,0 +1,11 @@
+{
+  "$schema": "https://likec4.dev/schemas/config.json",
+  "name": "sprint",
+  "title": "Sprint 分类提示词优化引擎架构",
+  "exclude": [
+    "**/node_modules/**",
+    "adr/**",
+    "generated/**",
+    "registry/**"
+  ]
+}
