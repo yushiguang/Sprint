@@ -2,7 +2,9 @@ import { globSync, readFileSync, existsSync } from 'node:fs';
 import { strict as assert } from 'node:assert';
 import { parse } from 'parse5';
 
-const base = process.env.NEXT_PUBLIC_BASE_PATH ?? '';
+const base = (process.env.NEXT_PUBLIC_BASE_PATH ?? '').replace(/\/+$/, '');
+const explorerPath = `${base}/architecture/`;
+const webcomponentFile = 'out/likec4-views.js';
 const origin = 'https://example.invalid';
 const pages = new Map();
 const links = [];
@@ -29,6 +31,12 @@ for (const file of globSync('**/index.html', { cwd: 'out' })) {
   pages.set(page, ids);
 }
 
+// Verify standalone LikeC4 Architecture Explorer and embedded WebComponent bundle.
+assert(existsSync('out/architecture/index.html'), 'Missing LikeC4 explorer: out/architecture/index.html');
+assert(pages.get(explorerPath)?.has('likec4-root'), `Missing LikeC4 mount node: ${explorerPath}`);
+assert(existsSync(webcomponentFile), `Missing LikeC4 webcomponent bundle: ${webcomponentFile}`);
+assert(readFileSync(webcomponentFile).byteLength > 0, `Empty LikeC4 webcomponent bundle: ${webcomponentFile}`);
+
 const index = JSON.parse(readFileSync('out/search.json', 'utf8'));
 for (const section of index) links.push({ page: 'search.json', url: base + section.url });
 const articles = globSync('**/*.mdx', { cwd: 'content/docs' });
@@ -54,10 +62,13 @@ for (const { page, url, tag, rel } of links) {
   const path = decodeURIComponent(target.pathname);
   assert(path.startsWith(`${base}/`), `Wrong base path: ${page} → ${url} (${tag} ${rel})`);
   if (pages.has(path)) {
-    if (target.hash) assert(pages.get(path).has(decodeURIComponent(target.hash.slice(1))), `Broken anchor: ${page} → ${url}`);
+    const isExplorerHashRoute = path === explorerPath && target.hash.startsWith('#/');
+    if (target.hash && !isExplorerHashRoute) {
+      assert(pages.get(path).has(decodeURIComponent(target.hash.slice(1))), `Broken anchor: ${page} → ${url}`);
+    }
   } else {
     assert(!path.endsWith('/') && existsSync(`out${path.slice(base.length)}`), `Missing asset: ${page} → ${url}`);
   }
 }
 assert(formulas > 0, 'No rendered equations');
-console.log(`Validated ${articles.length} articles, ${index.length} search entries, ${formulas} equations and ${links.length} link/asset references.`);
+console.log(`Validated ${articles.length} articles, ${index.length} search entries, ${formulas} equations, LikeC4 explorer (${explorerPath}) and ${links.length} link/asset references.`);

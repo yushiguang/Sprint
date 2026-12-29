@@ -9,22 +9,22 @@ For GitHub Issues (native types `Feature` / `Bug` / `Task`, labels `tech-debt` /
 | Path | Purpose | Sub-guide |
 | --- | --- | --- |
 | `packages/engine/` | Standalone Python 3.12 package `sprint-engine` (`sprint.engine`, DSPy 3.5.1 + GEPA 0.1.4) | [`packages/engine/AGENTS.md`](packages/engine/AGENTS.md) |
-| `apps/docs/` | Fumadocs static engineering handbook (`content/docs/engine/` is historical, Phase 4 / Issue #13) | [`apps/docs/AGENTS.md`](apps/docs/AGENTS.md) |
-| `architecture/` | Layered SSOT registry, schemas, ADRs, and deterministic generated views | [`architecture/AGENTS.md`](architecture/AGENTS.md) |
-| `tools/harness/` | Deterministic validator, generator, wire-ID guard, and API-snapshot CLI | [`tools/harness/cli.py`](tools/harness/cli.py) |
+| `apps/docs/` | Fumadocs static handbook + interactive LikeC4 `/architecture/` explorer & `<LikeC4Embed>` MDX views (`content/docs/engine/` is historical, Issue #13) | [`apps/docs/AGENTS.md`](apps/docs/AGENTS.md) |
+| `architecture/` | Layered SSOT registry, schemas, LikeC4 C4 model (`model/*.c4`), ADRs, MCP config, and generated views | [`architecture/AGENTS.md`](architecture/AGENTS.md) |
+| `tools/harness/` | Deterministic validator (incl. Code↔Registry↔LikeC4 guard), generator, wire-ID guard, and API-snapshot CLI | [`tools/harness/cli.py`](tools/harness/cli.py) |
 | `openspec/` | OpenSpec 2.x baseline domain specs and active change proposals | [`openspec/README.md`](openspec/README.md) |
 | `.agents/skills/` | Cross-agent workflow skills (`sprint-planner`, `sprint-implementer`, `sprint-auditor`, `sprint-view-sync`) | below |
 
 ## Single Source of Truth (Layered SSOT)
 
-1. **Architecture & Invariants**: `architecture/registry/{modules,invariants,capabilities}.yaml` (ADR: `architecture/adr/0001-layered-ssot-and-agent-harness.md`).
+1. **Architecture & Invariants**: `architecture/registry/{modules,invariants,capabilities}.yaml` and LikeC4 model `architecture/model/*.c4` (ADR: `architecture/adr/0001-layered-ssot-and-agent-harness.md`; MCP example: [`architecture/mcp-likec4.example.json`](architecture/mcp-likec4.example.json)).
 2. **Impact-Routing Index (read first)**: [`architecture/generated/agent-index.json`](architecture/generated/agent-index.json) — maps all 32 engine files to module ID, layer, LikeC4 ID, applicable `INV-*` invariants, verification tests, and exported public symbols.
 3. **API & Wire Baselines**: `architecture/generated/api-snapshot.json` (Griffe public API) and `architecture/generated/wire-types-v1.json` (103 persisted v1 wire IDs).
 4. **Behavioral Change Specs**: `openspec/specs/<domain>/spec.md` and `openspec/changes/<change-name>/`.
 5. **Tech Debt & Roadmap TODOs**: GitHub Issues (`gh issue list --label tech-debt`, Issues #11–#18).
 6. **Code & Tests**: `packages/engine/src/sprint/engine/` and `packages/engine/tests/`.
 
-> Historical docs under `apps/docs/content/docs/engine/` are **not** current API truth (Issue #13).
+> Historical docs under `apps/docs/content/docs/engine/` are **not** current API truth (Issue #13). Interactive architecture views live at `/docs/architecture/` and `/architecture/` (built from `architecture/model/*.c4`).
 
 ## Engine Module IDs (7 Domains, 32 Files)
 

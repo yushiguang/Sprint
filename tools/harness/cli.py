@@ -21,6 +21,7 @@ if _TOOLS_DIR not in sys.path:
 from harness.agent_index import build_agent_index
 from harness.api_snapshot import extract_api_snapshot
 from harness.checks import run_griffe_check, run_import_linter
+from harness.likec4_guard import validate_likec4_alignment
 from harness.paths import HarnessPaths, serialize_json
 from harness.registry import (
     _extract_modules_list,
@@ -72,6 +73,7 @@ def run_validate(paths: HarnessPaths, *, skip_import_linter: bool = False) -> li
     errors.extend(validate_module_coverage(paths, registry))
     errors.extend(validate_verification_tests(paths, registry))
     errors.extend(_check_wire_baseline(paths))
+    errors.extend(validate_likec4_alignment(paths, registry))
 
     if not skip_import_linter:
         ok, output = run_import_linter(paths.engine_dir)
@@ -219,9 +221,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "validate":
         errors = run_validate(paths, skip_import_linter=args.skip_import_linter)
-        ok_msg = "harness validate: OK (schemas, 100% coverage, nodeids, wire-IDs, import-linter)"
+        ok_msg = "harness validate: OK (schemas, 100% coverage, nodeids, wire-IDs, likec4, import-linter)"
         if args.skip_import_linter:
-            ok_msg = "harness validate: OK (schemas, 100% coverage, nodeids, wire-IDs)"
+            ok_msg = "harness validate: OK (schemas, 100% coverage, nodeids, wire-IDs, likec4)"
     elif args.command == "generate":
         errors = run_generate(paths, allow_breaking_wire_change=args.allow_breaking_wire_change)
         ok_msg = (
