@@ -349,6 +349,7 @@ class GEPAMetricAdapter:
         has_objectives: bool = False,
         capture: ValidationCapture | None = None,
         profile_id: str | None = None,
+        budget: SearchBudget | None = None,
     ) -> None:
         self.evaluator = evaluator
         self.targets = tuple(targets)
@@ -359,6 +360,7 @@ class GEPAMetricAdapter:
         self.has_objectives = has_objectives
         self.capture = capture
         self.profile_id = profile_id
+        self._budget = budget
         self._lock = threading.Lock()
         self._records: dict[tuple[int, int], PredictionRecord] | None = None
 
@@ -433,6 +435,8 @@ class GEPAMetricAdapter:
         )
         if self.capture is not None:
             self.capture.remember(gold, pred, metric, record)
+        if self._budget is not None:
+            self._budget.complete_score()
         return metric
 
 
@@ -599,6 +603,7 @@ class _SearchAdapter(DspyAdapter):
         self,
         *,
         budget: SearchBudget,
+        check_batch: Callable[[], None],
         expected_batch: Sequence[dspy.Example],
         seed_candidate: Mapping[str, str],
         seed_eval_batch: EvaluationBatch[Any, Any] | None,
@@ -606,6 +611,7 @@ class _SearchAdapter(DspyAdapter):
     ) -> None:
         super().__init__(**kwargs)
         self._budget = budget
+        self._check_batch = check_batch
         self._expected_batch = tuple(expected_batch)
         self._seed_candidate = dict(seed_candidate)
         self._seed_eval_batch = seed_eval_batch
@@ -618,6 +624,8 @@ class _SearchAdapter(DspyAdapter):
         capture_traces: bool = False,
         num_threads: int | None = None,
     ) -> Any:
+        # A budget observer may cancel after admission but before dispatch.
+        self._check_batch()
         if self._seed_pending:
             if not (
                 capture_traces is False
@@ -631,12 +639,16 @@ class _SearchAdapter(DspyAdapter):
                 return self._seed_eval_batch
             if not self._budget.admit(len(batch), "SEED"):
                 raise RuntimeError("GEPA seed validation exceeds its preflight budget")
-        return super().evaluate(
+        result = super().evaluate(
             batch,
             candidate,
             capture_traces=capture_traces,
             num_threads=num_threads,
         )
+        # DSPy can pad an interrupted batch with failure scores. Never let
+        # GEPA count or publish those rows as a complete validation.
+        self._check_batch()
+        return result
 
     def propose_new_texts(self, *args: Any, **kwargs: Any) -> Any:
         # GEPA reuses the exact parent minibatch for the child. Don't spend a
@@ -670,6 +682,8 @@ def extract_gepa_result(
         raise ValueError("GEPA produced no candidates")
 
     n = len(raw_candidates)
+    if observer.validated_candidates != {str(idx) for idx in range(n)}:
+        raise RuntimeError("Missing or unexpected GEPA validation candidate confirmation")
     parents = getattr(details, "parents", None)
     agg_scores = getattr(details, "val_aggregate_scores", None)
     subscores = getattr(details, "val_subscores", None)
@@ -890,7 +904,19 @@ def search(
         )
 
     evaluator = _resolve_evaluator(task, context)
-    error_tracker = ExecutionErrorTracker()
+    error_tracker = ExecutionErrorTracker(
+        is_cancellation=getattr(context, "_is_cancellation_exception", None),
+    )
+
+    def check_batch() -> None:
+        error_tracker.raise_if_failed()
+        if callable(check_fn):
+            try:
+                check_fn()
+            except Exception as exc:
+                error_tracker.record_cancellation(exc)
+                raise
+
     start_monotonic = time.monotonic()
 
     monitor = ModuleExecutionMonitor(
@@ -951,6 +977,7 @@ def search(
         has_objectives=bool(objectives),
         capture=capture,
         profile_id=getattr(getattr(context, "task_profile", None), "profile_id", None),
+        budget=budget,
     )
     guarded_metric = guard_metric(
         raw_metric,
@@ -1015,6 +1042,7 @@ def search(
         try:
             adapter = _SearchAdapter(
                 budget=budget,
+                check_batch=check_batch,
                 expected_batch=frozen_val,
                 seed_candidate=seed_candidate,
                 seed_eval_batch=seed_eval_batch,
@@ -1038,10 +1066,13 @@ def search(
                 adapter=adapter,
                 logger=LoggerAdapter(logger),
                 callbacks=gepa_callbacks,
+                begin_validation=monitor.begin_validation,
                 stopper=stopper,
             )
             details = DspyGEPAResult.from_gepa_result(gepa_result, adapter)
         except Exception as exc:
+            # Seed evaluation can abort before the first iteration callback.
+            observer.settle_interruption()
             _check_search_exit(error_tracker, context, cause=exc)
             raise
 

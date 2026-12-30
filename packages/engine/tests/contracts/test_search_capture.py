@@ -122,8 +122,9 @@ def test_competing_batches_cannot_share_the_same_budget_remainder():
     with ThreadPoolExecutor(max_workers=2) as workers:
         admitted = list(workers.map(attempt, ["MERGE", "REFLECTION"]))
     assert sum(admitted) == 1
-    assert budget.used == 2
+    assert budget.admitted == 2
     assert not budget.admit(1, "REFLECTION")  # denial is latched, no smaller fallback
+    assert budget.interrupt() == 0
 
 
 class BudgetExceededError(RuntimeError):
@@ -324,6 +325,13 @@ def test_merge_budget_stops_before_probe_or_full_validation(monkeypatch, budget,
         def on_evaluate_start(self, call_id, instance, inputs):
             batches.append([row.sample_id for row in instance.devset])
 
+    scopes = []
+
+    @contextmanager
+    def scope(candidate_id, sample_id):
+        scopes.append((candidate_id, sample_id))
+        yield
+
     ctx = FakeContext(
         run_id="blocked-merge",
         task_lm=RecordingDummyLM([
@@ -332,10 +340,15 @@ def test_merge_budget_stops_before_probe_or_full_validation(monkeypatch, budget,
         reflection_lm=RecordingDummyLM([{"new_instruction": "Check the review first."}]),
         runtime=RuntimeConfig(capture_search_predictions=True),
     )
+    ctx.prediction_scope = scope
     ctx.dspy_callbacks = [Dispatch()]
     result = search(task, ctx)
     val = ["v2", "v1"]
     assert batches == [val, ["train"], ["train"], val] + [val] * ((used - 6) // 2)
+    assert scopes == [
+        ("0", "v2"), ("0", "v1"), ("0", "train"), (None, "train"),
+        ("1", "v2"), ("1", "v1"), (None, "v2"), (None, "v1"), ("2", "v2"), ("2", "v1"),
+    ][:used]
     assert len(ctx.task_lm.recorded_messages) == 2 * used
     assert len(ctx.reflection_lm.recorded_messages) == 1
     assert result.statistics.metric_calls == used
@@ -419,12 +432,30 @@ def test_search_scopes_real_workers_and_uses_bound_profile(reuse):
     if not reuse:
         assert sorted(observed[:2]) == [("first", ("0", "v2")), ("second", ("0", "v1"))]
     assert observed[-4:-2] == [("train review", ("0", "train")), ("train review", (None, "train"))]
-    assert sorted(observed[-2:]) == [("first", (None, "v2")), ("second", (None, "v1"))]
+    assert sorted(observed[-2:]) == [("first", ("1", "v2")), ("second", ("1", "v1"))]
     assert len(observed) == (4 if reuse else 6)
     assert not hasattr(active, "row")
     for cid in (["1"] if reuse else ["0", "1"]):
         records = result.validation_records[cid]
         assert all(r.signals["completeness"].profile_id == "bound-model" for r in records)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_reject_unconfirmed_official_validation_id_without_capture(monkeypatch, missing):
+    from gepa.core import engine
+
+    notify = engine.notify_callbacks
+
+    def mismatch(callbacks, name, event):
+        if name == "on_valset_evaluated" and event["candidate_idx"] == 1:
+            if missing:
+                return
+            event = {**event, "candidate_idx": 2}
+        return notify(callbacks, name, event)
+
+    monkeypatch.setattr(engine, "notify_callbacks", mismatch)
+    with pytest.raises(RuntimeError, match="validation candidate"):
+        _run(False)
 
 
 @pytest.mark.parametrize("reuse", [False, True])
