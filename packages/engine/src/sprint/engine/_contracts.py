@@ -42,7 +42,7 @@ def _normalize_extra_options(options: Mapping[str, Any]) -> Mapping[str, Any]:
         if isinstance(value, (dspy.Module, BaseLM)):
             raise TypeError("Live model or module is forbidden in ModelProfile")
         if type(name) is not str or name not in _EXTRA_OPTIONS:
-            raise ValueError("Unknown or reserved ModelProfile.extra_options key")
+            raise ValueError("Forbidden key in ModelProfile.extra_options (unknown or reserved)")
         if name == "stop":
             stops = (value,) if type(value) is str else value
             if not isinstance(stops, (tuple, list)) or not stops or any(
