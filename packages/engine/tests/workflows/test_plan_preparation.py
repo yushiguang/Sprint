@@ -19,6 +19,7 @@ from test_managed import _FaultyStorage, _make_standard_task, _row
 from sprint.engine import (
     DiagnosticPolicy,
     ExecutionControl,
+    GatewayConfig,
     GEPAConfig,
     ModelProfile,
     PredictionInput,
@@ -29,8 +30,10 @@ from sprint.engine import (
     TargetSignal,
     Task,
 )
+from sprint.engine._persistence import Repository
+from sprint.engine.assets import bind_program, export_spec
 from sprint.engine.sample_sets import ReviewOutcome
-from sprint.engine.storage import MemoryTaskStorage
+from sprint.engine.storage import CommitConflictError, MemoryTaskStorage
 
 PROFILE = ModelProfile(profile_id="task", endpoint_id="task-ep", model="task-model")
 REFLECTION = ModelProfile(profile_id="refl", endpoint_id="refl-ep", model="reflection-model")
@@ -123,19 +126,260 @@ def test_invalid_preparation_never_writes(case: _Case, prepare: Callable[[Task],
     case.assert_invalid(prepare)
 
 
+def _create_twin(engine: SprintEngine, profile: ModelProfile, *, compare: bool) -> Task:
+    task = engine.tasks.create("twin", _build_task(), model_profile=profile)
+    if compare:
+        for run in ("one", "two"):
+            task.replay(_twin_rows(), split="validation").execute(control=ExecutionControl(run))
+            task = task.refresh()
+    return task
+
+
+def _twin_rows() -> tuple[PredictionInput, ...]:
+    return tuple(replace(row, sample_id=f"val-{i}") for i, row in enumerate(_predictions(), 1))
+
+
+@pytest.mark.parametrize("switch_at", ["before-plan", "after-plan"])
+@pytest.mark.parametrize(
+    "action", ["evaluate", "optimize", "replay", "compare", "diagnose", "reviews", "append"]
+)
+def test_plans_keep_the_task_storage_even_when_revision_and_keys_match(
+    action: str, switch_at: str
+) -> None:
+    first, second = _FaultyStorage(MemoryTaskStorage()), _FaultyStorage(MemoryTaskStorage())
+    gateway, transport = _make_gateway(["A", "B"], [])
+    engine = SprintEngine(storage=first, gateway=gateway)
+    original = _create_twin(engine, PROFILE, compare=action == "compare")
+    other = _create_twin(
+        SprintEngine(storage=second),
+        replace(PROFILE, model="other-model"),
+        compare=action == "compare",
+    )
+    assert original.revision == other.revision
+    second.commit_attempts.clear()
+    put = Mock()
+    second.on_put_object = put
+    if switch_at == "before-plan":
+        engine.storage = second
+    if action == "evaluate":
+        plan = original.evaluate("prog-seed", split="validation")
+    elif action == "optimize":
+        plan = original.optimize(stop_condition=lambda _: True)
+    elif action == "replay":
+        plan = original.replay(_twin_rows(), split="validation")
+    elif action == "compare":
+        plan = original.compare(["one", "two"])
+    elif action == "diagnose":
+        plan = original.diagnose(SampleSetPlan("train", DiagnosticPolicy("p")))
+    elif action == "reviews":
+        plan = original.datasets.apply_reviews([replace(RELABEL, new_label="A")])
+    else:
+        plan = original.datasets.add_samples([_plain_row("new", "Fresh.", "B")])
+    assert plan.ok, plan.errors
+    engine.storage = second
+    plan.execute(control=ExecutionControl("pinned"))
+    if action in ("evaluate", "optimize"):
+        assert [r["model"] for r in transport.task_requests] == [PROFILE.model] * 2
+        assert plan.model_profile_digest == PROFILE.model_fingerprint
+    else:
+        assert not transport.task_requests
+    put.assert_not_called()
+    assert not second.commit_attempts
+    assert original.refresh().revision > original.revision
+    assert engine.tasks.get("twin").revision == other.revision
+    assert engine.storage is second
+
+
+def test_old_task_keeps_its_catalog_and_storage_for_program_creation() -> None:
+    first, second = MemoryTaskStorage(), MemoryTaskStorage()
+    engine = SprintEngine(storage=first)
+    original = _create_twin(engine, PROFILE, compare=False)
+    alternate = engine.models.register(replace(PROFILE, profile_id="alt", temperature=0.1))
+    engine.storage = second
+    other = _create_twin(engine, replace(PROFILE, model="other-model"), compare=False)
+    engine.models.register(replace(alternate, temperature=0.9))
+    new_program = original.refresh().programs.create("spec-seed", "alt")
+    assert new_program.model_profile_digest == alternate.model_fingerprint
+    assert original.refresh().models.get("alt") == alternate
+    assert other.refresh().revision == other.revision
+
+
+def test_old_task_validation_and_recovery_never_consult_another_storage() -> None:
+    storage = MemoryTaskStorage()
+    engine = SprintEngine(storage=storage)
+    original = _create_twin(engine, PROFILE, compare=False)
+    unrelated = MemoryTaskStorage()
+    engine.storage = unrelated
+    with patch.object(unrelated, "read_root", side_effect=AssertionError("wrong storage")):
+        assert original.datasets.validate().ok
+        with pytest.raises(ValueError, match="not the active run"):
+            original.mark_interrupted("inactive", lease_revoked=True, authorized_by="test")
+
+
+def test_storage_change_during_catalog_lookup_cannot_redirect_task_creation() -> None:
+    first, second = MemoryTaskStorage(), MemoryTaskStorage()
+    engine = SprintEngine(storage=first)
+    engine.models.register(PROFILE)
+    read = first.read_object
+
+    def switch_after_lookup(task_id: str, key: str) -> bytes:
+        value = read(task_id, key)
+        engine.storage = second
+        return value
+
+    with patch.object(first, "read_object", side_effect=switch_after_lookup):
+        task = engine.tasks.create("create", _build_task(), model_profile=PROFILE.profile_id)
+    assert engine.storage is second
+    assert second.read_root("create") is None
+    assert SprintEngine(storage=first).tasks.get("create").revision == task.revision
+
+
+@pytest.mark.parametrize("action", ["task", "program"])
+@pytest.mark.parametrize("conflict", [True, False])
+def test_creation_checks_catalog_binding_before_first_put(action: str, conflict: bool) -> None:
+    storage = _FaultyStorage(MemoryTaskStorage())
+    engine = SprintEngine(storage=storage)
+    if action == "program":
+        original = _create_twin(engine, PROFILE, compare=False)
+    engine.models.register(replace(PROFILE, temperature=0.9) if conflict else PROFILE)
+    storage.commit_attempts.clear()
+    put = Mock()
+    storage.on_put_object = put
+
+    def create() -> None:
+        if action == "task":
+            _create_twin(engine, PROFILE, compare=False)
+        else:
+            original.programs.create("spec-seed", PROFILE.profile_id, program_id="new")
+
+    if conflict:
+        with pytest.raises(CommitConflictError):
+            create()
+        put.assert_not_called()
+        assert not storage.commit_attempts
+        if action == "task":
+            assert storage.read_root("twin") is None
+        else:
+            assert original.refresh().revision == original.revision
+    else:
+        create()
+        assert engine.tasks.get("twin").models.get(PROFILE.profile_id) == PROFILE
+        assert len(storage.commit_attempts) == 1
+
+
+def test_creation_rejects_predictor_override_before_first_put() -> None:
+    storage = _FaultyStorage(MemoryTaskStorage())
+    put = Mock()
+    storage.on_put_object = put
+    classification = _build_task()
+    classification.program.update_config(temperature=0.7)
+    with pytest.raises(ValueError, match="Predictor config"):
+        SprintEngine(storage=storage).tasks.create("bad", classification, model_profile=PROFILE)
+    put.assert_not_called()
+    assert not storage.commit_attempts and storage.read_root("bad") is None
+
+
 @pytest.mark.parametrize("action", ["evaluate", "optimize"])
-def test_managed_predictor_cannot_override_profile(action: str) -> None:
+def test_legacy_managed_predictor_cannot_override_profile(action: str) -> None:
     storage = _FaultyStorage(MemoryTaskStorage())
     gateway, transport = _make_gateway([], [])
     engine = SprintEngine(storage=storage, gateway=gateway)
     classification = _build_task()
-    classification.program.update_config(temperature=0.7)
     task = engine.tasks.create("override", classification, model_profile=PROFILE)
+    # Reconstruct a legacy binding with a real, internally consistent spec and digest.
+    classification.program.update_config(temperature=0.7)
+    repo = Repository(storage, task.task_id)
+    spec = export_spec(classification.program, spec_id="spec-seed", candidate_id="0")
+    repo.root["specs"]["spec-seed"] = repo.put(spec)
+    repo.root["programs"]["prog-seed"] = repo.put(bind_program("prog-seed", spec, PROFILE))
+    repo.commit(task.revision, commit_id="legacy")
     case = _Case(task, storage, transport)
     if action == "evaluate":
         case.assert_invalid(lambda t: t.evaluate("prog-seed", split="validation"))
     else:
         case.assert_invalid(lambda t: t.optimize())
+
+
+@pytest.mark.parametrize("action", ["evaluate", "run"])
+def test_dynamic_route_resolves_once_per_endpoint_before_reserve_and_never_on_retry(
+    action: str,
+) -> None:
+    storage = _FaultyStorage(MemoryTaskStorage())
+    config, transport = _make_gateway(
+        ["A", "B", "A", "C", "A", "B", "A", "A"], ["Revised instruction."]
+    )
+    plan_credential = Mock(side_effect=AssertionError("Plan must not retain credentials"))
+    credential = Mock(return_value="rotated")
+    calls: list[str] = []
+
+    def resolve(endpoint_id: str):
+        calls.append(endpoint_id)
+        # Any later lookup in an LM worker would silently change the protocol.
+        protocol = "openai-chat" if calls.count(endpoint_id) <= 2 else "openai-responses"
+        key = plan_credential if calls.count(endpoint_id) == 1 else credential
+        return replace(config.endpoints[endpoint_id], protocol=protocol, api_key=key)
+
+    engine = SprintEngine(
+        storage=storage, gateway=GatewayConfig(endpoint_resolver=resolve, transport=transport)
+    )
+    task = engine.tasks.create(
+        "route", _build_task(max_metric_calls=6), model_profile=replace(PROFILE, seed=1)
+    )
+    storage.commit_attempts.clear()
+    if action == "evaluate":
+        plan = task.evaluate("prog-seed", split="validation")
+        endpoints = ["task-ep"]
+    else:
+        plan = task.optimize(mode="run", reflection_profile=REFLECTION)
+        endpoints = ["task-ep", "refl-ep"]
+    assert plan.ok, plan.errors
+    assert sorted(calls) == sorted(endpoints)
+    credential.assert_not_called()
+    result = plan.execute(control=ExecutionControl("routed"))
+    if action == "run":
+        assert len(result.evaluation.reports) == 2
+        assert len(transport.task_requests) == 8 and len(transport.reflection_requests) == 1
+    else:
+        assert len(transport.task_requests) == 2 and not transport.reflection_requests
+    count = credential.call_count
+    assert count > 0
+    storage.commit_attempts.clear()
+    plan.execute(control=ExecutionControl("routed"))
+    plan_credential.assert_not_called()
+    assert credential.call_count == count and not storage.commit_attempts
+    assert sorted(calls) == sorted(endpoints * 2)
+
+
+@pytest.mark.parametrize("action", ["evaluate", "optimize"])
+@pytest.mark.parametrize(
+    "change", [{"protocol": "openai-responses"}, {"base_url": "https://other.example/v1"}]
+)
+def test_route_drift_is_rejected_before_reserve_even_when_both_routes_are_capable(
+    action: str, change: dict[str, str]
+) -> None:
+    config, transport = _make_gateway(["A", "B"], [])
+    credential = Mock(return_value="unused")
+    chat = replace(config.endpoints["task-ep"], api_key=credential)
+    resolver = Mock(side_effect=[chat, replace(chat, **change)])
+    storage = _FaultyStorage(MemoryTaskStorage())
+    engine = SprintEngine(
+        storage=storage, gateway=GatewayConfig(endpoint_resolver=resolver, transport=transport)
+    )
+    task = _create_twin(engine, PROFILE, compare=False)
+    plan = (
+        task.evaluate("prog-seed", split="validation") if action == "evaluate" else task.optimize()
+    )
+    assert plan.ok, plan.errors
+    assert resolver.call_count == 1  # Both optimizer roles use the same endpoint.
+    put = Mock()
+    storage.on_put_object = put
+    storage.commit_attempts.clear()
+    with pytest.raises(ValueError, match="route"):
+        plan.execute()
+    assert resolver.call_count == 2
+    put.assert_not_called()
+    credential.assert_not_called()
+    assert not storage.commit_attempts and not transport.task_requests
 
 
 @pytest.mark.parametrize("problem", ["missing", "duplicate", "status", "signal", "label"])

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
@@ -23,6 +23,7 @@ from ._integrations.gepa import search, validate_gepa_preflight
 from ._managed import (
     ManagedTasks,
     _check_training_eligibility,
+    _compute_request_key,
     _decode_evaluation_policy,
     _require_nonblank,
     _validate_candidate_ref,
@@ -196,8 +197,9 @@ class TaskRegistry:
     ) -> Task:
         """Create and persist a new Schema v2 task, returning a revision-pinned ``Task`` handle."""
         checked_id = _reject_reserved_task_id(task_id)
+        engine = self._engine._for_storage(self._engine._require_storage())
         if isinstance(model_profile, str):
-            resolved_profile = self._engine.models.get(model_profile)
+            resolved_profile = engine.models.get(model_profile)
         elif isinstance(model_profile, ModelProfile):
             resolved_profile = model_profile
         else:
@@ -205,7 +207,7 @@ class TaskRegistry:
                 f"model_profile must be a profile_id str or ModelProfile, "
                 f"got {type(model_profile).__name__}"
             )
-        return self._engine._create_task_record(
+        return engine._create_task_record(
             checked_id,
             task,
             model_profile=resolved_profile,
@@ -251,6 +253,9 @@ class TaskRegistry:
 class SprintEngine(ManagedTasks):
     """Unified v0.2 entrypoint managing declarative models, tasks, and two-stage plans."""
 
+    _storage_owner: SprintEngine
+    _pinned_routes: str | None = None
+
     def __init__(
         self,
         *,
@@ -287,6 +292,45 @@ class SprintEngine(ManagedTasks):
     @property
     def tasks(self) -> TaskRegistry:
         return self._tasks
+
+    def _for_storage(self, storage: TaskStorage) -> SprintEngine:
+        """Give one operation its own bindings without copying clients or mutating the host."""
+        view = copy(self)
+        view._storage_owner = getattr(self, "_storage_owner", self)
+        view.storage = storage
+        view._models = ModelRegistry(view)
+        view._tasks = TaskRegistry(view)
+        return view
+
+    @staticmethod
+    def _route_digest(gateway: ModelGateway) -> str:
+        # Keep only an in-memory fingerprint of the resolved routing behavior. No
+        # credential, credential callback, or header material enters the Plan or keys.
+        return _compute_request_key(
+            {
+                key: (
+                    endpoint.protocol,
+                    endpoint.base_url,
+                    endpoint.path_mode,
+                    endpoint.api_version,
+                    endpoint.auth_header,
+                    endpoint.timeout,
+                    endpoint.max_retries,
+                )
+                for key, endpoint in sorted(gateway.config.endpoints.items())
+            }
+        )
+
+    def _for_run(self, *profiles: ModelProfile) -> SprintEngine:
+        """Resolve once per endpoint after redelivery checks and before any reservation."""
+        if self.gateway is None:
+            raise ValueError("ModelGateway is required for online execution")
+        gateway = self.gateway._for_run(*profiles)
+        if self._pinned_routes is not None and self._route_digest(gateway) != self._pinned_routes:
+            raise ValueError("Model gateway route changed since preflight; replan before execution")
+        view = self._for_storage(self._require_storage())
+        view.gateway = gateway
+        return view
 
     def _context(
         self,
@@ -496,6 +540,7 @@ class SprintEngine(ManagedTasks):
             raise ObjectNotFoundError(task.task_id, f"specs:{spec_id}")
         spec = repo.get(spec_ref)
         profile = self._resolve_profile_in_repo(repo, model_profile_id)
+        validate_profile_binding(repo, profile)
         pid = program_id or f"prog:{spec_id}:{profile.profile_id}"
         prog = bind_program(pid, spec, profile)
         prog_ref = repo.put(prog)
@@ -562,7 +607,7 @@ class SprintEngine(ManagedTasks):
             validate_profile_binding(repo, model_profile)
             if self.gateway is None:
                 raise ValueError("ModelGateway is required for evaluate()")
-            errors.extend(self.gateway.validate_profile(model_profile))
+            routes = self._route_digest(self.gateway._for_run(model_profile))
             program_obj = self._restore_and_verify(spec, task_def)
             validate_program_options(program_obj)
             SampleEvaluator(task_def.targets, _decode_evaluation_policy(task_def.evaluation))
@@ -584,8 +629,10 @@ class SprintEngine(ManagedTasks):
         pinned_rev = task.revision
 
         def _exec(control: ExecutionControl | None) -> Any:
+            engine = task._require_engine()
+            engine._pinned_routes = routes
             return evaluation_flow.evaluate_program(
-                self,
+                engine,
                 task.task_id,
                 program_id=program_id,
                 split=split,
@@ -639,8 +686,6 @@ class SprintEngine(ManagedTasks):
 
         if mode not in ("search", "run"):
             errors.append(f"mode must be 'search' or 'run', got {mode!r}")
-        if self.gateway is None:
-            errors.append("ModelGateway is required for optimize()")
 
         ds_ref = repo.root.get("datasets", {}).get(effective_ds_ver)
         dataset: Dataset | None = repo.get(ds_ref) if ds_ref is not None else None
@@ -678,9 +723,9 @@ class SprintEngine(ManagedTasks):
             )
             if refl_profile is not model_profile:
                 validate_profile_binding(repo, refl_profile)
-            if self.gateway is not None:
-                errors.extend(self.gateway.validate_profile(model_profile))
-                errors.extend(self.gateway.validate_profile(refl_profile))
+            if self.gateway is None:
+                raise ValueError("ModelGateway is required for optimize()")
+            routes = self._route_digest(self.gateway._for_run(model_profile, refl_profile))
             baseline_module = self._restore_and_verify(spec, task_def)
             validate_program_options(baseline_module)
         except Exception as exc:  # noqa: BLE001
@@ -798,8 +843,10 @@ class SprintEngine(ManagedTasks):
         pinned_rev = task.revision
 
         def _exec(control: ExecutionControl | None) -> Any:
+            engine = task._require_engine()
+            engine._pinned_routes = routes
             return _optimize(
-                self,
+                engine,
                 task.task_id,
                 mode=normalized_mode,
                 program_id=effective_program_id,
@@ -902,7 +949,7 @@ class SprintEngine(ManagedTasks):
 
         def _exec(control: ExecutionControl | None) -> Any:
             return evaluation_flow.replay_predictions(
-                self,
+                task._require_engine(),
                 task.task_id,
                 predictions=pred_tuple,
                 split=split,
@@ -975,7 +1022,7 @@ class SprintEngine(ManagedTasks):
         def _exec(control: ExecutionControl | None) -> Any:
             with offline_execution(control) as context:
                 return evaluation_flow.compare_results(
-                    self,
+                    task._require_engine(),
                     task.task_id,
                     report_refs=refs_tuple,
                     baseline_ref=baseline_ref,
@@ -1044,7 +1091,7 @@ class SprintEngine(ManagedTasks):
         def _exec(control: ExecutionControl | None) -> Any:
             with offline_execution(control) as context:
                 return samples.diagnose(
-                    self,
+                    task._require_engine(),
                     task.task_id,
                     plan=plan,
                     dataset_version=effective_ds_ver,
@@ -1107,7 +1154,7 @@ class SprintEngine(ManagedTasks):
         def _exec(control: ExecutionControl | None) -> Task:
             with offline_execution(control) as context:
                 return samples.apply_reviews(
-                    self,
+                    task._require_engine(),
                     task.task_id,
                     sample_set_ref=sample_set_ref,
                     decisions=decision_tuple,
@@ -1172,7 +1219,7 @@ class SprintEngine(ManagedTasks):
         def _exec(control: ExecutionControl | None) -> Task:
             with offline_execution(control) as context:
                 return samples.add_samples(
-                    self,
+                    task._require_engine(),
                     task.task_id,
                     examples=examples_tuple,
                     split=split,

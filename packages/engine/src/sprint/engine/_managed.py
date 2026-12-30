@@ -81,6 +81,8 @@ from .storage import (
 from .tasks import RunRecord, Task
 from .tasks import load_task as _load_task
 from .workflows import validation
+from .workflows._bindings import validate_profile_binding
+from .workflows._preparation import validate_program_options
 
 __all__ = [
     "DEFAULT_EVIDENCE_FAMILY_ID",
@@ -629,6 +631,10 @@ class ManagedTasks(ABC):
         if stop_condition is not None and not callable(stop_condition):
             raise TypeError("stop_condition must be callable or None")
 
+    def _for_run(self, *profiles: ModelProfile) -> ManagedTasks:
+        """Hook for engines that must freeze runtime gateway routes before reservation."""
+        return self
+
     @abstractmethod
     def _execute(
         self,
@@ -1014,6 +1020,7 @@ class ManagedTasks(ABC):
             )
         )
 
+        validate_program_options(task.program)
         seed_spec = export_spec(
             task.program,
             spec_id=spec_id,
@@ -1051,6 +1058,7 @@ class ManagedTasks(ABC):
         )
 
         repo = Repository(storage, task_id)
+        validate_profile_binding(repo, model_profile)
         repo.root = empty_root()
         repo.root["definition"] = repo.put(task_def)
         repo.root["datasets"][dataset_version] = repo.put(dataset)
