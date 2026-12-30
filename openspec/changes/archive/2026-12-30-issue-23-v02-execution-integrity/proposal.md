@@ -24,7 +24,7 @@ Refs #23 ([Feature / RFC](https://github.com/yushiguang/Sprint/issues/23)). At [
 
 Modules: `storage`, `runtime`, `core`, `evaluation`, `diagnostics`, `optimization`, `engine`; also the harness and derived architecture views. Preserve INV-001, INV-002, INV-003, INV-004, INV-005, INV-006, INV-007, INV-008, INV-009, INV-010, INV-011, INV-012, INV-013, INV-014 and INV-015 (see design for tests).
 
-**BREAKING** only for five accidental runtime v2 wire IDs per [ADR-0003](../../../architecture/adr/0003-v02-execution-integrity.md). Keep rejecting v1; no new public removals beyond ADR-0002's exact 0.1.0 → 0.2.0 migration. Preserve `ClassificationSpec × ModelProfile`, synchronous execution and storage CAS.
+**BREAKING** only for five accidental runtime v2 wire IDs per [ADR-0003](../../../../architecture/adr/0003-v02-execution-integrity.md). Keep rejecting v1; no new public removals beyond ADR-0002's exact 0.1.0 → 0.2.0 migration. Preserve `ClassificationSpec × ModelProfile`, synchronous execution and storage CAS.
 
 ## Non-goals
 

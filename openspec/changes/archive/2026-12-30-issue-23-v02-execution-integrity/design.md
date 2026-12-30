@@ -1,6 +1,6 @@
 ## Context and decisions
 
-Audit point: `24971855`, original master parent `0f45c503`. [ADR-0003](../../../architecture/adr/0003-v02-execution-integrity.md) defines the only wire correction, API inventory and revised GEPA integration. Keep ADR-0002's synchronous Plans, pinned Task reads, immutable assets, built-in gateway and CAS. The five baseline capability names in `specs/` cover seven implementation modules; do not create duplicate domain specs.
+Audit point: `24971855`, original master parent `0f45c503`. [ADR-0003](../../../../architecture/adr/0003-v02-execution-integrity.md) defines the only wire correction, API inventory and revised GEPA integration. Keep ADR-0002's synchronous Plans, pinned Task reads, immutable assets, built-in gateway and CAS. The five baseline capability names in `specs/` cover seven implementation modules; do not create duplicate domain specs.
 
 ## Blast radius
 

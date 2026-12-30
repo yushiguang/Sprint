@@ -48,9 +48,13 @@ Checkpoint `58f3bc5`: 501 engine tests passed, Ruff clean, mypy clean (40 files)
 
 - [x] 8.1 Narrow DSPy internals at the gateway boundary and pass `mypy src` without global ignores or new dependencies. Test exact Griffe inventory, extra/substituted break, same-version removal and tool failure in `tools/harness/tests/test_harness.py`; restore unapproved breaks (INV-011).
 - [x] 8.2 Register private helpers in their owning modules, align LikeC4 and invariant test mappings, regenerate normally and inspect API/wire/index diffs (INV-003, INV-011). Migration checkpoint `015d3fe` / `fe33184`: ordinary generation stable, both baseline checks and docs site verification passed. Repeat final gates after remaining fixes under 8.3.
-- [ ] 8.3 Run the complete design verification block: Ruff, mypy, engine and harness pytest, import contracts, packaging, LikeC4, strict OpenSpec, harness validate/generate/check and both `--base-ref` checks.
-- [ ] 8.4 Obtain an independent audit against the deltas, INV-001 through INV-015 and both baselines. Append and resolve any gaps; require zero outstanding in-scope P0/P1 findings.
-- [ ] 8.5 Only after convergence and clean harness checks, sync the five baseline specs and archive this change. Repeat strict all-spec validation, engine checks and harness `check` including both refs.
+- [x] 8.3 Run the complete design verification block: Ruff, mypy, engine and harness pytest, import contracts, packaging, LikeC4, strict OpenSpec, harness validate/generate/check and both `--base-ref` checks.
+- [x] 8.4 Obtain an independent audit against the deltas, INV-001 through INV-015 and both baselines. Append and resolve any gaps; require zero outstanding in-scope P0/P1 findings.
+- [x] 8.5 Only after convergence and clean harness checks, sync the five baseline specs and archive this change. Repeat strict all-spec validation, engine checks and harness `check` including both refs.
+
+Pre-archive checkpoint `66591ef`: independent review closed all 17 audit gaps with no outstanding in-scope P0/P1 findings. Engine 633 passed; harness 44 passed; 213 registered test nodes verified. Ruff, mypy (40 files), all eight import contracts, packaging, LikeC4 and docs build/check passed. Harness validation, byte-stable normal generation and checks against the current tree, `24971855` and `0f45c503` passed. Strict OpenSpec validation passed for five specs and the active change.
+
+Post-archive verification (2026-12-30): the five baselines match the original requirements plus the deltas (10 added, 6 modified, none removed). Strict OpenSpec validation passed 5/5 for both `--all` and `--specs`. Engine 633 passed; harness 44 passed. Ruff, mypy (40 files), import contracts (8/8), direct wheel and sdist-to-wheel verification (9 tests each), LikeC4 (4 files), harness `validate`, default `check` and both `--base-ref` checks (`24971855`, `0f45c503`) passed.
 
 ## Audit Gap Tasks
 
@@ -64,7 +68,8 @@ Rechecks at `cd2bc38`: gateway 119 tests plus six historical-task cases; budget/
 - [x] 9.6 Pin the storage identity used to prepare each Plan. Create two stores with the same task ID and revision but different content, replace `engine.storage` after planning and verify that no old Plan reads, writes or runs against the replacement. Cover all seven actions, including offline publication (INV-004, INV-012).
 - [x] 9.7 Validate local replay candidate provenance even with an explicit `model_profile`. Test a local non-search run, absent or ambiguous candidate and mismatched Program/Spec lineage. Reject before any put or reservation, while preserving valid local and supported external replay with zero LM calls (INV-004, INV-008, INV-010).
 - [x] 9.8 Reject the same profile ID bound to different model definitions across task snapshots and the model registry in both `tasks.create` and `programs.create`. Count storage calls to prove rejection precedes the first object put and CAS; retain identical bindings and verify the original assets are unchanged (INV-004, INV-010, INV-015).
-- [ ] 9.9 On successful redelivery, read the result and all associated details from the original `finish:<run_id>` revision. Redirect latest result, report and prediction references after success for evaluate, replay, search and run; require original summaries and rows without new writes or model calls. Reject missing proof, forged success after an invalid predecessor, and a finish lookup pointing to the wrong revision rather than trusting current aliases (INV-004, INV-008, INV-012, INV-013).
+- [x] 9.9 On successful redelivery, read the result and all associated details from the original `finish:<run_id>` revision. Redirect latest result, report and prediction references after success for evaluate, replay, search and run; require original summaries and rows without new writes or model calls. Reject missing proof, forged success after an invalid predecessor, and a finish lookup pointing to the wrong revision rather than trusting current aliases (INV-004, INV-008, INV-012, INV-013).
+  Independent rerun at `53eca5e`: 178 tests passed. Forged finishes and misdirected revisions were rejected; genuine redelivery made zero writes and zero model calls.
 
 ### Gateway dispatch, routing and classification
 
@@ -81,4 +86,5 @@ Rechecks at `cd2bc38`: gateway 119 tests plus six historical-task cases; budget/
 
 ### External value-type compatibility
 
-- [ ] 9.17 Restore explicit `extra_types` support for a safe external dataclass implementing the public `Scorer` protocol. Do not reject its own legitimate v2 wire ID solely because a base class in its MRO belongs to `sprint.engine`. Test round-trip and historical payload reads via `Codec(extra_types=...)` and `Task.load(..., extra_types=...)`; reject unregistered types, runtime-only types and their subclasses, and impersonation of reserved IDs (`test_storage_codec.py`, `test_storage_queries.py`, INV-003, INV-010, INV-015).
+- [x] 9.17 Restore explicit `extra_types` support for a safe external dataclass implementing the public `Scorer` protocol. Do not reject its own legitimate v2 wire ID solely because a base class in its MRO belongs to `sprint.engine`. Test round-trip and historical payload reads via `Codec(extra_types=...)` and `Task.load(..., extra_types=...)`; reject unregistered types, runtime-only types and their subclasses, and impersonation of reserved IDs (`test_storage_codec.py`, `test_storage_queries.py`, INV-003, INV-010, INV-015).
+  Independent verification at `62399bb`: an external Scorer payload produced by `24971855` round-tripped byte for byte. All 20 runtime-derived cases and 123 reserved-ID impersonation cases were rejected.

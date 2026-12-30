@@ -39,32 +39,66 @@ Launching `task.optimize(program_id, ...)` from any persisted candidate `Program
 - **Then** a new run record is created starting from the restored `ClassificationSpec` and `ModelProfile` without altering prior run records.
 
 ### Requirement: Automatic and explicit baseline validation reuse (Scope I)
-`task.optimize(..., baseline_evaluation="auto" | "<ref>" | None)` SHALL reuse verified validation records for seed `"0"` from independent `evaluate` runs or captured `search:<run_id>:<cid>` runs matching `(program_id, model_profile_digest, dataset_version)`. Explicit mismatches MUST fail closed; `None` forces fresh evaluation (`tests/workflows/test_baseline_reuse.py`, `INV-001`, `INV-008`, `INV-012`, `INV-013`).
+`task.optimize` SHALL reuse only verified validation evidence from successful `evaluate` or captured `search:<run_id>:<cid>` runs. Seed `"0"` MUST match the historical Program, Spec, model ID and digest, dataset version, actual validation partition and candidate (`tests/workflows/test_baseline_reuse.py`, `tests/workflows/test_managed.py`, INV-001, INV-008, INV-010, INV-012, INV-013).
 
 #### Scenario: Auto-matching a prior independent validation evaluation
-- **Given** a `Program` evaluated via `task.evaluate(program_id, split="validation").execute()` on dataset version `v1`
-- **When** a caller invokes `plan = task.optimize(program_id)` and `result = plan.execute()` on `v1` with the same `ModelProfile`
-- **Then** `plan` reports `baseline_reuse.reused=True` with the prior run reference and baseline score, and `plan.execute()` injects the verified seed results with zero task-LM calls for candidate `"0"`.
+- **Given** valid validation evidence and a newer corrupt source at the pinned revision
+- **When** planning in `auto` mode
+- **Then** the planner scans newest first, warns about the skipped corrupt source, selects the newest verified match and pins its reference, digest and offline score, or records a fresh decision if none qualifies.
 
 #### Scenario: Auto-matching captured validation records from a prior optimization
-- **Given** a candidate `Program` produced by a prior optimization run executed with `capture_search_predictions=True`
-- **When** a caller invokes `plan = task.optimize(candidate_program_id)` on the same dataset version and `ModelProfile`
-- **Then** `plan` auto-matches `search:<prior_run_id>:<cid>` and skips re-evaluating candidate `"0"` during execution.
+- **Given** a verified captured candidate with inherited instructions and demos
+- **When** planning continuation from its Program and executing with unchanged evidence
+- **Then** `search:<run_id>:<cid>` supplies complete seed outputs, scores and sparse objectives with no seed model calls, preserving the candidate's rules and historical identity.
 
 #### Scenario: Rejecting mismatched explicit baseline reference or changed ModelProfile
-- **Given** a prior validation evaluation recorded under `ModelProfile` A
-- **When** a caller invokes `task.optimize(program_id_with_profile_B, baseline_evaluation="auto")` or passes the prior run ID explicitly
-- **Then** `"auto"` skips the mismatched evaluation with an explicit plan reason and runs fresh seed validation, while passing the mismatched ref explicitly fails closed with a validation error.
+- **Given** an ambiguous reference, mismatched profile or version, failed source, replay, or test report presented as validation
+- **When** requesting that reference explicitly
+- **Then** the Plan is invalid rather than falling back; `None` independently forces a fresh seed even when a valid source exists.
+
+#### Scenario: A selected source cannot change at execution
+- **Given** a valid auto selection and another eligible older source
+- **When** the selected source fails a single read or its digest changes on execution
+- **Then** execution rejects before reservation and model calls, requires replanning and never silently switches or recomputes. A previously committed identical request instead returns its original result without reselection.
 
 ### Requirement: Reused seed validation excluded from max_metric_calls budget
-When baseline validation reuse is active, seed `"0"` evaluation SHALL consume zero task-LM calls and MUST NOT count against `max_metric_calls`. Preflight SHALL allow `max_metric_calls >= 1`, `OptimizationPlan` SHALL expose `seed_val_calls=0`, and reported `metric_calls` MUST count only newly executed evaluations (`tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget`, `INV-005`, `INV-013`).
+`max_metric_calls` MUST cap new search sample evaluations. A verified reused seed SHALL cost zero new evaluations and task-LM requests, accept a positive integer budget and expose `seed_val_calls=0`. Fresh validation SHALL charge its size once and require a budget exceeding that size. Capture and offline checks MUST NOT charge again (`tests/contracts/test_gepa_search.py`, `tests/contracts/test_search_capture.py`, INV-005, INV-008, INV-013).
 
 #### Scenario: Full search budget preserved when seed validation is reused
-- **Given** a validation split of 10 samples, a matching prior validation evaluation, and `GEPAConfig(max_metric_calls=6)`
-- **When** a caller runs `task.optimize(program_id, optimizer=config).execute()`
-- **Then** preflight accepts `max_metric_calls=6 <= 10`, zero task-LM calls are billed for candidate `"0"`, and up to 6 new metric calls are spent exclusively on search exploration.
+- **Given** ten reused validation rows, `max_metric_calls=6`, `reflection_minibatch_size=1`, and an improving child
+- **When** parent and child each consume one evaluation and the ten-row validation cannot fit
+- **Then** stop with `BUDGET` at two new scores, no child validation dispatch and only the seed retained; at budget 12 the same child fits exactly and consumes 12 total new scores.
 
 #### Scenario: Search validation capture compatibility with reused seed
-- **Given** `RuntimeConfig(capture_search_predictions=True)` and an active baseline validation reuse
-- **When** `task.optimize(program_id).execute()` completes
-- **Then** `ValidationCapture` verifies candidate `"0"`'s injected scores against GEPA's validation event and seals complete validation records for candidate `"0"` and all accepted child candidates without fail-closed errors (`INV-013`).
+- **Given** capture enabled and precomputed seed records
+- **When** official validation events deliver seed and accepted children
+- **Then** `ValidationCapture` verifies the injected seed against its event and publishes complete adopted validation only, never a probe, rejected proposal, missing row or partial candidate.
+
+### Requirement: Seal captured validation with per-candidate integrity
+The engine SHALL commit the sealed search, validation references and independent per-candidate record digests in the same CAS. It MUST reject inconsistent or conflicting records, scores and bindings (`tests/workflows/test_persisted.py`, `tests/contracts/test_search_capture.py`, INV-004, INV-005, INV-013).
+
+#### Scenario: Concurrent capture cannot publish a mixed batch
+- **Given** overlapping validation workers, a merge probe and a barrier during staging
+- **When** cancellation wins or one row belongs to another candidate
+- **Then** no incomplete evidence becomes reachable; a clean run binds each adopted candidate to precisely its validation rows and digest with no test or probe rows.
+
+### Requirement: Whole-batch search admission and honest estimates
+A run-local budget SHALL atomically admit parent, child, merge probe and full validation batches before dispatch. Insufficient capacity MUST stop search as `BUDGET` without fallback. Statistics, progress, snapshots, events and discovery counters MUST reflect actual new work, never clipped totals (`tests/contracts/test_gepa_search.py`, `tests/contracts/test_search_capture.py`, `tests/workflows/test_acceptance.py`, INV-001, INV-005, INV-007, INV-013, INV-014).
+
+#### Scenario: No merge fallback or parallel overspend
+- **Given** remaining capacity one below a scheduled merge probe or full batch, or competing batches sharing one remainder
+- **When** work is requested through the real optimizer
+- **Then** no unfunded row starts, no denied merge falls through to reflection, late results cannot contaminate captured state and actual counts agree; accepted cancellation or genuine runtime failure takes precedence over budget termination.
+
+#### Scenario: Seed, exploration and independent tests are distinct
+- **Given** validation size two, test size three and budget ten
+- **When** planning a fresh run and a reused run and evaluating three candidates after search
+- **Then** seed and exploration capacity are respectively `2 + 8` and `0 + 10`; post-tests account for all nine rows outside search. Estimates cover all possible candidates, omit post-tests for search-only mode and do not promise an HTTP limit.
+
+### Requirement: Preserve official search semantics
+Both seed paths SHALL retain the official GEPA loop, selection, reflection filtering and full-validation acceptance (`tests/contracts/test_gepa_reflection_feedback.py`, `tests/contracts/test_gepa_search.py`, INV-001, INV-006, INV-007).
+
+#### Scenario: Budget integration does not change proposal inputs
+- **Given** matching fresh and verified seed outputs, a fixed RNG seed and enough capacity for the same exploration batches
+- **When** the official optimizer selects parents and builds a reflection prompt
+- **Then** selection and lineage agree, nested diagnostics and test examples are absent from reflection, and original evidence remains intact.
