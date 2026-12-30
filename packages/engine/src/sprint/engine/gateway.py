@@ -1,38 +1,65 @@
-"""Gateway binding protocol, attempt records, and deduplicated usage accounting."""
+"""Gateway configuration, built-in ModelGateway, attempt records, and usage accounting."""
 
 from __future__ import annotations
 
 import math
 import threading
+import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from dspy.clients.base_lm import BaseLM
 from dspy.lm15 import Request, Response, Usage
 
+from ._contracts import ModelProfile
+from ._lm15_gateway import (
+    InterceptedExchange,
+    InterceptingTransport,
+    build_lm_kwargs_from_profile,
+    build_provider_lm,
+    default_sync_transport,
+    execute_with_retry,
+    sanitize_headers,
+    sanitize_url,
+)
+
 __all__ = [
     "USAGE_FIELDS",
     "AttemptLedger",
     "AttemptRecord",
+    "AuthHeaderMode",
     "BoundGatewayEngine",
+    "EndpointConfig",
+    "EndpointProtocol",
+    "GatewayConfig",
     "GatewayEngine",
+    "ModelCallExchange",
+    "ModelGateway",
     "ModelRequestCancelled",
     "ModelStatistics",
+    "PathMode",
     "TokenCount",
     "bind_lm",
     "is_bindable_engine",
+    "sanitize_headers",
     "summarize_attempts",
 ]
 
 ExecutionPhase = Literal["SEARCHING", "EVALUATING"]
 ModelRole = Literal["task", "reflection"]
 AttemptOutcome = Literal["ok", "error", "unknown"]
+EndpointProtocol = Literal["openai-chat", "openai-responses", "azure-openai"]
+PathMode = Literal["direct", "azure-deployment"]
+AuthHeaderMode = Literal["bearer", "api-key"]
 
 _VALID_PHASES = frozenset({"SEARCHING", "EVALUATING"})
 _VALID_ROLES = frozenset({"task", "reflection"})
 _VALID_OUTCOMES = frozenset({"ok", "error", "unknown"})
+_VALID_PROTOCOLS = frozenset({"openai-chat", "openai-responses", "azure-openai"})
+_VALID_PATH_MODES = frozenset({"direct", "azure-deployment"})
+_VALID_AUTH_HEADERS = frozenset({"bearer", "api-key"})
 
 USAGE_FIELDS: tuple[str, ...] = (
     "input_tokens",
@@ -55,6 +82,11 @@ def _require_nonblank(name: str, value: Any) -> str:
 def _validate_optional_str(name: str, value: Any) -> None:
     if value is not None and (type(value) is not str or not value.strip()):
         raise ValueError(f"{name} must be a nonblank string or None, got {value!r}")
+
+
+def _validate_http_status(value: Any) -> None:
+    if value is not None and (type(value) is not int or not (100 <= value <= 599)):
+        raise ValueError(f"http_status must be an HTTP status int in [100, 599] or None, got {value!r}")
 
 
 class ModelRequestCancelled(Exception):
@@ -81,8 +113,175 @@ class ModelRequestCancelled(Exception):
 
 
 @dataclass(frozen=True)
+class EndpointConfig:
+    """Runtime-only endpoint routing and credential config (never persisted in TaskStorage)."""
+
+    protocol: EndpointProtocol
+    base_url: str
+    api_key: str | Callable[[], str] | None = field(default=None, repr=False)
+    path_mode: PathMode = "direct"
+    api_version: str | None = None
+    auth_header: AuthHeaderMode = "bearer"
+    default_headers: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}),
+        repr=False,
+    )
+    timeout: float = 60.0
+    max_retries: int = 3
+
+    def __post_init__(self) -> None:
+        if self.protocol not in _VALID_PROTOCOLS:
+            raise ValueError(
+                f"protocol must be one of {sorted(_VALID_PROTOCOLS)}, got {self.protocol!r}"
+            )
+        _require_nonblank("base_url", self.base_url)
+        parsed = urllib.parse.urlsplit(self.base_url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("base_url must be a valid http:// or https:// URL")
+        object.__setattr__(self, "base_url", self.base_url.strip().rstrip("/"))
+
+        if (
+            self.api_key is not None
+            and not callable(self.api_key)
+            and (type(self.api_key) is not str or not self.api_key.strip())
+        ):
+            raise ValueError("api_key must be a nonblank string, callable, or None")
+
+        if self.path_mode not in _VALID_PATH_MODES:
+            raise ValueError(
+                f"path_mode must be one of {sorted(_VALID_PATH_MODES)}, got {self.path_mode!r}"
+            )
+        _validate_optional_str("api_version", self.api_version)
+        if self.auth_header not in _VALID_AUTH_HEADERS:
+            raise ValueError(
+                f"auth_header must be one of {sorted(_VALID_AUTH_HEADERS)}, got {self.auth_header!r}"
+            )
+
+        if not isinstance(self.default_headers, Mapping):
+            raise TypeError("default_headers must be a mapping")
+        frozen_headers: dict[str, str] = {}
+        for k, v in self.default_headers.items():
+            if type(k) is not str or not k.strip():
+                raise ValueError("default_headers keys must be nonblank strings")
+            if type(v) is not str:
+                raise TypeError("default_headers values must be strings")
+            frozen_headers[k] = v
+        object.__setattr__(self, "default_headers", MappingProxyType(frozen_headers))
+
+        if (
+            isinstance(self.timeout, bool)
+            or not isinstance(self.timeout, (int, float))
+            or not math.isfinite(float(self.timeout))
+            or float(self.timeout) <= 0.0
+        ):
+            raise ValueError(f"timeout must be a finite positive float, got {self.timeout!r}")
+        object.__setattr__(self, "timeout", float(self.timeout))
+
+        if type(self.max_retries) is not int or self.max_retries < 0:
+            raise ValueError(f"max_retries must be a non-negative integer, got {self.max_retries!r}")
+
+
+@dataclass(frozen=True)
+class GatewayConfig:
+    """Runtime gateway routing configuration injected into ``SprintEngine`` / ``ModelGateway``."""
+
+    endpoints: Mapping[str, EndpointConfig] = field(
+        default_factory=lambda: MappingProxyType({}),
+        repr=False,
+    )
+    endpoint_resolver: Callable[[str], EndpointConfig] | None = None
+    transport: Any = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.endpoints, Mapping):
+            raise TypeError("endpoints must be a mapping")
+        frozen: dict[str, EndpointConfig] = {}
+        for key, value in self.endpoints.items():
+            _require_nonblank("endpoint_id", key)
+            if not isinstance(value, EndpointConfig):
+                raise TypeError(
+                    f"endpoints[{key!r}] must be an EndpointConfig, got {type(value).__name__}"
+                )
+            frozen[key] = value
+        object.__setattr__(self, "endpoints", MappingProxyType(frozen))
+
+        if self.endpoint_resolver is not None and not callable(self.endpoint_resolver):
+            raise TypeError("endpoint_resolver must be callable or None")
+
+    def resolve_endpoint(self, endpoint_id: str) -> EndpointConfig:
+        """Resolve an ``endpoint_id`` from static ``endpoints`` or dynamic ``endpoint_resolver``."""
+        _require_nonblank("endpoint_id", endpoint_id)
+        if endpoint_id in self.endpoints:
+            return self.endpoints[endpoint_id]
+        if self.endpoint_resolver is not None:
+            resolved = self.endpoint_resolver(endpoint_id)
+            if not isinstance(resolved, EndpointConfig):
+                raise TypeError(
+                    f"endpoint_resolver({endpoint_id!r}) must return EndpointConfig, "
+                    f"got {type(resolved).__name__}"
+                )
+            return resolved
+        raise KeyError(f"endpoint_id {endpoint_id!r} is not configured in GatewayConfig")
+
+
+@dataclass(frozen=True)
+class ModelCallExchange:
+    """Sanitized full HTTP exchange record emitted to an optional ``trace_sink``."""
+
+    run_id: str
+    phase: ExecutionPhase
+    role: ModelRole
+    endpoint_id: str
+    model: str
+    request_id: str
+    attempt_id: str
+    attempt_no: int
+    method: str
+    url: str
+    request_headers: Mapping[str, str]
+    request_body: str
+    response_status: int | None
+    response_headers: Mapping[str, str]
+    response_body: str | None
+    usage: Usage
+    elapsed_seconds: float
+    outcome: AttemptOutcome
+    provider_request_id: str | None = None
+    model_profile_id: str | None = None
+    candidate_id: str | None = None
+    sample_id: str | None = None
+    error_code: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_nonblank("run_id", self.run_id)
+        if self.phase not in _VALID_PHASES:
+            raise ValueError(f"phase must be one of {sorted(_VALID_PHASES)}, got {self.phase!r}")
+        if self.role not in _VALID_ROLES:
+            raise ValueError(f"role must be one of {sorted(_VALID_ROLES)}, got {self.role!r}")
+        _require_nonblank("endpoint_id", self.endpoint_id)
+        _require_nonblank("model", self.model)
+        _require_nonblank("request_id", self.request_id)
+        _require_nonblank("attempt_id", self.attempt_id)
+        if type(self.attempt_no) is not int or self.attempt_no < 1:
+            raise ValueError(f"attempt_no must be an integer >= 1, got {self.attempt_no!r}")
+        _validate_http_status(self.response_status)
+        if not isinstance(self.usage, Usage):
+            raise TypeError(f"usage must be a dspy.lm15.Usage instance, got {type(self.usage).__name__}")
+        if self.outcome not in _VALID_OUTCOMES:
+            raise ValueError(f"outcome must be one of {sorted(_VALID_OUTCOMES)}, got {self.outcome!r}")
+        object.__setattr__(self, "url", sanitize_url(self.url))
+        object.__setattr__(self, "request_headers", sanitize_headers(self.request_headers))
+        object.__setattr__(self, "response_headers", sanitize_headers(self.response_headers))
+        _validate_optional_str("provider_request_id", self.provider_request_id)
+        _validate_optional_str("model_profile_id", self.model_profile_id)
+        _validate_optional_str("candidate_id", self.candidate_id)
+        _validate_optional_str("sample_id", self.sample_id)
+        _validate_optional_str("error_code", self.error_code)
+
+
+@dataclass(frozen=True)
 class AttemptRecord:
-    """Per-attempt gateway metering record reported via ``on_attempt``."""
+    """Per-attempt gateway metering record reported via ``on_attempt`` (no raw prompts)."""
 
     run_id: str
     phase: ExecutionPhase
@@ -99,6 +298,8 @@ class AttemptRecord:
     candidate_id: str | None = None
     sample_id: str | None = None
     error_code: str | None = None
+    http_status: int | None = None
+    model_profile_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_nonblank("run_id", self.run_id)
@@ -138,6 +339,8 @@ class AttemptRecord:
         _validate_optional_str("candidate_id", self.candidate_id)
         _validate_optional_str("sample_id", self.sample_id)
         _validate_optional_str("error_code", self.error_code)
+        _validate_http_status(self.http_status)
+        _validate_optional_str("model_profile_id", self.model_profile_id)
 
 
 @dataclass(frozen=True)
@@ -193,6 +396,308 @@ def is_bindable_engine(engine: Any) -> bool:
     return engine is not None and not isinstance(engine, str) and callable(
         getattr(engine, "bind", None)
     )
+
+
+class _LM15BoundEngine:
+    """Per-run bound engine executing through ``dspy.lm15`` with metering and sanitized tracing."""
+
+    supports_response_schema = True
+    supports_reasoning = True
+
+    def __init__(
+        self,
+        *,
+        gateway: ModelGateway,
+        profile: ModelProfile,
+        run_id: str,
+        phase: ExecutionPhase,
+        role: ModelRole,
+        candidate_id: str | None,
+        cancelled: Callable[[], bool],
+        on_cancel: Callable[[str], None],
+        on_attempt: Callable[[AttemptRecord], None],
+        on_failure: Callable[[Exception], None],
+        on_exchange: Callable[[ModelCallExchange], None] | None,
+    ) -> None:
+        self._gateway = gateway
+        self._profile = profile
+        self._run_id = run_id
+        self._phase = phase
+        self._role = role
+        self._candidate_id = candidate_id
+        self._cancelled = cancelled
+        self._on_cancel = on_cancel
+        self._on_attempt = on_attempt
+        self._on_failure = on_failure
+        self._on_exchange = on_exchange
+        self._init_lock = threading.Lock()
+        self._provider_lm: Any = None
+        self._transport: InterceptingTransport | None = None
+        self._endpoint: EndpointConfig | None = None
+
+    def _ensure_client(self) -> tuple[EndpointConfig, Any, InterceptingTransport]:
+        with self._init_lock:
+            if self._provider_lm is not None and self._transport is not None and self._endpoint is not None:
+                return self._endpoint, self._provider_lm, self._transport
+            endpoint = self._gateway.resolve_endpoint(self._profile.endpoint_id)
+            raw_transport = (
+                self._gateway.config.transport
+                if self._gateway.config.transport is not None
+                else default_sync_transport()
+            )
+            intercepting = InterceptingTransport(
+                raw_transport,
+                model=self._profile.model,
+                path_mode=endpoint.path_mode,
+                api_version=endpoint.api_version,
+                timeout=endpoint.timeout,
+            )
+            provider_lm = build_provider_lm(
+                protocol=endpoint.protocol,
+                base_url=endpoint.base_url,
+                api_key=endpoint.api_key,
+                auth_header=endpoint.auth_header,
+                default_headers=endpoint.default_headers,
+                transport=intercepting,
+            )
+            self._endpoint = endpoint
+            self._transport = intercepting
+            self._provider_lm = provider_lm
+            return endpoint, provider_lm, intercepting
+
+    def _emit_attempt(self, info: dict[str, Any]) -> None:
+        self._on_attempt(
+            AttemptRecord(
+                run_id=self._run_id,
+                phase=self._phase,
+                role=self._role,
+                model=info["model"],
+                request_id=info["request_id"],
+                attempt_id=info["attempt_id"],
+                attempt_no=info["attempt_no"],
+                outcome=info["outcome"],
+                usage=info["usage"],
+                elapsed_seconds=info["elapsed_seconds"],
+                provider_request_id=info["provider_request_id"],
+                candidate_id=self._candidate_id,
+                error_code=info["error_code"],
+                http_status=info["http_status"],
+                model_profile_id=self._profile.profile_id,
+            )
+        )
+
+    def _emit_exchange(self, info: dict[str, Any]) -> None:
+        sinks: list[Callable[[ModelCallExchange], None]] = []
+        if self._gateway._trace_sink is not None:
+            sinks.append(self._gateway._trace_sink)
+        if self._on_exchange is not None and self._on_exchange is not self._gateway._trace_sink:
+            sinks.append(self._on_exchange)
+        if not sinks:
+            return
+        captured: InterceptedExchange | None = info.get("captured")
+        exchange = ModelCallExchange(
+            run_id=self._run_id,
+            phase=self._phase,
+            role=self._role,
+            endpoint_id=self._profile.endpoint_id,
+            model=info["model"],
+            request_id=info["request_id"],
+            attempt_id=info["attempt_id"],
+            attempt_no=info["attempt_no"],
+            method=captured.method if captured is not None else "POST",
+            url=captured.url if captured is not None else "",
+            request_headers=(
+                captured.request_headers if captured is not None else MappingProxyType({})
+            ),
+            request_body=captured.request_body if captured is not None else "",
+            response_status=info["http_status"],
+            response_headers=(
+                captured.response_headers if captured is not None else MappingProxyType({})
+            ),
+            response_body=captured.response_body if captured is not None else None,
+            usage=info["usage"],
+            elapsed_seconds=info["elapsed_seconds"],
+            outcome=info["outcome"],
+            provider_request_id=info["provider_request_id"],
+            model_profile_id=self._profile.profile_id,
+            candidate_id=self._candidate_id,
+            error_code=info["error_code"],
+        )
+        for sink in sinks:
+            try:
+                sink(exchange)
+            except Exception:  # noqa: BLE001, S110
+                # Tracing callbacks are strictly non-fatal.
+                pass
+
+    def complete(self, request: Request) -> Response:
+        # Check cancellation before resolving credentials or constructing clients.
+        if self._cancelled():
+            req_id = "req-cancelled-preflight"
+            self._on_cancel(req_id)
+            raise ModelRequestCancelled(req_id)
+        endpoint, provider_lm, intercepting = self._ensure_client()
+        has_sinks = (
+            self._gateway._trace_sink is not None or self._on_exchange is not None
+        )
+        return execute_with_retry(
+            provider_lm=provider_lm,
+            transport=intercepting,
+            request=request,
+            max_retries=endpoint.max_retries,
+            cancelled=self._cancelled,
+            on_cancel=self._on_cancel,
+            on_attempt=self._emit_attempt,
+            on_failure=self._on_failure,
+            on_exchange=self._emit_exchange if has_sinks else None,
+            cancel_exc_factory=ModelRequestCancelled,
+        )
+
+    def close(self) -> None:
+        return None
+
+
+class _ProfileGatewayEngine:
+    """Lazy bindable ``GatewayEngine`` wrapping a single ``(ModelGateway, ModelProfile)`` pair."""
+
+    supports_response_schema = True
+    supports_reasoning = True
+
+    def __init__(self, gateway: ModelGateway, profile: ModelProfile) -> None:
+        self._gateway = gateway
+        self._profile = profile
+
+    @property
+    def profile(self) -> ModelProfile:
+        return self._profile
+
+    def complete(self, request: Request) -> Response:
+        raise RuntimeError(
+            "unbound ModelGateway profile engine must be bound to an ExecutionContext before calling"
+        )
+
+    def bind(
+        self,
+        *,
+        run_id: str,
+        phase: ExecutionPhase,
+        role: ModelRole,
+        candidate_id: str | None = None,
+        cancelled: Callable[[], bool],
+        on_cancel: Callable[[str], None],
+        on_attempt: Callable[[AttemptRecord], None],
+        on_failure: Callable[[Exception], None],
+        on_exchange: Callable[[ModelCallExchange], None] | None = None,
+    ) -> BoundGatewayEngine:
+        return _LM15BoundEngine(
+            gateway=self._gateway,
+            profile=self._profile,
+            run_id=run_id,
+            phase=phase,
+            role=role,
+            candidate_id=candidate_id,
+            cancelled=cancelled,
+            on_cancel=on_cancel,
+            on_attempt=on_attempt,
+            on_failure=on_failure,
+            on_exchange=on_exchange,
+        )
+
+
+class ModelGateway:
+    """Engine-owned built-in model gateway on top of ``dspy.lm15`` (zero new dependencies)."""
+
+    def __init__(
+        self,
+        config: GatewayConfig | None = None,
+        *,
+        trace_sink: Callable[[ModelCallExchange], None] | None = None,
+    ) -> None:
+        resolved_config = GatewayConfig() if config is None else config
+        if not isinstance(resolved_config, GatewayConfig):
+            raise TypeError(
+                f"config must be a GatewayConfig or None, got {type(resolved_config).__name__}"
+            )
+        if trace_sink is not None and not callable(trace_sink):
+            raise TypeError("trace_sink must be callable or None")
+        self._config = resolved_config
+        self._trace_sink = trace_sink
+
+    @property
+    def config(self) -> GatewayConfig:
+        return self._config
+
+    @property
+    def trace_sink(self) -> Callable[[ModelCallExchange], None] | None:
+        return self._trace_sink
+
+    def resolve_endpoint(self, endpoint_id: str) -> EndpointConfig:
+        """Resolve an ``EndpointConfig`` in memory without persisting URLs or credentials."""
+        return self._config.resolve_endpoint(endpoint_id)
+
+    def has_endpoint(self, endpoint_id: str) -> bool:
+        """Return True when ``endpoint_id`` can be resolved from this gateway's config."""
+        try:
+            self.resolve_endpoint(endpoint_id)
+        except (KeyError, ValueError, TypeError):
+            return False
+        return True
+
+    def validate_profile(self, profile: ModelProfile) -> tuple[str, ...]:
+        """Read-only preflight check returning error messages (empty tuple when valid)."""
+        if not isinstance(profile, ModelProfile):
+            return (f"expected ModelProfile, got {type(profile).__name__}",)
+        errors: list[str] = []
+        try:
+            self.resolve_endpoint(profile.endpoint_id)
+        except KeyError:
+            errors.append(
+                f"endpoint_id {profile.endpoint_id!r} for profile {profile.profile_id!r} "
+                "is not configured in GatewayConfig"
+            )
+        except (ValueError, TypeError) as exc:
+            errors.append(
+                f"invalid endpoint binding for {profile.endpoint_id!r}: {type(exc).__name__}"
+            )
+        try:
+            build_lm_kwargs_from_profile(profile)
+        except ValueError as exc:
+            errors.append(str(exc))
+        return tuple(errors)
+
+    def create_template_lm(self, profile: ModelProfile) -> BaseLM:
+        """Construct an unbound bindable ``dspy.LM`` template for ``profile`` (zero network I/O)."""
+        if not isinstance(profile, ModelProfile):
+            raise TypeError(f"profile must be a ModelProfile, got {type(profile).__name__}")
+        lm_kwargs = build_lm_kwargs_from_profile(profile)
+        model_type: Literal["chat", "responses"] = "chat"
+        if (
+            profile.endpoint_id in self._config.endpoints
+            and self._config.endpoints[profile.endpoint_id].protocol == "openai-responses"
+        ):
+            model_type = "responses"
+        engine = _ProfileGatewayEngine(self, profile)
+        return BaseLM(
+            profile.model,
+            model_type=model_type,
+            engine=engine,
+            cache=False,
+            num_retries=0,
+            **lm_kwargs,
+        )
+
+    def bind_profile(
+        self,
+        profile: ModelProfile,
+        context: Any,
+        *,
+        phase: ExecutionPhase,
+        role: ModelRole,
+        candidate_id: str | None = None,
+    ) -> BaseLM:
+        """Create and bind a per-run ``dspy.LM`` for ``profile`` onto ``context``."""
+        template = self.create_template_lm(profile)
+        return bind_lm(template, context, phase=phase, role=role, candidate_id=candidate_id)
 
 
 class AttemptLedger:
@@ -357,16 +862,19 @@ def bind_lm(
             "template.engine does not implement the gateway bind(...) interface"
         )
     scope = context.scope(phase, role, candidate_id)
-    backend = engine.bind(
-        run_id=context.run_id,
-        phase=phase,
-        role=role,
-        candidate_id=candidate_id,
-        cancelled=scope.should_abort,
-        on_cancel=scope.record_interception,
-        on_attempt=scope.record_attempt,
-        on_failure=scope.record_failure,
-    )
+    bind_kwargs: dict[str, Any] = {
+        "run_id": context.run_id,
+        "phase": phase,
+        "role": role,
+        "candidate_id": candidate_id,
+        "cancelled": scope.should_abort,
+        "on_cancel": scope.record_interception,
+        "on_attempt": scope.record_attempt,
+        "on_failure": scope.record_failure,
+    }
+    if isinstance(engine, _ProfileGatewayEngine):
+        bind_kwargs["on_exchange"] = getattr(context, "trace_sink", None)
+    backend = engine.bind(**bind_kwargs)
     if not callable(getattr(backend, "complete", None)):
         raise TypeError("gateway bind(...) must return an engine implementing complete(Request)")
     return BaseLM.copy(template, engine=backend, cache=False, num_retries=0)

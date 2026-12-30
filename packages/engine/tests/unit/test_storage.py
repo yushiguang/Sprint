@@ -13,6 +13,8 @@ from sprint.engine._persistence import Repository, resolve_commit
 from sprint.engine.storage import (
     CommitConflictError,
     CommitUnconfirmed,
+    CursorError,
+    ListableTaskStorage,
     MemoryTaskStorage,
     ObjectNotFoundError,
     RevisionConflictError,
@@ -49,8 +51,44 @@ def storage(request: pytest.FixtureRequest, tmp_path: Path):
 
 def test_adapter_conforms_to_protocol(storage: TaskStorage) -> None:
     assert isinstance(storage, TaskStorage)
+    assert isinstance(storage, ListableTaskStorage)
     assert storage.read_root("missing") is None
     assert storage.find_commit("missing", "c1") is None
+
+
+def test_list_tasks_protocol_and_pagination(storage: TaskStorage) -> None:
+    assert isinstance(storage, ListableTaskStorage)
+    assert storage.list_tasks() == ((), None)
+
+    # Uncommitted objects alone do not appear as tasks.
+    storage.put_object("uncommitted-only", "k1", b"data")
+    assert storage.list_tasks() == ((), None)
+
+    for task_id in ("task-c", "task-a", "task-e", "task-b", "task-d"):
+        repo = Repository(storage, task_id)
+        repo.root["definition"] = repo.put({"id": task_id})
+        repo.commit(0, commit_id=f"init-{task_id}")
+
+    all_ids, next_cursor = storage.list_tasks()
+    assert all_ids == ("task-a", "task-b", "task-c", "task-d", "task-e")
+    assert next_cursor is None
+
+    collected: list[str] = []
+    cursor: str | None = None
+    pages = 0
+    while True:
+        page, cursor = storage.list_tasks(cursor=cursor, limit=2)
+        collected.extend(page)
+        pages += 1
+        if cursor is None:
+            break
+    assert pages == 3
+    assert collected == ["task-a", "task-b", "task-c", "task-d", "task-e"]
+
+    with pytest.raises(CursorError):
+        storage.list_tasks(cursor="not-a-valid-cursor")
+    with pytest.raises(ValueError):
+        storage.list_tasks(limit=0)
 
 
 def test_raw_adapter_immutability_cas_and_task_isolation(storage: TaskStorage) -> None:
@@ -173,7 +211,7 @@ def test_repository_rejects_dangling_and_cross_task_refs_before_commit(
 
     # Missing ref in task-b rejected before commit_root
     repo_b = Repository(storage, "task-b")
-    repo_b.root["definition"] = "obj:v1:" + "f" * 64
+    repo_b.root["definition"] = "obj:v2:" + "f" * 64
     with pytest.raises(ObjectNotFoundError):
         repo_b.commit(0)
     assert storage.read_root("task-b") is None

@@ -30,7 +30,7 @@ from ..storage import (
     ObjectNotFoundError,
     StorageCorruptionError,
 )
-from ..tasks import TaskView
+from ..tasks import Task
 from . import validation
 
 
@@ -125,7 +125,7 @@ def apply_reviews(
     expected_revision: int | None = None,
     new_version: str | None = None,
     commit_id: str | None = None,
-) -> TaskView:
+) -> Task:
     """Apply human review decisions, isolate pending rows/groups, and commit a new snapshot."""
     _require_nonblank("task_id", task_id)
     if sample_set_ref is not None:
@@ -191,15 +191,15 @@ def apply_reviews(
         and next_dataset.validation == current_dataset.validation
         and next_dataset.test == current_dataset.test
     ):
-        return repo.view()
+        return repo.view()._bind_engine(engine)
 
     next_library = _update_contrast_library_for_next_train(
         task_def.contrast_library, next_dataset.train, candidate_version
     )
     input_specs = (
-        task_def.program_definition.spec.inputs
-        if task_def.program_definition is not None
-        and task_def.program_definition.spec is not None
+        task_def.spec_definition.spec.inputs
+        if task_def.spec_definition is not None
+        and task_def.spec_definition.spec is not None
         else None
     )
     validate_dataset(
@@ -225,7 +225,7 @@ def apply_reviews(
         else f"apply-reviews:{candidate_version}:{locked_revision}"
     )
     repo.commit(locked_revision, commit_id=effective_commit_id)
-    return repo.view()
+    return repo.view()._bind_engine(engine)
 
 
 def add_samples(
@@ -238,7 +238,7 @@ def add_samples(
     new_version: str | None = None,
     label_versions: Mapping[str, str] | None = None,
     commit_id: str | None = None,
-) -> TaskView:
+) -> Task:
     """Append new development samples, validate isolation & label versions, and commit a new snapshot."""
     _require_nonblank("task_id", task_id)
     if split not in ("train", "validation"):
@@ -320,9 +320,9 @@ def add_samples(
     )
 
     input_specs = (
-        task_def.program_definition.spec.inputs
-        if task_def.program_definition is not None
-        and task_def.program_definition.spec is not None
+        task_def.spec_definition.spec.inputs
+        if task_def.spec_definition is not None
+        and task_def.spec_definition.spec is not None
         else None
     )
     validate_dataset(
@@ -346,4 +346,4 @@ def add_samples(
         else f"add-samples:{candidate_version}:{locked_revision}"
     )
     repo.commit(locked_revision, commit_id=effective_commit_id)
-    return repo.view()
+    return repo.view()._bind_engine(engine)

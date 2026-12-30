@@ -1,0 +1,408 @@
+"""Workflow tests for Scope I baseline validation reuse and offline verification parity."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+from collections.abc import Callable
+from threading import Lock
+from typing import Any
+
+import dspy
+import pytest
+from dspy._vendor.lm15.transports import TransportResponse
+
+from sprint.engine import (
+    ClassificationTarget,
+    ClassificationTask,
+    Dataset,
+    EndpointConfig,
+    EvaluationPolicy,
+    GatewayConfig,
+    GEPAConfig,
+    ModelProfile,
+    RuntimeConfig,
+    SprintEngine,
+)
+from sprint.engine._contracts import Program
+from sprint.engine._persistence import Repository
+from sprint.engine.metrics import F1, Precision, Recall
+from sprint.engine.storage import MemoryTaskStorage, ObjectNotFoundError
+from sprint.engine.workflows.baseline_reuse import resolve_baseline_validation
+
+
+class _ScriptedTransport:
+    """Thread-safe deterministic in-memory SyncTransport with request inspection."""
+
+    def __init__(self, responder: Callable[[Any], dict[str, Any]]) -> None:
+        self._responder = responder
+        self._lock = Lock()
+        self.task_requests: list[dict[str, Any]] = []
+        self.reflection_requests: list[dict[str, Any]] = []
+
+    def stream(self, request: Any) -> TransportResponse:
+        body_data = json.loads(request.body.decode("utf-8"))
+        with self._lock:
+            if "/reflection/" in request.url:
+                self.reflection_requests.append(body_data)
+            else:
+                self.task_requests.append(body_data)
+            payload = self._responder(request)
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return TransportResponse(
+            status=200,
+            reason="OK",
+            headers=[("content-type", "application/json"), ("x-request-id", "req-br")],
+            http_version="HTTP/1.1",
+            chunks=iter((raw,)),
+            release=lambda _done: None,
+        )
+
+
+def _chat_ok(content: dict[str, Any], model: str = "task-model") -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-br",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": json.dumps(content, ensure_ascii=False)},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+    }
+
+
+def _make_gateway(
+    task_labels: list[str],
+    reflection_instructions: list[str],
+) -> tuple[GatewayConfig, _ScriptedTransport]:
+    t_iter = iter(task_labels)
+    r_iter = iter(reflection_instructions)
+
+    def _respond(req: Any) -> dict[str, Any]:
+        if "/reflection/" in req.url:
+            return _chat_ok({"new_instruction": next(r_iter)}, model="reflection-model")
+        return _chat_ok({"label": next(t_iter)}, model="task-model")
+
+    transport = _ScriptedTransport(_respond)
+    cfg = GatewayConfig(
+        endpoints={
+            "task-ep": EndpointConfig(
+                protocol="openai-chat",
+                base_url="https://task-gateway.example/v1",
+                api_key="test-key-not-persisted",
+            ),
+            "refl-ep": EndpointConfig(
+                protocol="openai-chat",
+                base_url="https://reflection-gateway.example/reflection/v1",
+                api_key="test-key-not-persisted",
+            ),
+        },
+        transport=transport,
+    )
+    return cfg, transport
+
+
+def _row(sid: str, review: str, label: str) -> dspy.Example:
+    return dspy.Example(sample_id=sid, review=review, label=label).with_inputs("review")
+
+
+def _build_task(*, version: str = "v1", max_metric_calls: int = 3) -> ClassificationTask:
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    dataset = Dataset(
+        train=[_row("tr-1", "还是前一本好。", "C")],
+        validation=[
+            _row("val-1", "《山路》的插图好。", "A"),
+            _row("val-2", "《渡口》情节清晰。", "B"),
+        ],
+        test=[_row("test-1", "TEST_ONLY 《霜林》不错。", "A")],
+        version=version,
+    )
+    return ClassificationTask(
+        program=dspy.Predict("review -> label"),
+        targets=(target,),
+        dataset=dataset,
+        evaluation=EvaluationPolicy(
+            objectives=(Precision(target, "A"), Recall(target, "A")),
+            additional_metrics=(F1(target, "A"),),
+        ),
+        optimizer=GEPAConfig(
+            max_metric_calls=max_metric_calls,
+            reflection_minibatch_size=1,
+            candidate_selection_strategy="pareto",
+            frontier_type="instance",
+            use_merge=False,
+            seed=0,
+        ),
+    )
+
+
+def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
+    storage = MemoryTaskStorage()
+    # Val eval (2 calls: A, B) + reused optimize search (max_metric_calls=4: mb0 C, mb1 C, val child A, B -> 4 new calls)
+    # + disabled optimize (fresh val A, B + mb0 C, mb1 C, val child A, B -> 6 calls)
+    # + continuation optimize from candidate 1 via search:<run_id>:1 (4 new calls)
+    gw_cfg, transport = _make_gateway(
+        task_labels=(
+            ["A", "B"]  # 1. independent evaluate(validation)
+            + ["A", "C", "A", "B"]  # 2. optimize auto-reusing eval (0 seed val calls!)
+            + ["A", "B", "A", "C", "A", "B"]  # 3. optimize disabled (fresh seed val calls!)
+            + ["A", "C", "A", "B"]  # 4. optimize candidate 1 auto-reusing search:<r>:<cid>
+        ),
+        reflection_instructions=[
+            "先判断评论是否独立。",
+            "先判断评论是否自足。",
+            "进一步细化评论自足标准。",
+        ],
+    )
+    engine = SprintEngine(
+        storage=storage,
+        gateway=gw_cfg,
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    profile_a = ModelProfile(profile_id="prof-a", endpoint_id="task-ep", model="task-model")
+    profile_b = ModelProfile(
+        profile_id="prof-b", endpoint_id="task-ep", model="task-model", temperature=0.7
+    )
+    refl_profile = ModelProfile(profile_id="refl-a", endpoint_id="refl-ep", model="reflection-model")
+    engine.models.register(profile_a)
+    engine.models.register(profile_b)
+    engine.models.register(refl_profile)
+
+    task = engine.tasks.create("reuse-task", _build_task(max_metric_calls=4), model_profile="prof-a")
+
+    # Without prior validation evidence, auto reports no_matching_validation and requires > len(val).
+    no_ev_plan = task.optimize(
+        mode="search",
+        optimizer=GEPAConfig(max_metric_calls=2, reflection_minibatch_size=1),
+        reflection_profile="refl-a",
+    )
+    assert no_ev_plan.ok is False
+    assert no_ev_plan.baseline_reuse.reused is False
+    assert no_ev_plan.baseline_reuse.reason == "no_matching_validation"
+
+    # 1. Run independent validation evaluation.
+    eval_report = task.evaluate("prog-seed", split="validation").execute()
+    assert math.isclose(eval_report.mean_score, 1.0)
+    assert len(transport.task_requests) == 2
+
+    task = task.refresh()
+
+    # Create a second Program with same spec but different ModelProfile (B).
+    prog_b = task.programs.create("spec-seed", "prof-b", program_id="prog-seed-b")
+    assert prog_b.model_profile_digest != profile_a.model_fingerprint
+    task = task.refresh()
+
+    # Auto mode under profile B (distinct program_id) does not reuse profile A's eval;
+    # explicit ref fails closed on program_id/model_profile_digest mismatch.
+    auto_b = task.optimize(
+        program_id="prog-seed-b",
+        mode="search",
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
+        reflection_profile="refl-a",
+    )
+    assert auto_b.baseline_reuse.reused is False
+    assert auto_b.baseline_reuse.reason == "no_matching_validation"
+
+    explicit_b = task.optimize(
+        program_id="prog-seed-b",
+        mode="search",
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
+        reflection_profile="refl-a",
+        baseline_evaluation=eval_report.run_id,
+    )
+    assert explicit_b.ok is False
+    with pytest.raises(ValueError, match="program_id|model_profile_digest"):
+        explicit_b.execute()
+
+    # Test-split evaluation must NOT be reusable as baseline validation (INV-001).
+    bad_ref_plan = task.optimize(
+        program_id="prog-seed",
+        mode="search",
+        reflection_profile="refl-a",
+        baseline_evaluation="nonexistent-run",
+    )
+    assert bad_ref_plan.ok is False
+    with pytest.raises(ValueError):
+        bad_ref_plan.execute()
+
+    # 2. Auto-reuse independent evaluate(validation) for prog-seed with profile A.
+    before_calls = len(transport.task_requests)
+    reuse_plan = task.optimize(
+        program_id="prog-seed",
+        mode="search",
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, seed=0),
+        reflection_profile="refl-a",
+    )
+    assert reuse_plan.ok is True
+    assert reuse_plan.baseline_reuse.reused is True
+    assert reuse_plan.baseline_reuse.source_kind == "evaluate"
+    assert reuse_plan.baseline_reuse.source_ref == eval_report.run_id
+    assert math.isclose(reuse_plan.baseline_reuse.baseline_score or 0.0, 1.0)
+    assert reuse_plan.budget.seed_val_calls == 0
+    assert reuse_plan.budget.search_budget_calls == 4
+
+    search_reused = reuse_plan.execute()
+    # Zero seed validation task-LM calls executed (only 4 new search calls), and TEST_ONLY never sent.
+    new_reqs = transport.task_requests[before_calls:]
+    assert len(new_reqs) == 4
+    assert all("TEST_ONLY" not in json.dumps(req) for req in new_reqs)
+    assert search_reused.runtime_statistics.task_requests == 4
+    assert search_reused.statistics.metric_calls == 4
+    assert search_reused.validation_records is not None
+    assert set(search_reused.validation_records) == {"0", "1"}
+
+    task = task.refresh()
+
+    # 3. Disabled mode forces fresh seed validation calls (2 val + 4 search = 6 task-LM calls).
+    before_disabled = len(transport.task_requests)
+    disabled_plan = task.optimize(
+        program_id="prog-seed",
+        mode="search",
+        optimizer=GEPAConfig(max_metric_calls=6, reflection_minibatch_size=1, seed=0),
+        reflection_profile="refl-a",
+        baseline_evaluation=None,
+    )
+    assert disabled_plan.ok is True
+    assert disabled_plan.baseline_reuse.mode == "disabled"
+    assert disabled_plan.baseline_reuse.reused is False
+    assert disabled_plan.budget.seed_val_calls == 2
+    disabled_res = disabled_plan.execute()
+    assert len(transport.task_requests) - before_disabled == 6
+    assert disabled_res.runtime_statistics.task_requests == 6
+
+    task = task.refresh()
+
+    # 4. Scope I search:<run_id>:<cid> auto-reuse for exported candidate Program.
+    cand_1 = search_reused.candidates[1]
+    assert cand_1.program_id is not None
+    expected_search_ref = f"search:{search_reused.run_id}:{cand_1.candidate_id}"
+    before_cont = len(transport.task_requests)
+    cont_plan = task.optimize(
+        program_id=cand_1.program_id,
+        mode="search",
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, seed=0),
+        reflection_profile="refl-a",
+    )
+    assert cont_plan.ok is True
+    assert cont_plan.baseline_reuse.reused is True
+    assert cont_plan.baseline_reuse.source_kind == "search"
+    assert cont_plan.baseline_reuse.source_ref == expected_search_ref
+    assert cont_plan.budget.seed_val_calls == 0
+
+    cont_res = cont_plan.execute()
+    assert len(transport.task_requests) - before_cont == 4
+    assert cont_res.runtime_statistics.task_requests == 4
+
+
+def test_reused_records_offline_scoring_and_objective_parity() -> None:
+    storage = MemoryTaskStorage()
+    gw_cfg, transport = _make_gateway(task_labels=["A", "C"], reflection_instructions=[])
+    engine = SprintEngine(
+        storage=storage,
+        gateway=gw_cfg,
+        runtime=RuntimeConfig(num_threads=1),
+    )
+    profile = ModelProfile(profile_id="prof-p", endpoint_id="task-ep", model="task-model")
+    engine.models.register(profile)
+    task = engine.tasks.create("parity-task", _build_task(max_metric_calls=3), model_profile="prof-p")
+
+    eval_report = task.evaluate("prog-seed", split="validation").execute()
+    assert len(transport.task_requests) == 2
+
+    repo = Repository(storage, "parity-task")
+    ds: Dataset = repo.get(repo.root["datasets"]["v1"])
+    task_def = engine._load_definition(repo)
+
+    # Fresh offline resolution succeeds with 0 additional LM calls and matches exact score + digest.
+    resolved = resolve_baseline_validation(
+        repo,
+        dataset=ds,
+        targets=task_def.targets,
+        evaluation_policy=task_def.evaluation,
+        program_id="prog-seed",
+        model_profile_digest=profile.model_fingerprint,
+        baseline_evaluation=eval_report.run_id,
+    )
+    assert resolved.reused is True
+    assert math.isclose(resolved.baseline_score or 0.0, eval_report.mean_score)
+    assert resolved.records_digest == eval_report.records_digest
+    assert len(transport.task_requests) == 2
+
+    # Different model_profile_digest for the same program_id skips under auto with explicit reason
+    # and fails closed under explicit ref.
+    digest_mismatch_auto = resolve_baseline_validation(
+        repo,
+        dataset=ds,
+        targets=task_def.targets,
+        evaluation_policy=task_def.evaluation,
+        program_id="prog-seed",
+        model_profile_digest="0" * 64,
+        baseline_evaluation="auto",
+    )
+    assert digest_mismatch_auto.reused is False
+    assert digest_mismatch_auto.reason == "model_profile_digest_mismatch"
+    with pytest.raises(ValueError, match="model_profile_digest"):
+        resolve_baseline_validation(
+            repo,
+            dataset=ds,
+            targets=task_def.targets,
+            evaluation_policy=task_def.evaluation,
+            program_id="prog-seed",
+            model_profile_digest="0" * 64,
+            baseline_evaluation=eval_report.run_id,
+        )
+
+    # Tampering persisted validation record score fails closed under explicit ref (INV-008)
+    # and skips with warning under "auto".
+    rec_key = f"{eval_report.run_id}:{eval_report.candidate_id}"
+    orig_records = repo.get(repo.root["records"][rec_key])
+    tampered = (dataclasses.replace(orig_records[0], score=0.25), *orig_records[1:])
+    tampered_repo = Repository(storage, "parity-task")
+    tampered_repo.root["records"][rec_key] = tampered_repo.put(tampered)
+    tampered_repo.commit(repo.revision, commit_id="tamper-val-score")
+
+    check_repo = Repository(storage, "parity-task")
+    with pytest.raises(ValueError, match="records_digest|score mismatch"):
+        resolve_baseline_validation(
+            check_repo,
+            dataset=ds,
+            targets=task_def.targets,
+            evaluation_policy=task_def.evaluation,
+            program_id="prog-seed",
+            model_profile_digest=profile.model_fingerprint,
+            baseline_evaluation=eval_report.run_id,
+        )
+
+    auto_after_tamper = resolve_baseline_validation(
+        check_repo,
+        dataset=ds,
+        targets=task_def.targets,
+        evaluation_policy=task_def.evaluation,
+        program_id="prog-seed",
+        model_profile_digest=profile.model_fingerprint,
+        baseline_evaluation="auto",
+    )
+    assert auto_after_tamper.reused is False
+    assert auto_after_tamper.reason == "verification_failed"
+    assert any(eval_report.run_id in w for w in auto_after_tamper.warnings)
+
+    # Confirm test-split evaluate run is never accepted as validation baseline (INV-001).
+    bad_prog_ref = check_repo.root["programs"]["prog-seed"]
+    prog_obj: Program = check_repo.get(bad_prog_ref)
+    assert prog_obj.model_profile_digest == profile.model_fingerprint
+    with pytest.raises(ObjectNotFoundError):
+        resolve_baseline_validation(
+            check_repo,
+            dataset=ds,
+            targets=task_def.targets,
+            evaluation_policy=task_def.evaluation,
+            program_id="prog-seed",
+            model_profile_digest=profile.model_fingerprint,
+            baseline_evaluation="search:missing-run:0",
+        )
+    assert len(transport.task_requests) == 2

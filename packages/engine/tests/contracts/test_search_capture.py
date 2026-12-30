@@ -16,7 +16,7 @@ from test_gepa_search import (
     _TwoStepModule,
 )
 
-from sprint.engine import ExecutionCancelled, ExecutionControl, ExecutionFailed, OptimizationEngine
+from sprint.engine import ExecutionCancelled, ExecutionControl, ExecutionFailed
 from sprint.engine._contracts import (
     ClassificationTask,
     Dataset,
@@ -28,6 +28,7 @@ from sprint.engine._evaluation import SampleEvaluator
 from sprint.engine._integrations.callbacks import ExecutionErrorTracker
 from sprint.engine._integrations.capture import ValidationCapture
 from sprint.engine._integrations.gepa import search
+from sprint.engine._runtime import ExecutionContext
 from sprint.engine.results import PredictionStatus
 
 
@@ -139,13 +140,23 @@ def test_parallel_abort_isolates_inflight_request(monkeypatch, failure):
     monkeypatch.setattr(ValidationCapture, "remember", observe)
     monkeypatch.setattr(lm._engine_spec, "complete", respond)
     events = []
-    engine = OptimizationEngine(
-        task_lm=lm, reflection_lm=RecordingDummyLM([]), event_handler=events.append,
+    context = ExecutionContext(
+        control=control,
+        mode="search",
         runtime=RuntimeConfig(num_threads=2, capture_search_predictions=True),
+        event_handler=events.append,
+        task_lm=lm,
+        reflection_lm=RecordingDummyLM([]),
     )
     try:
         with pytest.raises(ExecutionFailed if failure else ExecutionCancelled) as caught:
-            engine.search(_task(), control=control)
+            try:
+                search(_task(), context)
+            except Exception as exc:
+                wrapped = context.fail(exc)
+                if wrapped is exc:
+                    raise
+                raise wrapped from exc
         assert len(workers) == 2 and workers[0].is_alive()
         if failure:
             assert caught.value.code == "MODEL"
@@ -316,3 +327,128 @@ def test_only_adopted_evidence_binds_and_inconsistencies_fail_closed(fault):
         assert capture.finish([candidate]) == {
             "0": (replace(record, candidate_id="0", rationale=None),)
         }
+
+
+def test_precomputed_seed_capture_happy_path_and_live_child() -> None:
+    errors = ExecutionErrorTracker()
+    v1 = _make_example("v1", "first", "A")
+    v2 = _make_example("v2", "second", "B")
+    evaluator = SampleEvaluator(_single_target(), EvaluationPolicy())
+    rec1 = evaluator.evaluate(v1, dspy.Prediction(label="A", rationale="strip me"), candidate_id="old")
+    rec2 = evaluator.evaluate(v2, dspy.Prediction(label="C"), candidate_id="old")
+    # Pass out of order to verify canonical reordering to sample_ids=("v1", "v2").
+    capture = ValidationCapture([v1, v2], ("v1", "v2"), errors, precomputed_seed_records=(rec2, rec1))
+
+    # Candidate 0 fires without on_evaluate_start/end and with outputs_by_val_id=None.
+    capture.on_valset_evaluated(
+        {
+            "candidate_idx": 0,
+            "num_examples_evaluated": 2,
+            "total_valset_size": 2,
+            "scores_by_val_id": {0: 1.0, 1: 0.0},
+            "outputs_by_val_id": None,
+            "average_score": 0.5,
+        }
+    )
+
+    # Child candidate 1 still goes through full live Evaluate capture checks.
+    capture.on_evaluate_start("eval-1", SimpleNamespace(devset=[v1, v2]), {})
+    p1 = dspy.Prediction(label="A")
+    p2 = dspy.Prediction(label="B")
+    m1 = dspy.Prediction(score=1.0)
+    m2 = dspy.Prediction(score=1.0)
+    c1_r1 = evaluator.evaluate(v1, p1)
+    c1_r2 = evaluator.evaluate(v2, p2)
+    capture.remember(v1, p1, m1, c1_r1)
+    capture.remember(v2, p2, m2, c1_r2)
+    capture.on_evaluate_end("eval-1", SimpleNamespace(results=[(v1, p1, m1), (v2, p2, m2)]))
+    capture.on_valset_evaluated(
+        {
+            "candidate_idx": 1,
+            "num_examples_evaluated": 2,
+            "total_valset_size": 2,
+            "scores_by_val_id": {0: 1.0, 1: 1.0},
+            "outputs_by_val_id": {0: p1, 1: p2},
+            "average_score": 1.0,
+        }
+    )
+
+    sealed = capture.finish(
+        [
+            SimpleNamespace(
+                candidate_id="0",
+                validation_score=0.5,
+                validation_sample_scores={"v1": 1.0, "v2": 0.0},
+            ),
+            SimpleNamespace(
+                candidate_id="1",
+                validation_score=1.0,
+                validation_sample_scores={"v1": 1.0, "v2": 1.0},
+            ),
+        ]
+    )
+    assert sealed == {
+        "0": (
+            replace(rec1, candidate_id="0", rationale=None),
+            replace(rec2, candidate_id="0", rationale=None),
+        ),
+        "1": (
+            replace(c1_r1, candidate_id="1", rationale=None),
+            replace(c1_r2, candidate_id="1", rationale=None),
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["score", "average", "coverage", "duplicate", "pending_live", "outputs_coverage", "details"],
+)
+def test_precomputed_seed_capture_mismatch_fails_closed(fault: str) -> None:
+    errors = ExecutionErrorTracker()
+    gold = _make_example("v1", "validation", "A")
+    evaluator = SampleEvaluator(_single_target(), EvaluationPolicy())
+    seed_rec = evaluator.evaluate(gold, dspy.Prediction(label="A"), candidate_id="old")
+    capture = ValidationCapture([gold], ("v1",), errors, precomputed_seed_records=(seed_rec,))
+
+    if fault == "pending_live":
+        capture.on_evaluate_start("eval-0", SimpleNamespace(devset=[gold]), {})
+        pred = dspy.Prediction(label="A")
+        metric = dspy.Prediction(score=1.0)
+        capture.remember(gold, pred, metric, seed_rec)
+        capture.on_evaluate_end("eval-0", SimpleNamespace(results=[(gold, pred, metric)]))
+
+    event = {
+        "candidate_idx": 0,
+        "num_examples_evaluated": 1,
+        "total_valset_size": 1,
+        "scores_by_val_id": {} if fault == "coverage" else {0: 0.0 if fault == "score" else 1.0},
+        "outputs_by_val_id": {} if fault == "outputs_coverage" else None,
+        "average_score": 0.5 if fault == "average" else 1.0,
+    }
+    capture.on_valset_evaluated(event)
+    if fault == "duplicate":
+        capture.on_valset_evaluated(event)
+
+    candidate = SimpleNamespace(
+        candidate_id="0",
+        validation_score=1.0,
+        validation_sample_scores={"v1": 0.0 if fault == "details" else 1.0},
+    )
+    with pytest.raises(ValueError, match="Validation capture"):
+        capture.finish([candidate])
+
+
+def test_precomputed_seed_capture_init_rejects_invalid_records() -> None:
+    errors = ExecutionErrorTracker()
+    gold = _make_example("v1", "validation", "A")
+    evaluator = SampleEvaluator(_single_target(), EvaluationPolicy())
+    rec = evaluator.evaluate(gold, dspy.Prediction(label="A"), candidate_id="old")
+
+    with pytest.raises(ValueError, match="coverage mismatch"):
+        ValidationCapture([gold], ("v1",), errors, precomputed_seed_records=())
+    with pytest.raises(ValueError, match="duplicate"):
+        ValidationCapture([gold], ("v1",), errors, precomputed_seed_records=(rec, rec))
+    with pytest.raises(ValueError, match="invalid precomputed seed score"):
+        ValidationCapture(
+            [gold], ("v1",), errors, precomputed_seed_records=(replace(rec, score=1.5),)
+        )

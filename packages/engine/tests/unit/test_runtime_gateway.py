@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import json
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import dspy
 import pytest
+from dspy._vendor.lm15.transports import TransportResponse
 from dspy.lm15 import Message, RateLimitError, Request, Response, Usage
 from dspy.utils.exceptions import LMError
 
+from sprint.engine._contracts import ModelProfile
 from sprint.engine._runtime import (
     ExecutionCancelled,
     ExecutionContext,
@@ -19,6 +24,10 @@ from sprint.engine._runtime import (
 from sprint.engine.gateway import (
     AttemptLedger,
     AttemptRecord,
+    EndpointConfig,
+    GatewayConfig,
+    ModelCallExchange,
+    ModelGateway,
     ModelRequestCancelled,
     TokenCount,
     bind_lm,
@@ -519,3 +528,295 @@ def test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_
     assert len(conc_ctx._scopes) == 1
     assert conc_ctx.statistics().task_requests == workers
     assert len(conc_ctx.statistics().attempts) == workers
+
+
+def test_builtin_gateway_metering_sanitized_trace_and_cancel() -> None:
+    lock = threading.Lock()
+    sent_requests: list[Any] = []
+    attempt_script = iter(
+        [
+            # Attempt 1: retryable 429 with provider request id
+            (
+                429,
+                [
+                    ("x-request-id", "prov-429"),
+                    ("retry-after", "0"),
+                    ("set-cookie", "session=dropme"),
+                ],
+                {"error": {"message": "rate limited", "type": "rate_limit_error"}},
+            ),
+            # Attempt 2: 200 OK with full usage and secret response header
+            (
+                200,
+                [
+                    ("x-request-id", "prov-200"),
+                    ("set-cookie", "session=secret-cookie"),
+                    ("x-auth-token", "resp-secret"),
+                    ("content-type", "application/json"),
+                ],
+                {
+                    "id": "chatcmpl-200",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": '{"label": "A"}'},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 25,
+                        "completion_tokens": 5,
+                        "total_tokens": 30,
+                        "prompt_tokens_details": {"cached_tokens": 10},
+                        "completion_tokens_details": {"reasoning_tokens": 2},
+                    },
+                },
+            ),
+            # Attempt 3: malformed JSON body (simulating FORMAT_ERROR inspection via trace_sink)
+            (
+                200,
+                [("x-request-id", "prov-fmt"), ("content-type", "application/json")],
+                {
+                    "id": "chatcmpl-fmt",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "NOT_JSON_RAW_BODY"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 15, "completion_tokens": 4, "total_tokens": 19},
+                },
+            ),
+        ]
+    )
+
+    class _ScriptedTransport:
+        def stream(self, request: Any) -> TransportResponse:
+            with lock:
+                sent_requests.append(request)
+                status, headers, payload = next(attempt_script)
+            body = json.dumps(payload).encode("utf-8")
+            return TransportResponse(
+                status=status,
+                reason="OK" if status < 400 else "Too Many Requests",
+                headers=headers,
+                http_version="HTTP/1.1",
+                chunks=iter((body,)),
+                release=lambda _done: None,
+            )
+
+    gw = ModelGateway(
+        GatewayConfig(
+            endpoints={
+                "internal-az": EndpointConfig(
+                    protocol="azure-openai",
+                    base_url="https://azure-proxy.example/api/v2",
+                    api_key="super-secret-api-key",
+                    path_mode="azure-deployment",
+                    auth_header="api-key",
+                    default_headers={
+                        "Cookie": "sid=secret-req-cookie",
+                        "X-Tenant": "public-tenant",
+                    },
+                    timeout=10.0,
+                    max_retries=2,
+                )
+            },
+            transport=_ScriptedTransport(),
+        )
+    )
+    profile = ModelProfile(
+        profile_id="prof-az-mini",
+        endpoint_id="internal-az",
+        model="gpt-4o-mini",
+        temperature=0.0,
+    )
+    exchanges: list[ModelCallExchange] = []
+    ctx = ExecutionContext(
+        gateway=gw,
+        task_profile=profile,
+        task_adapter=dspy.JSONAdapter(),
+        trace_sink=exchanges.append,
+        mode="evaluate",
+    )
+    prog = dspy.Predict("review -> label")
+    pred = ctx.predict(prog, _row("s1", "SENSITIVE_PROMPT_TEXT"))
+    assert pred.label == "A"
+
+    stats = ctx.statistics()
+    assert stats.task_requests == 1
+    assert len(stats.attempts) == 2
+    a1, a2 = stats.attempts
+    assert a1.attempt_no == 1
+    assert a1.outcome == "error"
+    assert a1.http_status == 429
+    assert a1.provider_request_id == "prov-429"
+    assert a1.model_profile_id == "prof-az-mini"
+    assert a1.elapsed_seconds >= 0.0
+    assert a2.attempt_no == 2
+    assert a2.outcome == "ok"
+    assert a2.http_status == 200
+    assert a2.provider_request_id == "prov-200"
+    assert a2.model_profile_id == "prof-az-mini"
+    assert a2.usage.input_tokens == 25
+    assert a2.usage.output_tokens == 5
+    assert a2.usage.cache_read_tokens == 10
+    assert a2.usage.reasoning_tokens == 2
+    # Ledger never stores raw prompt text
+    assert "SENSITIVE_PROMPT_TEXT" not in repr(stats.attempts)
+
+    # trace_sink received sanitized full exchanges with all secret headers stripped (INV-015)
+    assert len(exchanges) == 2
+    for ex in exchanges:
+        lower_req = {k.lower() for k in ex.request_headers}
+        lower_resp = {k.lower() for k in ex.response_headers}
+        assert "api-key" not in lower_req
+        assert "authorization" not in lower_req
+        assert "x-api-key" not in lower_req
+        assert "cookie" not in lower_req
+        assert "set-cookie" not in lower_resp
+        assert "x-auth-token" not in lower_resp
+        assert ex.request_headers.get("X-Tenant") == "public-tenant"
+        assert "super-secret-api-key" not in repr(ex)
+        assert "secret-req-cookie" not in repr(ex)
+        assert "secret-cookie" not in repr(ex)
+    assert "SENSITIVE_PROMPT_TEXT" in exchanges[1].request_body
+    assert exchanges[1].response_status == 200
+
+    # Raw FORMAT_ERROR body is visible in trace_sink even when DSPy adapter fails parsing
+    with pytest.raises((dspy.utils.exceptions.AdapterParseError, ValueError)):
+        ctx.predict(prog, _row("s2", "format-error-sample"))
+    assert len(exchanges) == 3
+    assert exchanges[2].response_body is not None
+    assert "NOT_JSON_RAW_BODY" in exchanges[2].response_body
+
+    # Non-fatal trace_sink exception does not break inference
+    def _broken_sink(_ex: ModelCallExchange) -> None:
+        raise RuntimeError("trace sink offline")
+
+    ok_gw = ModelGateway(
+        GatewayConfig(
+            endpoints=gw.config.endpoints,
+            transport=type(
+                "_OkTransport",
+                (),
+                {
+                    "stream": lambda _self, _req: TransportResponse(
+                        status=200,
+                        reason="OK",
+                        headers=[("x-request-id", "prov-ok")],
+                        http_version="HTTP/1.1",
+                        chunks=iter(
+                            (
+                                json.dumps(
+                                    {
+                                        "id": "c-ok",
+                                        "object": "chat.completion",
+                                        "model": "gpt-4o-mini",
+                                        "choices": [
+                                            {
+                                                "index": 0,
+                                                "message": {
+                                                    "role": "assistant",
+                                                    "content": '{"label": "A"}',
+                                                },
+                                                "finish_reason": "stop",
+                                            }
+                                        ],
+                                        "usage": {
+                                            "prompt_tokens": 1,
+                                            "completion_tokens": 1,
+                                            "total_tokens": 2,
+                                        },
+                                    }
+                                ).encode("utf-8"),
+                            )
+                        ),
+                        release=lambda _done: None,
+                    )
+                },
+            )(),
+        )
+    )
+    ctx_broken_sink = ExecutionContext(
+        gateway=ok_gw,
+        task_profile=profile,
+        task_adapter=dspy.JSONAdapter(),
+        trace_sink=_broken_sink,
+        mode="evaluate",
+    )
+    assert ctx_broken_sink.predict(prog, _row("s3", "ok")).label == "A"
+
+    # Cancellation intercepts BEFORE sending any HTTP request (INV-005)
+    cancel_calls: list[Any] = []
+
+    class _CancelSpyTransport:
+        def stream(self, request: Any) -> TransportResponse:
+            cancel_calls.append(request)
+            raise AssertionError("must not send after cancellation")
+
+    cancel_gw = ModelGateway(
+        GatewayConfig(
+            endpoints=gw.config.endpoints,
+            transport=_CancelSpyTransport(),
+        )
+    )
+    ctrl = ExecutionControl("cancel-builtin")
+    ctrl.request_cancel()
+    ctx_cancel = ExecutionContext(
+        gateway=cancel_gw,
+        task_profile=profile,
+        task_adapter=dspy.JSONAdapter(),
+        control=ctrl,
+        mode="evaluate",
+    )
+    with pytest.raises(ExecutionCancelled):
+        ctx_cancel.predict(prog, _row("s4", "cancelled"))
+    assert cancel_calls == []
+
+    # Concurrent threads sharing one ModelGateway isolate trace_sink events per context (INV-014)
+    barrier = threading.Barrier(2, timeout=5.0)
+    sink_a: list[ModelCallExchange] = []
+    sink_b: list[ModelCallExchange] = []
+    ctx_a = ExecutionContext(
+        gateway=ok_gw,
+        task_profile=profile,
+        task_adapter=dspy.JSONAdapter(),
+        trace_sink=sink_a.append,
+        mode="evaluate",
+    )
+    ctx_b = ExecutionContext(
+        gateway=ok_gw,
+        task_profile=profile,
+        task_adapter=dspy.JSONAdapter(),
+        trace_sink=sink_b.append,
+        mode="evaluate",
+    )
+
+    def _run_one(target_ctx: ExecutionContext, tag: str) -> str:
+        barrier.wait()
+        return str(target_ctx.predict(prog, _row(tag, tag)).label)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(_run_one, ctx_a, "THREAD_ALPHA")
+        fb = pool.submit(_run_one, ctx_b, "THREAD_BETA")
+        assert fa.result(timeout=10.0) == "A"
+        assert fb.result(timeout=10.0) == "A"
+
+    assert len(sink_a) == 1 and "THREAD_ALPHA" in sink_a[0].request_body
+    assert "THREAD_BETA" not in sink_a[0].request_body
+    assert len(sink_b) == 1 and "THREAD_BETA" in sink_b[0].request_body
+    assert "THREAD_ALPHA" not in sink_b[0].request_body
+
+    # Legacy string-engine dspy.LM injection is rejected cleanly
+    legacy_ctx = ExecutionContext(
+        task_lm=dspy.LM("openai/gpt-4o-mini", cache=False, num_retries=0),
+        mode="evaluate",
+    )
+    with pytest.raises(TypeError, match="ModelGateway"):
+        _ = legacy_ctx.task_lm

@@ -10,7 +10,13 @@ from typing import Any, Literal
 
 import dspy
 
-from ._contracts import ClassificationTarget, EvaluationDataset, EvaluationPolicy, RuntimeConfig
+from ._contracts import (
+    ClassificationTarget,
+    EvaluationDataset,
+    EvaluationPolicy,
+    ModelProfile,
+    RuntimeConfig,
+)
 from .metrics import (
     EvaluationAccumulator,
     EvaluationMetric,
@@ -19,6 +25,7 @@ from .metrics import (
     ObjectiveMetric,
     PredictionBatch,
     PredictionSink,
+    records_digest,
 )
 from .program import ClassificationJSONAdapter, validate_program_inputs
 from .results import (
@@ -43,6 +50,7 @@ __all__ = [
     "PredictionSink",
     "SampleEvaluator",
     "prediction_input_from_record",
+    "verify_reused_validation_records",
 ]
 
 
@@ -230,16 +238,248 @@ def _create_execution_context(
     runtime: RuntimeConfig,
     control: Any,
     event_handler: Any,
+    gateway: Any = None,
+    task_profile: ModelProfile | None = None,
+    trace_sink: Any = None,
 ) -> Any:
     from ._runtime import ExecutionContext
 
-    return ExecutionContext(
-        task_lm=task_lm,
-        task_adapter=task_adapter,
-        runtime=runtime,
-        control=control,
-        event_handler=event_handler,
+    kwargs: dict[str, Any] = {
+        "task_lm": task_lm,
+        "task_adapter": task_adapter,
+        "runtime": runtime,
+        "control": control,
+        "event_handler": event_handler,
+    }
+    if gateway is not None:
+        kwargs["gateway"] = gateway
+    if task_profile is not None:
+        kwargs["task_profile"] = task_profile
+    if trace_sink is not None:
+        kwargs["trace_sink"] = trace_sink
+    return ExecutionContext(**kwargs)
+
+
+def _validate_dataset_examples(
+    dataset: EvaluationDataset,
+    targets: Sequence[ClassificationTarget],
+) -> tuple[tuple[dspy.Example, ...], dict[str, dspy.Example]]:
+    if not isinstance(dataset, EvaluationDataset):
+        raise TypeError(
+            f"dataset must be an EvaluationDataset, got {type(dataset).__name__}"
+        )
+    if not _is_nonblank_str(dataset.split):
+        raise ValueError("dataset.split must be a nonblank string")
+    if dataset.version is not None and not _is_nonblank_str(dataset.version):
+        raise ValueError("dataset.version must be a nonblank string or None")
+    if not dataset.examples:
+        raise ValueError("dataset.examples must be nonempty")
+
+    examples = tuple(dataset.examples)
+    by_id: dict[str, dspy.Example] = {}
+    for idx, example in enumerate(examples):
+        if not isinstance(example, dspy.Example):
+            raise TypeError(
+                f"dataset.examples[{idx}] must be a dspy.Example, got {type(example).__name__}"
+            )
+        if "sample_id" not in example or not _is_nonblank_str(example["sample_id"]):
+            raise ValueError(
+                f"dataset.examples[{idx}] must have a nonblank string sample_id"
+            )
+        sample_id = example["sample_id"]
+        if sample_id in by_id:
+            raise ValueError(f"duplicate sample_id in dataset: {sample_id!r}")
+
+        raw_entity_ids = example.get("entity_ids", None)
+        entity_ids = _validate_entity_ids(
+            raw_entity_ids, context_label=f"dataset sample {sample_id!r}"
+        )
+
+        for group_key in dataset.group_by:
+            if not _is_nonblank_str(group_key):
+                raise ValueError("dataset.group_by keys must be nonblank strings")
+            group_val = entity_ids.get(group_key)
+            if group_val is None and group_key in example:
+                group_val = example[group_key]
+            if not _is_nonblank_str(group_val):
+                raise ValueError(
+                    f"sample {sample_id!r} missing nonblank group_by key {group_key!r}"
+                )
+
+        input_keys: set[str] = set(getattr(example, "_input_keys", None) or ())
+        for target in targets:
+            if target.gold_field in input_keys:
+                raise ValueError(
+                    f"sample {sample_id!r} leaks gold field {target.gold_field!r} into inputs"
+                )
+            if target.gold_field not in example:
+                raise ValueError(
+                    f"sample {sample_id!r} missing gold field {target.gold_field!r} "
+                    f"for target {target.name!r}"
+                )
+            gold_val = example[target.gold_field]
+            if not isinstance(gold_val, str) or gold_val not in target.labels:
+                raise ValueError(
+                    f"sample {sample_id!r} has invalid gold label {gold_val!r} "
+                    f"for target {target.name!r}"
+                )
+
+        by_id[sample_id] = example
+
+    return examples, by_id
+
+
+def _is_finite_real(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
     )
+
+
+def verify_reused_validation_records(
+    dataset: EvaluationDataset,
+    targets: Sequence[ClassificationTarget],
+    evaluation: EvaluationPolicy,
+    records: Sequence[PredictionRecord],
+    *,
+    expected_digest: str | None = None,
+) -> tuple[PredictionRecord, ...]:
+    """Verify reused validation ``PredictionRecord``s offline with zero LM calls.
+
+    Validates split isolation (``INV-001``), optional ``records_digest``, exact
+    ``sample_id``/gold/``entity_ids`` alignment, and deterministic ``SampleEvaluator``
+    re-scoring and objective computation (``INV-008``). Returns records ordered
+    canonically to match ``dataset.examples``.
+    """
+    evaluator = SampleEvaluator(targets, evaluation)
+    if not isinstance(dataset, EvaluationDataset):
+        raise TypeError(
+            f"dataset must be an EvaluationDataset, got {type(dataset).__name__}"
+        )
+    if dataset.split != "validation":
+        raise ValueError(
+            f"reused validation records require split='validation', got {dataset.split!r}"
+        )
+    examples, examples_by_id = _validate_dataset_examples(dataset, evaluator.targets)
+
+    record_tuple = tuple(records)
+    if not record_tuple:
+        raise ValueError("reused validation records must be nonempty")
+    for idx, rec in enumerate(record_tuple):
+        if not isinstance(rec, PredictionRecord):
+            raise TypeError(
+                f"records[{idx}] must be a PredictionRecord, got {type(rec).__name__}"
+            )
+        if not _is_nonblank_str(rec.sample_id):
+            raise ValueError(f"records[{idx}].sample_id must be a nonblank string")
+
+    if expected_digest is not None:
+        if not _is_nonblank_str(expected_digest):
+            raise ValueError("expected_digest must be a nonblank string or None")
+        actual_digest = records_digest(record_tuple)
+        if actual_digest != expected_digest:
+            raise ValueError(
+                f"reused validation records_digest mismatch: "
+                f"expected {expected_digest!r}, got {actual_digest!r}"
+            )
+
+    records_by_id: dict[str, PredictionRecord] = {}
+    for rec in record_tuple:
+        if rec.sample_id in records_by_id:
+            raise ValueError(
+                f"duplicate sample_id in reused validation records: {rec.sample_id!r}"
+            )
+        records_by_id[rec.sample_id] = rec
+
+    expected_ids = set(examples_by_id.keys())
+    actual_ids = set(records_by_id.keys())
+    if actual_ids != expected_ids:
+        missing = sorted(expected_ids - actual_ids)
+        extra = sorted(actual_ids - expected_ids)
+        raise ValueError(
+            f"reused validation sample_id coverage mismatch "
+            f"(missing={missing[:5]}, extra={extra[:5]})"
+        )
+
+    target_names = {t.name for t in evaluator.targets}
+    canonical: list[PredictionRecord] = []
+    for example in examples:
+        sid = example["sample_id"]
+        rec = records_by_id[sid]
+
+        expected_entity_ids = _validate_entity_ids(
+            example.get("entity_ids", None), context_label=f"dataset sample {sid!r}"
+        )
+        if not isinstance(rec.entity_ids, Mapping) or dict(rec.entity_ids) != dict(
+            expected_entity_ids
+        ):
+            raise ValueError(
+                f"entity_ids mismatch for reused validation sample {sid!r}"
+            )
+
+        if not isinstance(rec.gold, Mapping) or set(rec.gold.keys()) != target_names:
+            raise ValueError(
+                f"gold target keys mismatch for reused validation sample {sid!r}"
+            )
+        for target in evaluator.targets:
+            expected_gold = example[target.gold_field]
+            if rec.gold[target.name] != expected_gold:
+                raise ValueError(
+                    f"gold label mismatch for reused validation sample {sid!r} "
+                    f"target {target.name!r}: record has {rec.gold[target.name]!r}, "
+                    f"dataset has {expected_gold!r}"
+                )
+
+        pred_input = prediction_input_from_record(rec, evaluator.targets)
+        recomputed = evaluator.evaluate(
+            example,
+            pred_input.prediction,
+            status=pred_input.status,
+            candidate_id=rec.candidate_id,
+            signals=pred_input.signals,
+        )
+
+        if recomputed.status != rec.status:
+            raise ValueError(
+                f"status mismatch for reused validation sample {sid!r}: "
+                f"stored {rec.status!r}, recomputed {recomputed.status!r}"
+            )
+        if not isinstance(rec.predicted, Mapping) or dict(recomputed.predicted) != dict(
+            rec.predicted
+        ):
+            raise ValueError(
+                f"predicted label mismatch for reused validation sample {sid!r}"
+            )
+        if not isinstance(rec.target_scores, Mapping) or set(
+            rec.target_scores.keys()
+        ) != set(recomputed.target_scores.keys()):
+            raise ValueError(
+                f"target_scores keys mismatch for reused validation sample {sid!r}"
+            )
+        for target_name, expected_score in recomputed.target_scores.items():
+            stored_score = rec.target_scores[target_name]
+            if not _is_finite_real(stored_score) or not math.isclose(
+                float(stored_score), expected_score, rel_tol=1e-9, abs_tol=1e-12
+            ):
+                raise ValueError(
+                    f"target_scores mismatch for reused validation sample {sid!r} "
+                    f"target {target_name!r}: stored {stored_score!r}, "
+                    f"recomputed {expected_score!r}"
+                )
+        if not _is_finite_real(rec.score) or not math.isclose(
+            float(rec.score), recomputed.score, rel_tol=1e-9, abs_tol=1e-12
+        ):
+            raise ValueError(
+                f"score mismatch for reused validation sample {sid!r}: "
+                f"stored {rec.score!r}, recomputed {recomputed.score!r}"
+            )
+
+        # Verify objective contributions are deterministically well-formed under policy.
+        evaluator.objectives(recomputed, example=example, prediction=pred_input.prediction)
+        canonical.append(rec)
+
+    return tuple(canonical)
 
 
 class SampleEvaluator:
@@ -670,17 +910,33 @@ class DatasetEvaluator:
         *,
         task_lm: Any = None,
         task_adapter: Any = None,
+        gateway: Any = None,
+        model_profile: ModelProfile | None = None,
+        trace_sink: Any = None,
         runtime: RuntimeConfig | None = None,
         event_handler: Any = None,
         prediction_sink: PredictionSink | None = None,
         batch_size: int = 100,
         profile_id: str | None = None,
     ) -> None:
+        if task_lm is not None and model_profile is not None:
+            raise ValueError("provide either task_lm or model_profile, not both")
+        if model_profile is not None and not isinstance(model_profile, ModelProfile):
+            raise TypeError(
+                f"model_profile must be a ModelProfile or None, got {type(model_profile).__name__}"
+            )
+        if model_profile is not None and gateway is None:
+            raise ValueError("gateway is required when model_profile is provided")
+        if trace_sink is not None and not callable(trace_sink):
+            raise TypeError("trace_sink must be callable or None")
         self.sample_evaluator = SampleEvaluator(targets, evaluation)
         self.targets: tuple[ClassificationTarget, ...] = self.sample_evaluator.targets
         self.evaluation: EvaluationPolicy = self.sample_evaluator.evaluation
         self.task_lm = task_lm
         self.task_adapter = task_adapter
+        self.gateway = gateway
+        self.model_profile = model_profile
+        self.trace_sink = trace_sink
         self.runtime = RuntimeConfig() if runtime is None else runtime
         if not isinstance(self.runtime, RuntimeConfig):
             raise TypeError(
@@ -716,69 +972,7 @@ class DatasetEvaluator:
         self,
         dataset: EvaluationDataset,
     ) -> tuple[tuple[dspy.Example, ...], dict[str, dspy.Example]]:
-        if not isinstance(dataset, EvaluationDataset):
-            raise TypeError(
-                f"dataset must be an EvaluationDataset, got {type(dataset).__name__}"
-            )
-        if not _is_nonblank_str(dataset.split):
-            raise ValueError("dataset.split must be a nonblank string")
-        if dataset.version is not None and not _is_nonblank_str(dataset.version):
-            raise ValueError("dataset.version must be a nonblank string or None")
-        if not dataset.examples:
-            raise ValueError("dataset.examples must be nonempty")
-
-        examples = tuple(dataset.examples)
-        by_id: dict[str, dspy.Example] = {}
-        for idx, example in enumerate(examples):
-            if not isinstance(example, dspy.Example):
-                raise TypeError(
-                    f"dataset.examples[{idx}] must be a dspy.Example, got {type(example).__name__}"
-                )
-            if "sample_id" not in example or not _is_nonblank_str(example["sample_id"]):
-                raise ValueError(
-                    f"dataset.examples[{idx}] must have a nonblank string sample_id"
-                )
-            sample_id = example["sample_id"]
-            if sample_id in by_id:
-                raise ValueError(f"duplicate sample_id in dataset: {sample_id!r}")
-
-            raw_entity_ids = example.get("entity_ids", None)
-            entity_ids = _validate_entity_ids(
-                raw_entity_ids, context_label=f"dataset sample {sample_id!r}"
-            )
-
-            for group_key in dataset.group_by:
-                if not _is_nonblank_str(group_key):
-                    raise ValueError("dataset.group_by keys must be nonblank strings")
-                group_val = entity_ids.get(group_key)
-                if group_val is None and group_key in example:
-                    group_val = example[group_key]
-                if not _is_nonblank_str(group_val):
-                    raise ValueError(
-                        f"sample {sample_id!r} missing nonblank group_by key {group_key!r}"
-                    )
-
-            input_keys: set[str] = set(getattr(example, "_input_keys", None) or ())
-            for target in self.targets:
-                if target.gold_field in input_keys:
-                    raise ValueError(
-                        f"sample {sample_id!r} leaks gold field {target.gold_field!r} into inputs"
-                    )
-                if target.gold_field not in example:
-                    raise ValueError(
-                        f"sample {sample_id!r} missing gold field {target.gold_field!r} "
-                        f"for target {target.name!r}"
-                    )
-                gold_val = example[target.gold_field]
-                if not isinstance(gold_val, str) or gold_val not in target.labels:
-                    raise ValueError(
-                        f"sample {sample_id!r} has invalid gold label {gold_val!r} "
-                        f"for target {target.name!r}"
-                    )
-
-            by_id[sample_id] = example
-
-        return examples, by_id
+        return _validate_dataset_examples(dataset, self.targets)
 
     def _validate_replay_predictions(
         self,
@@ -921,9 +1115,18 @@ class DatasetEvaluator:
 
         effective_profile_id = self.profile_id
         if effective_profile_id is None:
-            ctx_profile = getattr(context, "profile_id", None)
-            if _is_nonblank_str(ctx_profile):
-                effective_profile_id = ctx_profile
+            ctx_task_profile = getattr(context, "task_profile", None)
+            ctx_profile_id = getattr(ctx_task_profile, "profile_id", None)
+            if _is_nonblank_str(ctx_profile_id):
+                effective_profile_id = ctx_profile_id
+            elif self.model_profile is not None and _is_nonblank_str(
+                self.model_profile.profile_id
+            ):
+                effective_profile_id = self.model_profile.profile_id
+            else:
+                ctx_profile = getattr(context, "profile_id", None)
+                if _is_nonblank_str(ctx_profile):
+                    effective_profile_id = ctx_profile
 
         max_workers = self.runtime.evaluation_num_threads or self.runtime.num_threads
         accumulator = EvaluationAccumulator(self.targets)
@@ -1039,14 +1242,26 @@ class DatasetEvaluator:
         *,
         candidate_ref: tuple[str, str] | None = None,
         control: Any = None,
+        gateway: Any = None,
+        model_profile: ModelProfile | None = None,
+        trace_sink: Any = None,
     ) -> EvaluationReport:
         """Evaluate a classification program over a labeled ``EvaluationDataset``."""
+        resolved_gateway = self.gateway if gateway is None else gateway
+        resolved_profile = self.model_profile if model_profile is None else model_profile
+        resolved_trace_sink = self.trace_sink if trace_sink is None else trace_sink
+        resolved_task_lm = None if resolved_profile is not None else self.task_lm
+        if model_profile is not None and self.task_lm is not None:
+            raise ValueError("cannot pass model_profile when DatasetEvaluator has task_lm")
         context = _create_execution_context(
-            task_lm=self.task_lm,
+            task_lm=resolved_task_lm,
             task_adapter=self.task_adapter,
             runtime=self.runtime,
             control=control,
             event_handler=self.event_handler,
+            gateway=resolved_gateway,
+            task_profile=resolved_profile,
+            trace_sink=resolved_trace_sink,
         )
         try:
             if program is None:

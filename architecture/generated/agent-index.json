@@ -1,5 +1,23 @@
 {
   "exports": {
+    "BaselineReusePlan": {
+      "canonical_path": "sprint.engine.plans.BaselineReusePlan",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/plans.py"
+    },
+    "BudgetPlan": {
+      "canonical_path": "sprint.engine.plans.BudgetPlan",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/plans.py"
+    },
+    "ClassificationSpec": {
+      "canonical_path": "sprint.engine.assets.ClassificationSpec",
+      "kind": "class",
+      "module_id": "core",
+      "source_path": "packages/engine/src/sprint/engine/assets.py"
+    },
     "ClassificationTarget": {
       "canonical_path": "sprint.engine._contracts.ClassificationTarget",
       "kind": "class",
@@ -17,6 +35,12 @@
       "kind": "class",
       "module_id": "storage",
       "source_path": "packages/engine/src/sprint/engine/storage.py"
+    },
+    "ComparisonPlan": {
+      "canonical_path": "sprint.engine.plans.ComparisonPlan",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/plans.py"
     },
     "DataQualityReport": {
       "canonical_path": "sprint.engine.quality.DataQualityReport",
@@ -36,17 +60,41 @@
       "module_id": "evaluation",
       "source_path": "packages/engine/src/sprint/engine/_evaluation.py"
     },
+    "DatasetMutationPlan": {
+      "canonical_path": "sprint.engine.plans.DatasetMutationPlan",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/plans.py"
+    },
+    "DiagnosticPlan": {
+      "canonical_path": "sprint.engine.plans.DiagnosticPlan",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/plans.py"
+    },
     "DiagnosticPolicy": {
       "canonical_path": "sprint.engine.diagnostics.DiagnosticPolicy",
       "kind": "class",
       "module_id": "diagnostics",
       "source_path": "packages/engine/src/sprint/engine/diagnostics.py"
     },
+    "EndpointConfig": {
+      "canonical_path": "sprint.engine.gateway.EndpointConfig",
+      "kind": "class",
+      "module_id": "runtime",
+      "source_path": "packages/engine/src/sprint/engine/gateway.py"
+    },
     "EvaluationDataset": {
       "canonical_path": "sprint.engine._contracts.EvaluationDataset",
       "kind": "class",
       "module_id": "storage",
       "source_path": "packages/engine/src/sprint/engine/_contracts.py"
+    },
+    "EvaluationPlan": {
+      "canonical_path": "sprint.engine.plans.EvaluationPlan",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/plans.py"
     },
     "EvaluationPolicy": {
       "canonical_path": "sprint.engine._contracts.EvaluationPolicy",
@@ -90,11 +138,47 @@
       "module_id": "storage",
       "source_path": "packages/engine/src/sprint/engine/_contracts.py"
     },
-    "OptimizationEngine": {
-      "canonical_path": "sprint.engine._engine.OptimizationEngine",
+    "GatewayConfig": {
+      "canonical_path": "sprint.engine.gateway.GatewayConfig",
+      "kind": "class",
+      "module_id": "runtime",
+      "source_path": "packages/engine/src/sprint/engine/gateway.py"
+    },
+    "ListableTaskStorage": {
+      "canonical_path": "sprint.engine.storage.ListableTaskStorage",
+      "kind": "class",
+      "module_id": "storage",
+      "source_path": "packages/engine/src/sprint/engine/storage.py"
+    },
+    "ModelCallExchange": {
+      "canonical_path": "sprint.engine.gateway.ModelCallExchange",
+      "kind": "class",
+      "module_id": "runtime",
+      "source_path": "packages/engine/src/sprint/engine/gateway.py"
+    },
+    "ModelGateway": {
+      "canonical_path": "sprint.engine.gateway.ModelGateway",
+      "kind": "class",
+      "module_id": "runtime",
+      "source_path": "packages/engine/src/sprint/engine/gateway.py"
+    },
+    "ModelProfile": {
+      "canonical_path": "sprint.engine._contracts.ModelProfile",
+      "kind": "class",
+      "module_id": "storage",
+      "source_path": "packages/engine/src/sprint/engine/_contracts.py"
+    },
+    "ObserverConfig": {
+      "canonical_path": "sprint.engine._engine.ObserverConfig",
       "kind": "class",
       "module_id": "engine",
       "source_path": "packages/engine/src/sprint/engine/_engine.py"
+    },
+    "OptimizationPlan": {
+      "canonical_path": "sprint.engine.plans.OptimizationPlan",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/plans.py"
     },
     "PredictionInput": {
       "canonical_path": "sprint.engine.results.PredictionInput",
@@ -107,6 +191,18 @@
       "kind": "class",
       "module_id": "storage",
       "source_path": "packages/engine/src/sprint/engine/results.py"
+    },
+    "Program": {
+      "canonical_path": "sprint.engine._contracts.Program",
+      "kind": "class",
+      "module_id": "storage",
+      "source_path": "packages/engine/src/sprint/engine/_contracts.py"
+    },
+    "ReplayPlan": {
+      "canonical_path": "sprint.engine.plans.ReplayPlan",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/plans.py"
     },
     "ReviewDecision": {
       "canonical_path": "sprint.engine.sample_sets.ReviewDecision",
@@ -126,23 +222,41 @@
       "module_id": "diagnostics",
       "source_path": "packages/engine/src/sprint/engine/sample_sets.py"
     },
+    "SpecContract": {
+      "canonical_path": "sprint.engine.assets.SpecContract",
+      "kind": "class",
+      "module_id": "core",
+      "source_path": "packages/engine/src/sprint/engine/assets.py"
+    },
+    "SpecDefinition": {
+      "canonical_path": "sprint.engine.assets.SpecDefinition",
+      "kind": "class",
+      "module_id": "core",
+      "source_path": "packages/engine/src/sprint/engine/assets.py"
+    },
+    "SprintEngine": {
+      "canonical_path": "sprint.engine._engine.SprintEngine",
+      "kind": "class",
+      "module_id": "engine",
+      "source_path": "packages/engine/src/sprint/engine/_engine.py"
+    },
     "TargetSignal": {
       "canonical_path": "sprint.engine.results.TargetSignal",
       "kind": "class",
       "module_id": "storage",
       "source_path": "packages/engine/src/sprint/engine/results.py"
     },
+    "Task": {
+      "canonical_path": "sprint.engine.tasks.Task",
+      "kind": "class",
+      "module_id": "storage",
+      "source_path": "packages/engine/src/sprint/engine/tasks.py"
+    },
     "TaskStorage": {
       "canonical_path": "sprint.engine.storage.TaskStorage",
       "kind": "class",
       "module_id": "storage",
       "source_path": "packages/engine/src/sprint/engine/storage.py"
-    },
-    "TaskView": {
-      "canonical_path": "sprint.engine.tasks.TaskView",
-      "kind": "class",
-      "module_id": "storage",
-      "source_path": "packages/engine/src/sprint/engine/tasks.py"
     },
     "compare_reports": {
       "canonical_path": "sprint.engine.metrics.compare_reports",
@@ -172,7 +286,8 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -224,6 +339,7 @@
       "module_id": "engine",
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
@@ -231,6 +347,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
@@ -243,9 +362,11 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
@@ -254,8 +375,11 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
@@ -267,6 +391,7 @@
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
@@ -286,14 +411,16 @@
         "EvaluationDataset",
         "EvaluationPolicy",
         "GEPAConfig",
+        "ModelProfile",
+        "Program",
         "RuntimeConfig"
       ],
       "invariants": [
         {
           "id": "INV-003",
           "severity": "critical",
-          "statement": "已持久化的 v1 schema 线协议类型标识（_WIRE_PACKAGE = \"classification_engine\"、 SCHEMA_VERSION = 1、OBJECT_REF_PREFIX = \"obj:v1:\"、TYPE_TAG = \"__ce_type__\" 及白名单内建/数据类线协议名）必须保持不可变，确保历史 v1 任务在包名或内部模块 重构后无需迁移即可直接读取。",
-          "title": "v1 存储线协议类型标识不可变"
+          "statement": "Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = \"sprint.engine\"、 SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = \"obj:v2:\"、TYPE_TAG = \"__sprint_type__\"） 并显式拒绝历史 v1 载荷。此后白名单内建/数据类/枚举的 Schema v2 线协议类型标识 必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。",
+          "title": "Schema v2 存储线协议类型标识不可变"
         },
         {
           "id": "INV-004",
@@ -353,6 +480,7 @@
         "tests/unit/test_evaluation_metrics.py::test_exhaustive_1728_three_sample_combinations_match_contributions_and_report",
         "tests/unit/test_evaluation_metrics.py::test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -361,6 +489,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_storage.py::test_commit_recovery_after_lost_confirmation[sqlite_file]",
@@ -371,12 +500,16 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[VALID]",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[VALID]",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow"
       ]
     },
@@ -388,10 +521,12 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [
-        "OptimizationEngine"
+        "ObserverConfig",
+        "SprintEngine"
       ],
       "invariants": [
         {
@@ -442,6 +577,7 @@
       "module_id": "engine",
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
@@ -449,6 +585,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
@@ -461,9 +600,11 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
@@ -472,8 +613,11 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
@@ -485,6 +629,7 @@
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
@@ -493,7 +638,8 @@
     "packages/engine/src/sprint/engine/_evaluation.py": {
       "capabilities": [
         "CAP-004",
-        "CAP-011"
+        "CAP-011",
+        "CAP-013"
       ],
       "exported_symbols": [
         "DatasetEvaluator"
@@ -578,8 +724,10 @@
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows"
@@ -591,7 +739,8 @@
         "CAP-006",
         "CAP-009",
         "CAP-010",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -656,6 +805,9 @@
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_recursively_filters_nested_diagnostics_preserving_images",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_rejects_inconsistent_and_unnormalized_outputs",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_program_exception_before_metric",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_swallowed_metric_exception",
@@ -679,6 +831,7 @@
         "tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history",
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
@@ -686,6 +839,7 @@
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
@@ -700,7 +854,8 @@
         "CAP-006",
         "CAP-009",
         "CAP-010",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -765,6 +920,9 @@
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_recursively_filters_nested_diagnostics_preserving_images",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_rejects_inconsistent_and_unnormalized_outputs",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_program_exception_before_metric",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_swallowed_metric_exception",
@@ -788,6 +946,7 @@
         "tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history",
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
@@ -795,6 +954,7 @@
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
@@ -809,7 +969,8 @@
         "CAP-006",
         "CAP-009",
         "CAP-010",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -874,6 +1035,9 @@
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_recursively_filters_nested_diagnostics_preserving_images",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_rejects_inconsistent_and_unnormalized_outputs",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_program_exception_before_metric",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_swallowed_metric_exception",
@@ -897,6 +1061,7 @@
         "tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history",
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
@@ -904,6 +1069,7 @@
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
@@ -918,7 +1084,8 @@
         "CAP-006",
         "CAP-009",
         "CAP-010",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -983,6 +1150,9 @@
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_recursively_filters_nested_diagnostics_preserving_images",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_rejects_inconsistent_and_unnormalized_outputs",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_program_exception_before_metric",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_swallowed_metric_exception",
@@ -1006,6 +1176,7 @@
         "tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history",
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
@@ -1013,6 +1184,7 @@
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
@@ -1027,7 +1199,8 @@
         "CAP-006",
         "CAP-009",
         "CAP-010",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -1092,6 +1265,9 @@
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_recursively_filters_nested_diagnostics_preserving_images",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_rejects_inconsistent_and_unnormalized_outputs",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_program_exception_before_metric",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_swallowed_metric_exception",
@@ -1115,6 +1291,7 @@
         "tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history",
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
@@ -1122,12 +1299,97 @@
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
+      ]
+    },
+    "packages/engine/src/sprint/engine/_lm15_gateway.py": {
+      "capabilities": [
+        "CAP-005",
+        "CAP-008",
+        "CAP-009"
+      ],
+      "exported_symbols": [],
+      "invariants": [
+        {
+          "id": "INV-005",
+          "severity": "critical",
+          "statement": "ExecutionControl 必须在宣告成功前裁决取消状态，在准备/提交成功后拦截迟到 取消，在封存搜索后取消时保留已确认部分结果，在采集合并暂存期间取消时不得发布 残缺明细；并发搜索中止时必须隔离在途请求，不得将迟到结果或异常污染已完成状态。",
+          "title": "取消判定与已提交结果严格一致（含并发中止隔离）"
+        },
+        {
+          "id": "INV-007",
+          "severity": "critical",
+          "statement": "受控 JSON 响应 schema 不得向模型暴露解析器默认值（且不改变已存储签名）； 解码与评分必须严格区分合法业务标签（含字面名为 \"invalid\" 的标签）与 INVALID_OUTPUT 状态，在子代输出无效时保留分母，并将被吞掉的指标/程序/网关 异常原样抛出而非降级为无效输出。",
+          "title": "严格输出解析与无效输出/模型故障分离"
+        },
+        {
+          "id": "INV-011",
+          "severity": "high",
+          "statement": "业务调用方必须仅从公共入口 sprint.engine 导入（PEP 420 共享命名空间，含 py.typed 且无 sprint/__init__.py）。内部模块依赖必须遵守 [tool.importlinter] 契约（仅允许 GitHub Issue #11 追踪的存量循环依赖白名单），公共 API 快照由 Griffe 持续追踪。",
+          "title": "公共/私有 API 边界与内部分层约束"
+        },
+        {
+          "id": "INV-012",
+          "severity": "critical",
+          "statement": "在 search、run、evaluate 或 replay 工作流中对同一逻辑 run_id 进行重试或并发 竞争时，底层模型网关最多计费一次；同一 run_id 携带冲突参数必须被拒绝；网关 attempt 记账必须去重并检测冲突。",
+          "title": "run_id 幂等执行与并发竞争单次计费"
+        },
+        {
+          "id": "INV-014",
+          "severity": "high",
+          "statement": "每次预测必须在独立的每线程 DSPy 设置上下文中执行，跨并发线程隔离共享的 dspy.settings.trace 与全局 LM history，且惰性插桩不得原地修改调用方传入的 LM 对象。",
+          "title": "线程级 DSPy 上下文与 LM trace/history 隔离"
+        }
+      ],
+      "layer": "runtime",
+      "likec4_id": "sprint_engine.runtime",
+      "module_id": "runtime",
+      "primary_tests": [
+        "packages/engine/tests/unit/test_model_gateway.py",
+        "packages/engine/tests/unit/test_runtime.py",
+        "packages/engine/tests/unit/test_runtime_gateway.py"
+      ],
+      "verification_tests": [
+        "griffe:api-snapshot",
+        "import-linter",
+        "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_program_exception_before_metric",
+        "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_swallowed_metric_exception",
+        "tests/contracts/test_gepa_search.py::test_search_isolates_dspy_settings_trace",
+        "tests/contracts/test_reference.py::test_literal_invalid_business_label_does_not_collide_with_invalid_status",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[BudgetExceededError]",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[None]",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[RuntimeError]",
+        "tests/unit/test_evaluation_dataset.py::test_sink_failure_and_cancellation_prevent_completed_report",
+        "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
+        "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
+        "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
+        "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[custom_score]",
+        "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
+        "tests/unit/test_runtime.py::test_lazy_isolated_lm_preserves_dummy_script_spy_and_recording_without_mutation",
+        "tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history",
+        "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
+        "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
+        "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
+        "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
+        "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[search]",
+        "tests/workflows/test_managed.py::test_idempotent_retry_and_lost_confirmation_never_trigger_second_model_call",
+        "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows"
       ]
     },
     "packages/engine/src/sprint/engine/_managed.py": {
@@ -1138,7 +1400,8 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -1190,6 +1453,7 @@
       "module_id": "engine",
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
@@ -1197,6 +1461,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
@@ -1209,9 +1476,11 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
@@ -1220,8 +1489,11 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
@@ -1233,6 +1505,7 @@
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
@@ -1250,8 +1523,8 @@
         {
           "id": "INV-003",
           "severity": "critical",
-          "statement": "已持久化的 v1 schema 线协议类型标识（_WIRE_PACKAGE = \"classification_engine\"、 SCHEMA_VERSION = 1、OBJECT_REF_PREFIX = \"obj:v1:\"、TYPE_TAG = \"__ce_type__\" 及白名单内建/数据类线协议名）必须保持不可变，确保历史 v1 任务在包名或内部模块 重构后无需迁移即可直接读取。",
-          "title": "v1 存储线协议类型标识不可变"
+          "statement": "Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = \"sprint.engine\"、 SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = \"obj:v2:\"、TYPE_TAG = \"__sprint_type__\"） 并显式拒绝历史 v1 载荷。此后白名单内建/数据类/枚举的 Schema v2 线协议类型标识 必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。",
+          "title": "Schema v2 存储线协议类型标识不可变"
         },
         {
           "id": "INV-004",
@@ -1311,6 +1584,7 @@
         "tests/unit/test_evaluation_metrics.py::test_exhaustive_1728_three_sample_combinations_match_contributions_and_report",
         "tests/unit/test_evaluation_metrics.py::test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -1319,6 +1593,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_storage.py::test_commit_recovery_after_lost_confirmation[sqlite_file]",
@@ -1329,12 +1604,16 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[VALID]",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[VALID]",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow"
       ]
     },
@@ -1385,6 +1664,7 @@
       "likec4_id": "sprint_engine.runtime",
       "module_id": "runtime",
       "primary_tests": [
+        "packages/engine/tests/unit/test_model_gateway.py",
         "packages/engine/tests/unit/test_runtime.py",
         "packages/engine/tests/unit/test_runtime_gateway.py"
       ],
@@ -1411,8 +1691,10 @@
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]",
@@ -1434,25 +1716,26 @@
         "AssetCompatibilityError",
         "AssetError",
         "AssetSerializationError",
+        "ClassificationSpec",
         "DEFAULT_MAX_ASSET_BYTES",
         "PredictorAsset",
         "PredictorContract",
-        "ProgramAsset",
-        "ProgramContract",
-        "ProgramDefinition",
         "ProgramFactoryRegistry",
         "SCHEMA_VERSION",
+        "SpecContract",
+        "SpecDefinition",
         "VerificationCase",
         "VerificationReport",
-        "asset_from_dict",
-        "asset_to_dict",
+        "bind_program",
         "build_verification_cases",
-        "deserialize_asset",
-        "export_candidate",
-        "export_program",
-        "restore_program",
-        "serialize_asset",
-        "verify_program"
+        "deserialize_spec",
+        "export_spec",
+        "export_spec_candidate",
+        "restore_spec",
+        "serialize_spec",
+        "spec_from_dict",
+        "spec_to_dict",
+        "verify_spec"
       ],
       "invariants": [
         {
@@ -1522,6 +1805,7 @@
         "tests/unit/test_diagnostics.py::test_source_alignment_and_summary_recomputation_rejections",
         "tests/unit/test_evaluation_dataset.py::test_dataset_validation_rejects_missing_ids_duplicates_group_by_and_label_leak",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -1530,6 +1814,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_program_data.py::test_validate_dataset_enforces_per_key_group_isolation_and_input_fingerprints",
         "tests/unit/test_program_data.py::test_validate_dataset_rejects_sample_id_and_label_boundary_violations",
         "tests/unit/test_quality.py::test_invalid_gold_does_not_mask_isolation_errors_on_the_same_row",
@@ -1540,6 +1825,7 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
@@ -1633,6 +1919,7 @@
         "tests/unit/test_diagnostics.py::test_source_alignment_and_summary_recomputation_rejections",
         "tests/unit/test_evaluation_dataset.py::test_dataset_validation_rejects_missing_ids_duplicates_group_by_and_label_leak",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -1641,6 +1928,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_program_data.py::test_validate_dataset_enforces_per_key_group_isolation_and_input_fingerprints",
         "tests/unit/test_program_data.py::test_validate_dataset_rejects_sample_id_and_label_boundary_violations",
         "tests/unit/test_quality.py::test_invalid_gold_does_not_mask_isolation_errors_on_the_same_row",
@@ -1651,6 +1939,7 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
@@ -1708,6 +1997,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[prediction]",
@@ -1727,6 +2019,7 @@
         "tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[eval-run-reference0]",
         "tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[search:run:0-search:run:0]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
       ]
     },
@@ -1791,6 +2084,7 @@
       "likec4_id": "sprint_engine.runtime",
       "module_id": "runtime",
       "primary_tests": [
+        "packages/engine/tests/unit/test_model_gateway.py",
         "packages/engine/tests/unit/test_runtime.py",
         "packages/engine/tests/unit/test_runtime_gateway.py"
       ],
@@ -1817,8 +2111,10 @@
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]",
@@ -1874,6 +2170,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[prediction]",
@@ -1893,6 +2192,7 @@
         "tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[eval-run-reference0]",
         "tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[search:run:0-search:run:0]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
       ]
     },
@@ -1902,7 +2202,8 @@
         "CAP-006",
         "CAP-009",
         "CAP-010",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [
         "AnnotationFeedback",
@@ -1981,6 +2282,9 @@
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_recursively_filters_nested_diagnostics_preserving_images",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_rejects_inconsistent_and_unnormalized_outputs",
         "tests/contracts/test_gepa_reflection_feedback.py::test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_program_exception_before_metric",
         "tests/contracts/test_gepa_search.py::test_search_guard_surfaces_swallowed_metric_exception",
@@ -2004,6 +2308,7 @@
         "tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history",
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
@@ -2011,6 +2316,7 @@
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
@@ -2028,14 +2334,22 @@
       "exported_symbols": [
         "AttemptLedger",
         "AttemptRecord",
+        "AuthHeaderMode",
         "BoundGatewayEngine",
+        "EndpointConfig",
+        "EndpointProtocol",
+        "GatewayConfig",
         "GatewayEngine",
+        "ModelCallExchange",
+        "ModelGateway",
         "ModelRequestCancelled",
         "ModelStatistics",
+        "PathMode",
         "TokenCount",
         "USAGE_FIELDS",
         "bind_lm",
         "is_bindable_engine",
+        "sanitize_headers",
         "summarize_attempts"
       ],
       "invariants": [
@@ -2074,6 +2388,7 @@
       "likec4_id": "sprint_engine.runtime",
       "module_id": "runtime",
       "primary_tests": [
+        "packages/engine/tests/unit/test_model_gateway.py",
         "packages/engine/tests/unit/test_runtime.py",
         "packages/engine/tests/unit/test_runtime_gateway.py"
       ],
@@ -2100,8 +2415,10 @@
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]",
@@ -2115,7 +2432,8 @@
     "packages/engine/src/sprint/engine/metrics.py": {
       "capabilities": [
         "CAP-004",
-        "CAP-011"
+        "CAP-011",
+        "CAP-013"
       ],
       "exported_symbols": [
         "Accuracy",
@@ -2219,11 +2537,141 @@
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows"
+      ]
+    },
+    "packages/engine/src/sprint/engine/plans.py": {
+      "capabilities": [
+        "CAP-003",
+        "CAP-005",
+        "CAP-006",
+        "CAP-007",
+        "CAP-008",
+        "CAP-009",
+        "CAP-012",
+        "CAP-013"
+      ],
+      "exported_symbols": [
+        "BaselineReusePlan",
+        "BudgetPlan",
+        "ComparisonPlan",
+        "DatasetMutationPlan",
+        "DiagnosticPlan",
+        "EvaluationPlan",
+        "OptimizationPlan",
+        "ReplayPlan"
+      ],
+      "invariants": [
+        {
+          "id": "INV-001",
+          "severity": "critical",
+          "statement": "独立 test 分区严禁传入优化搜索、反思提案或验证采集合并；留出评价必须拒绝 曾在早期搜索中出现过的样本或分组；mode=\"run\" 在预留执行状态前必须拒绝缺失 test 分区的任务。",
+          "title": "独立测试集与搜索过程严格隔离及留出封存"
+        },
+        {
+          "id": "INV-004",
+          "severity": "critical",
+          "statement": "所有任务变更必须基于 CAS 修订号锁定，在提交前拒绝悬空引用或跨任务引用， 在 mark_interrupted 后拦截陈旧 worker，并在确认丢失时向上传播 CommitUnconfirmed， 不得静默更换 run_id 重跑或掩盖字节冲突。",
+          "title": "乐观修订并发控制与 CommitUnconfirmed 安全语义"
+        },
+        {
+          "id": "INV-005",
+          "severity": "critical",
+          "statement": "ExecutionControl 必须在宣告成功前裁决取消状态，在准备/提交成功后拦截迟到 取消，在封存搜索后取消时保留已确认部分结果，在采集合并暂存期间取消时不得发布 残缺明细；并发搜索中止时必须隔离在途请求，不得将迟到结果或异常污染已完成状态。",
+          "title": "取消判定与已提交结果严格一致（含并发中止隔离）"
+        },
+        {
+          "id": "INV-010",
+          "severity": "critical",
+          "statement": "导出的程序资产必须在全新的 Python 子进程中无闭包依赖地恢复出一致的候选状态， 在调用自定义工厂前先校验标准规范和可信工厂参数绑定，并支持仅凭 task_id 重开完整 任务生命周期。",
+          "title": "多进程程序恢复兼容性"
+        },
+        {
+          "id": "INV-011",
+          "severity": "high",
+          "statement": "业务调用方必须仅从公共入口 sprint.engine 导入（PEP 420 共享命名空间，含 py.typed 且无 sprint/__init__.py）。内部模块依赖必须遵守 [tool.importlinter] 契约（仅允许 GitHub Issue #11 追踪的存量循环依赖白名单），公共 API 快照由 Griffe 持续追踪。",
+          "title": "公共/私有 API 边界与内部分层约束"
+        },
+        {
+          "id": "INV-012",
+          "severity": "critical",
+          "statement": "在 search、run、evaluate 或 replay 工作流中对同一逻辑 run_id 进行重试或并发 竞争时，底层模型网关最多计费一次；同一 run_id 携带冲突参数必须被拒绝；网关 attempt 记账必须去重并检测冲突。",
+          "title": "run_id 幂等执行与并发竞争单次计费"
+        },
+        {
+          "id": "INV-013",
+          "severity": "high",
+          "statement": "按需采集的 GEPA 搜索验证预测必须严格限定于 validation 分区（含并发验证批次 中种子与子代预测的独立采集合并），诊断时必须显式传入 search:<run_id>:<candidate_id> 引用，仅绑定官方采纳的验证证据（排除 merge 探测），并在任何不一致时失败闭合。",
+          "title": "搜索验证预测证据严格限定于 validation 分区"
+        }
+      ],
+      "layer": "workflow",
+      "likec4_id": "sprint_engine.engine",
+      "module_id": "engine",
+      "primary_tests": [
+        "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
+        "packages/engine/tests/workflows/test_managed.py",
+        "packages/engine/tests/workflows/test_persisted.py"
+      ],
+      "verification_tests": [
+        "griffe:api-snapshot",
+        "import-linter",
+        "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
+        "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
+        "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
+        "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
+        "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[prediction]",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[BudgetExceededError]",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[None]",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[RuntimeError]",
+        "tests/contracts/test_search_capture.py::test_parallel_validation_overlaps_and_captures_seed_and_child",
+        "tests/unit/test_evaluation_dataset.py::test_sink_failure_and_cancellation_prevent_completed_report",
+        "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
+        "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
+        "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
+        "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
+        "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
+        "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
+        "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
+        "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
+        "tests/unit/test_storage.py::test_commit_recovery_after_lost_confirmation[sqlite_file]",
+        "tests/unit/test_storage.py::test_commit_recovery_detects_conflicting_bytes[sqlite_file]",
+        "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
+        "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
+        "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
+        "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
+        "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
+        "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
+        "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[search]",
+        "tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search",
+        "tests/workflows/test_managed.py::test_idempotent_retry_and_lost_confirmation_never_trigger_second_model_call",
+        "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
+        "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
+        "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
+        "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
+        "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
+        "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
       ]
     },
     "packages/engine/src/sprint/engine/program.py": {
@@ -2325,6 +2773,7 @@
         "tests/unit/test_diagnostics.py::test_source_alignment_and_summary_recomputation_rejections",
         "tests/unit/test_evaluation_dataset.py::test_dataset_validation_rejects_missing_ids_duplicates_group_by_and_label_leak",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -2333,6 +2782,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_program_data.py::test_validate_dataset_enforces_per_key_group_isolation_and_input_fingerprints",
         "tests/unit/test_program_data.py::test_validate_dataset_rejects_sample_id_and_label_boundary_violations",
         "tests/unit/test_quality.py::test_invalid_gold_does_not_mask_isolation_errors_on_the_same_row",
@@ -2343,6 +2793,7 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
@@ -2430,6 +2881,7 @@
         "tests/unit/test_diagnostics.py::test_source_alignment_and_summary_recomputation_rejections",
         "tests/unit/test_evaluation_dataset.py::test_dataset_validation_rejects_missing_ids_duplicates_group_by_and_label_leak",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -2438,6 +2890,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_program_data.py::test_validate_dataset_enforces_per_key_group_isolation_and_input_fingerprints",
         "tests/unit/test_program_data.py::test_validate_dataset_rejects_sample_id_and_label_boundary_violations",
         "tests/unit/test_quality.py::test_invalid_gold_does_not_mask_isolation_errors_on_the_same_row",
@@ -2448,6 +2901,7 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
@@ -2472,8 +2926,8 @@
         {
           "id": "INV-003",
           "severity": "critical",
-          "statement": "已持久化的 v1 schema 线协议类型标识（_WIRE_PACKAGE = \"classification_engine\"、 SCHEMA_VERSION = 1、OBJECT_REF_PREFIX = \"obj:v1:\"、TYPE_TAG = \"__ce_type__\" 及白名单内建/数据类线协议名）必须保持不可变，确保历史 v1 任务在包名或内部模块 重构后无需迁移即可直接读取。",
-          "title": "v1 存储线协议类型标识不可变"
+          "statement": "Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = \"sprint.engine\"、 SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = \"obj:v2:\"、TYPE_TAG = \"__sprint_type__\"） 并显式拒绝历史 v1 载荷。此后白名单内建/数据类/枚举的 Schema v2 线协议类型标识 必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。",
+          "title": "Schema v2 存储线协议类型标识不可变"
         },
         {
           "id": "INV-004",
@@ -2533,6 +2987,7 @@
         "tests/unit/test_evaluation_metrics.py::test_exhaustive_1728_three_sample_combinations_match_contributions_and_report",
         "tests/unit/test_evaluation_metrics.py::test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -2541,6 +2996,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_storage.py::test_commit_recovery_after_lost_confirmation[sqlite_file]",
@@ -2551,12 +3007,16 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[VALID]",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[VALID]",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow"
       ]
     },
@@ -2608,6 +3068,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[prediction]",
@@ -2627,13 +3090,15 @@
         "tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[eval-run-reference0]",
         "tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[search:run:0-search:run:0]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
       ]
     },
     "packages/engine/src/sprint/engine/scoring.py": {
       "capabilities": [
         "CAP-004",
-        "CAP-011"
+        "CAP-011",
+        "CAP-013"
       ],
       "exported_symbols": [
         "AggregationContext",
@@ -2728,8 +3193,10 @@
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows"
@@ -2747,6 +3214,7 @@
         "CommitConflictError",
         "CommitUnconfirmed",
         "CursorError",
+        "ListableTaskStorage",
         "MemoryTaskStorage",
         "ObjectNotFoundError",
         "RevisionConflictError",
@@ -2760,8 +3228,8 @@
         {
           "id": "INV-003",
           "severity": "critical",
-          "statement": "已持久化的 v1 schema 线协议类型标识（_WIRE_PACKAGE = \"classification_engine\"、 SCHEMA_VERSION = 1、OBJECT_REF_PREFIX = \"obj:v1:\"、TYPE_TAG = \"__ce_type__\" 及白名单内建/数据类线协议名）必须保持不可变，确保历史 v1 任务在包名或内部模块 重构后无需迁移即可直接读取。",
-          "title": "v1 存储线协议类型标识不可变"
+          "statement": "Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = \"sprint.engine\"、 SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = \"obj:v2:\"、TYPE_TAG = \"__sprint_type__\"） 并显式拒绝历史 v1 载荷。此后白名单内建/数据类/枚举的 Schema v2 线协议类型标识 必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。",
+          "title": "Schema v2 存储线协议类型标识不可变"
         },
         {
           "id": "INV-004",
@@ -2821,6 +3289,7 @@
         "tests/unit/test_evaluation_metrics.py::test_exhaustive_1728_three_sample_combinations_match_contributions_and_report",
         "tests/unit/test_evaluation_metrics.py::test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -2829,6 +3298,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_storage.py::test_commit_recovery_after_lost_confirmation[sqlite_file]",
@@ -2839,12 +3309,16 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[VALID]",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[VALID]",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow"
       ]
     },
@@ -2872,14 +3346,16 @@
         "SerializationError",
         "StorageCorruptionError",
         "StorageError",
+        "Task",
         "TaskDatasets",
         "TaskDiagnostics",
+        "TaskModels",
         "TaskNotFoundError",
         "TaskPrograms",
         "TaskResults",
         "TaskRuns",
         "TaskSamples",
-        "TaskView",
+        "TaskSpecs",
         "load_task",
         "resolve_commit"
       ],
@@ -2887,8 +3363,8 @@
         {
           "id": "INV-003",
           "severity": "critical",
-          "statement": "已持久化的 v1 schema 线协议类型标识（_WIRE_PACKAGE = \"classification_engine\"、 SCHEMA_VERSION = 1、OBJECT_REF_PREFIX = \"obj:v1:\"、TYPE_TAG = \"__ce_type__\" 及白名单内建/数据类线协议名）必须保持不可变，确保历史 v1 任务在包名或内部模块 重构后无需迁移即可直接读取。",
-          "title": "v1 存储线协议类型标识不可变"
+          "statement": "Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = \"sprint.engine\"、 SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = \"obj:v2:\"、TYPE_TAG = \"__sprint_type__\"） 并显式拒绝历史 v1 载荷。此后白名单内建/数据类/枚举的 Schema v2 线协议类型标识 必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。",
+          "title": "Schema v2 存储线协议类型标识不可变"
         },
         {
           "id": "INV-004",
@@ -2948,6 +3424,7 @@
         "tests/unit/test_evaluation_metrics.py::test_exhaustive_1728_three_sample_combinations_match_contributions_and_report",
         "tests/unit/test_evaluation_metrics.py::test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports",
         "tests/unit/test_evaluation_scoring.py::test_five_state_normalized_roundtrip_with_literal_invalid_label",
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program.py::test_controlled_adapter_normalizes_all_failure_modes_and_auxiliary_fields",
         "tests/unit/test_program.py::test_gepa_child_denominator_preserved_with_controlled_adapter",
         "tests/unit/test_program.py::test_strict_response_schema_does_not_expose_parser_defaults[confidence]",
@@ -2956,6 +3433,7 @@
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
         "tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once",
         "tests/unit/test_storage.py::test_commit_recovery_after_lost_confirmation[sqlite_file]",
@@ -2966,12 +3444,16 @@
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[VALID]",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[VALID]",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow"
       ]
     },
@@ -2983,7 +3465,8 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -3035,6 +3518,7 @@
       "module_id": "engine",
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
@@ -3042,6 +3526,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
@@ -3054,9 +3541,11 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
@@ -3065,8 +3554,11 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
@@ -3078,6 +3570,126 @@
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
+        "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
+        "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
+        "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
+      ]
+    },
+    "packages/engine/src/sprint/engine/workflows/baseline_reuse.py": {
+      "capabilities": [
+        "CAP-003",
+        "CAP-005",
+        "CAP-006",
+        "CAP-007",
+        "CAP-008",
+        "CAP-009",
+        "CAP-012",
+        "CAP-013"
+      ],
+      "exported_symbols": [],
+      "invariants": [
+        {
+          "id": "INV-001",
+          "severity": "critical",
+          "statement": "独立 test 分区严禁传入优化搜索、反思提案或验证采集合并；留出评价必须拒绝 曾在早期搜索中出现过的样本或分组；mode=\"run\" 在预留执行状态前必须拒绝缺失 test 分区的任务。",
+          "title": "独立测试集与搜索过程严格隔离及留出封存"
+        },
+        {
+          "id": "INV-004",
+          "severity": "critical",
+          "statement": "所有任务变更必须基于 CAS 修订号锁定，在提交前拒绝悬空引用或跨任务引用， 在 mark_interrupted 后拦截陈旧 worker，并在确认丢失时向上传播 CommitUnconfirmed， 不得静默更换 run_id 重跑或掩盖字节冲突。",
+          "title": "乐观修订并发控制与 CommitUnconfirmed 安全语义"
+        },
+        {
+          "id": "INV-005",
+          "severity": "critical",
+          "statement": "ExecutionControl 必须在宣告成功前裁决取消状态，在准备/提交成功后拦截迟到 取消，在封存搜索后取消时保留已确认部分结果，在采集合并暂存期间取消时不得发布 残缺明细；并发搜索中止时必须隔离在途请求，不得将迟到结果或异常污染已完成状态。",
+          "title": "取消判定与已提交结果严格一致（含并发中止隔离）"
+        },
+        {
+          "id": "INV-010",
+          "severity": "critical",
+          "statement": "导出的程序资产必须在全新的 Python 子进程中无闭包依赖地恢复出一致的候选状态， 在调用自定义工厂前先校验标准规范和可信工厂参数绑定，并支持仅凭 task_id 重开完整 任务生命周期。",
+          "title": "多进程程序恢复兼容性"
+        },
+        {
+          "id": "INV-011",
+          "severity": "high",
+          "statement": "业务调用方必须仅从公共入口 sprint.engine 导入（PEP 420 共享命名空间，含 py.typed 且无 sprint/__init__.py）。内部模块依赖必须遵守 [tool.importlinter] 契约（仅允许 GitHub Issue #11 追踪的存量循环依赖白名单），公共 API 快照由 Griffe 持续追踪。",
+          "title": "公共/私有 API 边界与内部分层约束"
+        },
+        {
+          "id": "INV-012",
+          "severity": "critical",
+          "statement": "在 search、run、evaluate 或 replay 工作流中对同一逻辑 run_id 进行重试或并发 竞争时，底层模型网关最多计费一次；同一 run_id 携带冲突参数必须被拒绝；网关 attempt 记账必须去重并检测冲突。",
+          "title": "run_id 幂等执行与并发竞争单次计费"
+        },
+        {
+          "id": "INV-013",
+          "severity": "high",
+          "statement": "按需采集的 GEPA 搜索验证预测必须严格限定于 validation 分区（含并发验证批次 中种子与子代预测的独立采集合并），诊断时必须显式传入 search:<run_id>:<candidate_id> 引用，仅绑定官方采纳的验证证据（排除 merge 探测），并在任何不一致时失败闭合。",
+          "title": "搜索验证预测证据严格限定于 validation 分区"
+        }
+      ],
+      "layer": "workflow",
+      "likec4_id": "sprint_engine.engine",
+      "module_id": "engine",
+      "primary_tests": [
+        "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
+        "packages/engine/tests/workflows/test_managed.py",
+        "packages/engine/tests/workflows/test_persisted.py"
+      ],
+      "verification_tests": [
+        "griffe:api-snapshot",
+        "import-linter",
+        "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
+        "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
+        "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
+        "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
+        "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[prediction]",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[BudgetExceededError]",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[None]",
+        "tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[RuntimeError]",
+        "tests/contracts/test_search_capture.py::test_parallel_validation_overlaps_and_captures_seed_and_child",
+        "tests/unit/test_evaluation_dataset.py::test_sink_failure_and_cancellation_prevent_completed_report",
+        "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
+        "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
+        "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
+        "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
+        "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
+        "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
+        "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
+        "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
+        "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
+        "tests/unit/test_storage.py::test_commit_recovery_after_lost_confirmation[sqlite_file]",
+        "tests/unit/test_storage.py::test_commit_recovery_detects_conflicting_bytes[sqlite_file]",
+        "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
+        "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
+        "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
+        "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
+        "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
+        "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
+        "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]",
+        "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[search]",
+        "tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search",
+        "tests/workflows/test_managed.py::test_idempotent_retry_and_lost_confirmation_never_trigger_second_model_call",
+        "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
+        "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
+        "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
@@ -3091,7 +3703,8 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -3143,6 +3756,7 @@
       "module_id": "engine",
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
@@ -3150,6 +3764,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
@@ -3162,9 +3779,11 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
@@ -3173,8 +3792,11 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
@@ -3186,6 +3808,7 @@
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
@@ -3199,7 +3822,8 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -3251,6 +3875,7 @@
       "module_id": "engine",
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
@@ -3258,6 +3883,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
@@ -3270,9 +3898,11 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
@@ -3281,8 +3911,11 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
@@ -3294,6 +3927,7 @@
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
@@ -3307,7 +3941,8 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -3359,6 +3994,7 @@
       "module_id": "engine",
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
@@ -3366,6 +4002,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
@@ -3378,9 +4017,11 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
@@ -3389,8 +4030,11 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
@@ -3402,6 +4046,7 @@
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
@@ -3415,7 +4060,8 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "exported_symbols": [],
       "invariants": [
@@ -3467,6 +4113,7 @@
       "module_id": "engine",
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
@@ -3474,6 +4121,9 @@
         "griffe:api-snapshot",
         "import-linter",
         "packaging-verify",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_gepa_search.py::test_search_basic_accepted_lineage_and_test_isolation",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
@@ -3486,9 +4136,11 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_runtime.py::test_fail_returns_exception_and_finish_adjudicates_cancel_before_success",
         "tests/unit/test_runtime.py::test_prepare_success_bars_controls_handles_redelivery_and_commit_failure",
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
@@ -3497,8 +4149,11 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage",
         "tests/workflows/test_acceptance.py::test_search_workflow_requests_lineage_and_no_leakage",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
@@ -3510,6 +4165,7 @@
         "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
         "tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation",
         "tests/workflows/test_managed.py::test_prepare_success_bars_cancel_during_commit_and_idempotent_committed",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection",
         "tests/workflows/test_persisted.py::test_cancel_during_capture_staging_does_not_publish_rows",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
@@ -3559,12 +4215,13 @@
       ],
       "enforcement_type": "both",
       "severity": "critical",
-      "statement": "已持久化的 v1 schema 线协议类型标识（_WIRE_PACKAGE = \"classification_engine\"、 SCHEMA_VERSION = 1、OBJECT_REF_PREFIX = \"obj:v1:\"、TYPE_TAG = \"__ce_type__\" 及白名单内建/数据类线协议名）必须保持不可变，确保历史 v1 任务在包名或内部模块 重构后无需迁移即可直接读取。",
-      "title": "v1 存储线协议类型标识不可变",
+      "statement": "Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = \"sprint.engine\"、 SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = \"obj:v2:\"、TYPE_TAG = \"__sprint_type__\"） 并显式拒绝历史 v1 载荷。此后白名单内建/数据类/枚举的 Schema v2 线协议类型标识 必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。",
+      "title": "Schema v2 存储线协议类型标识不可变",
       "verification_tests": [
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[VALID]",
-        "tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]",
-        "tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types"
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
+        "tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[VALID]",
+        "tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]"
       ]
     },
     "INV-004": {
@@ -3582,8 +4239,10 @@
         "tests/unit/test_storage.py::test_commit_unconfirmed_when_storage_stays_unreachable[sqlite_file]",
         "tests/unit/test_storage.py::test_raw_adapter_immutability_cas_and_task_isolation[sqlite_file]",
         "tests/unit/test_storage.py::test_repository_rejects_dangling_and_cross_task_refs_before_commit[sqlite_file]",
+        "tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]",
         "tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun",
-        "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing"
+        "tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing",
+        "tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection"
       ]
     },
     "INV-005": {
@@ -3665,7 +4324,8 @@
         "tests/unit/test_evaluation_dataset.py::test_program_evaluation_roundtrip_to_replay_and_engine_internal_evaluate",
         "tests/unit/test_evaluation_metrics.py::test_exhaustive_1728_three_sample_combinations_match_contributions_and_report",
         "tests/unit/test_evaluation_metrics.py::test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports",
-        "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests"
+        "tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests",
+        "tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity"
       ]
     },
     "INV-009": {
@@ -3701,6 +4361,7 @@
         "tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration",
         "tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory",
         "tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow"
       ]
     },
@@ -3735,6 +4396,8 @@
       "title": "run_id 幂等执行与并发竞争单次计费",
       "verification_tests": [
         "tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
+        "tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]",
         "tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]",
@@ -3753,6 +4416,9 @@
       "statement": "按需采集的 GEPA 搜索验证预测必须严格限定于 validation 分区（含并发验证批次 中种子与子代预测的独立采集合并），诊断时必须显式传入 search:<run_id>:<candidate_id> 引用，仅绑定官方采纳的验证证据（排除 merge 探测），并在任何不一致时失败闭合。",
       "title": "搜索验证预测证据严格限定于 validation 分区",
       "verification_tests": [
+        "tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget",
+        "tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance",
         "tests/contracts/test_search_capture.py::test_merge_probe_is_not_the_official_validation",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[metric]",
         "tests/contracts/test_search_capture.py::test_only_adopted_evidence_binds_and_inconsistencies_fail_closed[prediction]",
@@ -3760,6 +4426,7 @@
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[test]",
         "tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]",
         "tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]",
+        "tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1",
         "tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only"
       ]
     },
@@ -3778,6 +4445,7 @@
         "tests/unit/test_runtime.py::test_lazy_isolated_lm_preserves_dummy_script_spy_and_recording_without_mutation",
         "tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history",
         "tests/unit/test_runtime.py::test_predict_uses_isolated_per_thread_dspy_context",
+        "tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel",
         "tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe"
       ]
     },
@@ -3791,10 +4459,13 @@
       "statement": "资产与存储编解码器必须仅允许白名单内的基础类型、容器、DSPy 数据对象和领域数据类， 拒绝 pickle、重复 JSON 键、NaN/Inf 浮点数、未知字段、被篡改信封、凭据以及在线 dspy.Module 实例。",
       "title": "安全的纯 JSON 白名单序列化与持久化编解码",
       "verification_tests": [
+        "tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls",
         "tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials",
+        "tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance",
         "tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes",
         "tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected",
         "tests/unit/test_storage_codec.py::test_live_dspy_module_is_never_serialized",
+        "tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets",
         "tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity"
       ]
     }
@@ -3893,7 +4564,8 @@
         "CAP-007",
         "CAP-008",
         "CAP-009",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "invariant_ids": [
         "INV-001",
@@ -3911,7 +4583,9 @@
         "packages/engine/src/sprint/engine/__init__.py",
         "packages/engine/src/sprint/engine/_engine.py",
         "packages/engine/src/sprint/engine/_managed.py",
+        "packages/engine/src/sprint/engine/plans.py",
         "packages/engine/src/sprint/engine/workflows/__init__.py",
+        "packages/engine/src/sprint/engine/workflows/baseline_reuse.py",
         "packages/engine/src/sprint/engine/workflows/evaluation.py",
         "packages/engine/src/sprint/engine/workflows/optimization.py",
         "packages/engine/src/sprint/engine/workflows/samples.py",
@@ -3919,11 +4593,13 @@
       ],
       "primary_tests": [
         "packages/engine/tests/workflows/test_acceptance.py",
+        "packages/engine/tests/workflows/test_baseline_reuse.py",
         "packages/engine/tests/workflows/test_managed.py",
         "packages/engine/tests/workflows/test_persisted.py"
       ],
       "public_modules": [
-        "sprint.engine"
+        "sprint.engine",
+        "sprint.engine.plans"
       ]
     },
     "evaluation": {
@@ -3934,7 +4610,8 @@
       ],
       "capability_ids": [
         "CAP-004",
-        "CAP-011"
+        "CAP-011",
+        "CAP-013"
       ],
       "invariant_ids": [
         "INV-002",
@@ -3974,7 +4651,8 @@
         "CAP-006",
         "CAP-009",
         "CAP-010",
-        "CAP-012"
+        "CAP-012",
+        "CAP-013"
       ],
       "invariant_ids": [
         "INV-001",
@@ -4025,11 +4703,13 @@
       "likec4_id": "sprint_engine.runtime",
       "name": "执行运行时与网关",
       "paths": [
+        "packages/engine/src/sprint/engine/_lm15_gateway.py",
         "packages/engine/src/sprint/engine/_runtime.py",
         "packages/engine/src/sprint/engine/events.py",
         "packages/engine/src/sprint/engine/gateway.py"
       ],
       "primary_tests": [
+        "packages/engine/tests/unit/test_model_gateway.py",
         "packages/engine/tests/unit/test_runtime.py",
         "packages/engine/tests/unit/test_runtime_gateway.py"
       ],
@@ -4079,10 +4759,10 @@
   },
   "schema_version": 1,
   "summary": {
-    "capability_count": 12,
-    "file_count": 32,
+    "capability_count": 13,
+    "file_count": 35,
     "invariant_count": 15,
     "module_count": 7,
-    "top_level_export_count": 27
+    "top_level_export_count": 46
   }
 }

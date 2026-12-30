@@ -15,7 +15,7 @@ import dspy
 from dspy.utils import DummyLM
 from pydantic_core import PydanticUndefined
 
-from ._contracts import ClassificationTarget
+from ._contracts import ClassificationTarget, ModelProfile, Program
 from .program import (
     RESERVED_OUTPUT_STATUS_FIELD,
     ClassificationProgramBuilder,
@@ -30,18 +30,17 @@ from .program import (
 )
 from .results import SearchCandidate
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_MAX_ASSET_BYTES = 5 * 1024 * 1024
 
 _VALID_PROGRAM_KINDS = frozenset({"plain_predict", "standard_spec", "custom_factory"})
-_ALLOWED_ASSET_KEYS = frozenset(
+_ALLOWED_SPEC_KEYS = frozenset(
     {
-        "program_id",
+        "spec_id",
         "schema_version",
         "search_run_id",
         "candidate_id",
         "definition_id",
-        "profile_id",
         "contract",
         "predictors",
     }
@@ -104,7 +103,7 @@ class AssetCompatibilityError(AssetError):
 
 
 @dataclass(frozen=True)
-class ProgramDefinition:
+class SpecDefinition:
     """Immutable definition binding feature/label versions, targets, and builder or factory."""
 
     definition_id: str
@@ -126,7 +125,7 @@ class ProgramDefinition:
             raise AssetError("targets must contain only ClassificationTarget instances")
         target_names = [t.name for t in self.targets]
         if len(set(target_names)) != len(target_names):
-            raise AssetError(f"Duplicate target names in ProgramDefinition: {target_names}")
+            raise AssetError(f"Duplicate target names in SpecDefinition: {target_names}")
 
         if not isinstance(self.label_versions, Mapping):
             raise AssetError("label_versions must be a mapping")
@@ -142,13 +141,13 @@ class ProgramDefinition:
         object.__setattr__(self, "label_versions", cleaned_versions)
 
         if (self.spec is None) == (self.factory_id is None):
-            raise AssetError("Exactly one of spec or factory_id must be provided in ProgramDefinition")
+            raise AssetError("Exactly one of spec or factory_id must be provided in SpecDefinition")
 
         if self.spec is not None:
             if not isinstance(self.spec, ClassificationProgramSpec):
                 raise AssetError("spec must be a ClassificationProgramSpec")
             if self.spec.target not in self.targets:
-                raise AssetError("spec.target must match one of ProgramDefinition.targets")
+                raise AssetError("spec.target must match one of SpecDefinition.targets")
             if self.factory_kwargs:
                 raise AssetError("factory_kwargs cannot be set when spec is provided")
             object.__setattr__(self, "factory_kwargs", {})
@@ -170,8 +169,8 @@ class PredictorContract:
 
 
 @dataclass(frozen=True)
-class ProgramContract:
-    """Fixed structural contract of a classification program."""
+class SpecContract:
+    """Fixed structural contract of a classification specification."""
 
     feature_version: str | None
     label_versions: dict[str, str]
@@ -192,18 +191,79 @@ class PredictorAsset:
     demos: tuple[dict[str, Any], ...]
 
 
-@dataclass(frozen=True)
-class ProgramAsset:
-    """Serializable, self-contained candidate asset without pickle, code, or credentials."""
+def _contract_to_dict(contract: SpecContract) -> dict[str, Any]:
+    return {
+        "feature_version": contract.feature_version,
+        "label_versions": copy.deepcopy(dict(contract.label_versions)),
+        "targets": [
+            {
+                "name": t.name,
+                "labels": list(t.labels),
+                "gold_field": t.gold_field,
+                "prediction_field": t.prediction_field,
+            }
+            for t in contract.targets
+        ],
+        "predictors": [
+            {
+                "name": pc.name,
+                "kind": pc.kind,
+                "fields": copy.deepcopy(list(pc.fields)),
+                "config": copy.deepcopy(dict(pc.config)),
+            }
+            for pc in contract.predictors
+        ],
+        "program_kind": contract.program_kind,
+        "factory_id": contract.factory_id,
+        "factory_kwargs": copy.deepcopy(dict(contract.factory_kwargs)),
+        "spec_data": copy.deepcopy(contract.spec_data),
+    }
 
-    program_id: str
+
+@dataclass(frozen=True)
+class ClassificationSpec:
+    """Immutable pure-JSON rule asset (instructions, demos, and structural contract).
+
+    Orthogonal to ModelProfile: combine with a ModelProfile via ``bind_program``
+    to construct an executable ``Program``.
+    """
+
+    spec_id: str
     schema_version: int
     search_run_id: str | None
     candidate_id: str
     definition_id: str | None
-    profile_id: str | None
-    contract: ProgramContract
+    contract: SpecContract
     predictors: tuple[PredictorAsset, ...]
+
+    @property
+    def spec_digest(self) -> str:
+        """Deterministic SHA-256 digest of immutable rule and structural contract content.
+
+        Excludes identity/provenance fields (spec_id, search_run_id, candidate_id)
+        and sorts predictors by name so equivalent rule sets share the same digest.
+        """
+        payload = {
+            "schema_version": self.schema_version,
+            "definition_id": self.definition_id,
+            "contract": _contract_to_dict(self.contract),
+            "predictors": [
+                {
+                    "name": pa.name,
+                    "instructions": pa.instructions,
+                    "demos": copy.deepcopy(list(pa.demos)),
+                }
+                for pa in sorted(self.predictors, key=lambda item: item.name)
+            ],
+        }
+        canonical = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class ProgramFactoryRegistry:
@@ -599,26 +659,13 @@ def _verify_program_matches_contracts(
     return {name: pred for name, pred in named}
 
 
-def export_program(
+def _export_contract_and_predictors(
     program: dspy.Module,
     *,
-    program_id: str,
-    definition: ProgramDefinition | None = None,
-    profile: Any = None,
-    search_run_id: str | None = None,
+    definition: SpecDefinition | None = None,
     candidate_id: str = "0",
-) -> ProgramAsset:
-    """Export a dspy.Module into a safe, JSON-serializable ProgramAsset.
-
-    Supports:
-    - Plain dspy.Predict (including `dspy.Predict('review, synopsis -> label')`) with `definition=None`.
-    - Standard classifier built from `ProgramDefinition(spec=...)`.
-    - Custom dspy.Module with `ProgramDefinition(factory_id=...)`.
-
-    Never exports pickle, executable source code, bound LM, traces, train data, or credentials.
-    """
-    if not isinstance(program_id, str) or not program_id.strip():
-        raise AssetError("program_id must be a nonblank string")
+    search_run_id: str | None = None,
+) -> tuple[str | None, SpecContract, tuple[PredictorAsset, ...]]:
     if not isinstance(candidate_id, str) or not candidate_id.strip():
         raise AssetError("candidate_id must be a nonblank string")
     if search_run_id is not None and (not isinstance(search_run_id, str) or not search_run_id.strip()):
@@ -629,7 +676,6 @@ def export_program(
     except ProgramContractError as exc:
         raise AssetCompatibilityError(str(exc)) from exc
 
-    profile_id = _extract_profile_id(profile)
     named = list(program.named_predictors())
     predictor_contracts = tuple(_extract_predictor_contract(name, pred) for name, pred in named)
     predictor_assets = tuple(
@@ -646,10 +692,10 @@ def export_program(
         # custom dspy.Module subclasses require a definition with factory_id to preserve forward().
         if type(program) is not dspy.Predict:
             raise AssetCompatibilityError(
-                f"Custom module {type(program).__name__!r} requires a ProgramDefinition with factory_id "
+                f"Custom module {type(program).__name__!r} requires a SpecDefinition with factory_id "
                 f"for safe restoration"
             )
-        contract = ProgramContract(
+        contract = SpecContract(
             feature_version=None,
             label_versions={},
             targets=(),
@@ -661,13 +707,13 @@ def export_program(
         )
         definition_id = None
     else:
-        if not isinstance(definition, ProgramDefinition):
-            raise AssetError(f"definition must be a ProgramDefinition or None, got {type(definition).__name__}")
+        if not isinstance(definition, SpecDefinition):
+            raise AssetError(f"definition must be a SpecDefinition or None, got {type(definition).__name__}")
         definition_id = definition.definition_id
         if definition.spec is not None:
             if type(program) is not dspy.Predict:
                 raise AssetCompatibilityError(
-                    "ProgramDefinition with spec requires a standard dspy.Predict program"
+                    "SpecDefinition with spec requires a standard dspy.Predict program"
                 )
             ref_program = ClassificationProgramBuilder.build(
                 definition.spec, **predictor_contracts[0].config
@@ -677,7 +723,7 @@ def export_program(
                 raise AssetCompatibilityError(
                     "Program structure does not match definition.spec"
                 )
-            contract = ProgramContract(
+            contract = SpecContract(
                 feature_version=definition.feature_version,
                 label_versions=dict(definition.label_versions),
                 targets=definition.targets,
@@ -701,7 +747,7 @@ def export_program(
                     raise AssetCompatibilityError(
                         f"Program does not declare target prediction field {target.prediction_field!r}"
                     )
-            contract = ProgramContract(
+            contract = SpecContract(
                 feature_version=definition.feature_version,
                 label_versions=dict(definition.label_versions),
                 targets=definition.targets,
@@ -712,39 +758,90 @@ def export_program(
                 spec_data=None,
             )
 
-    return ProgramAsset(
-        program_id=program_id,
+    return definition_id, contract, predictor_assets
+
+
+def export_spec(
+    program: dspy.Module,
+    *,
+    spec_id: str,
+    definition: SpecDefinition | None = None,
+    search_run_id: str | None = None,
+    candidate_id: str = "0",
+) -> ClassificationSpec:
+    """Export a dspy.Module into a pure-JSON, model-independent ClassificationSpec.
+
+    Never exports ModelProfile, credentials, URLs, pickle, source code, bound LMs,
+    traces, or training rows.
+    """
+    if not isinstance(spec_id, str) or not spec_id.strip():
+        raise AssetError("spec_id must be a nonblank string")
+    definition_id, contract, predictor_assets = _export_contract_and_predictors(
+        program,
+        definition=definition,
+        candidate_id=candidate_id,
+        search_run_id=search_run_id,
+    )
+    return ClassificationSpec(
+        spec_id=spec_id,
         schema_version=SCHEMA_VERSION,
         search_run_id=search_run_id,
         candidate_id=candidate_id,
         definition_id=definition_id,
-        profile_id=profile_id,
         contract=contract,
         predictors=predictor_assets,
     )
 
 
-def export_candidate(
+def export_spec_candidate(
     candidate: SearchCandidate,
     *,
-    program_id: str | None = None,
+    spec_id: str | None = None,
     search_run_id: str | None = None,
-    definition: ProgramDefinition | None = None,
-    profile: Any = None,
-) -> ProgramAsset:
-    """Export a SearchCandidate's in-memory program to a ProgramAsset."""
+    definition: SpecDefinition | None = None,
+) -> ClassificationSpec:
+    """Export a SearchCandidate's in-memory program to a ClassificationSpec."""
     if not isinstance(candidate, SearchCandidate):
         raise AssetError(f"candidate must be a SearchCandidate, got {type(candidate).__name__}")
     if candidate.program is None:
         raise AssetError(f"SearchCandidate {candidate.candidate_id!r} has no in-memory program")
-    resolved_program_id = program_id or candidate.program_id or f"{search_run_id or 'candidate'}-{candidate.candidate_id}"
-    return export_program(
+    resolved_spec_id = (
+        spec_id
+        or candidate.program_id
+        or f"{search_run_id or 'candidate'}-{candidate.candidate_id}"
+    )
+    return export_spec(
         candidate.program,
-        program_id=resolved_program_id,
+        spec_id=resolved_spec_id,
         definition=definition,
-        profile=profile,
         search_run_id=search_run_id,
         candidate_id=candidate.candidate_id,
+    )
+
+
+def bind_program(
+    program_id: str,
+    spec: ClassificationSpec,
+    model_profile: ModelProfile,
+) -> Program:
+    """Bind an immutable ClassificationSpec and ModelProfile into an executable Program."""
+    if not isinstance(spec, ClassificationSpec):
+        raise AssetError(f"spec must be a ClassificationSpec, got {type(spec).__name__}")
+    if not isinstance(model_profile, ModelProfile):
+        raise AssetError(
+            f"model_profile must be a ModelProfile, got {type(model_profile).__name__}"
+        )
+    if type(spec.schema_version) is not int or spec.schema_version != SCHEMA_VERSION:
+        raise AssetCompatibilityError(
+            f"Unsupported ClassificationSpec schema_version={spec.schema_version!r} "
+            f"(expected {SCHEMA_VERSION})"
+        )
+    return Program(
+        program_id=program_id,
+        spec_id=spec.spec_id,
+        model_profile_id=model_profile.profile_id,
+        spec_digest=spec.spec_digest,
+        model_profile_digest=model_profile.model_fingerprint,
     )
 
 
@@ -770,33 +867,30 @@ def _lookup_factory(
     raise AssetError(f"factories must be a ProgramFactoryRegistry or mapping, got {type(factories).__name__}")
 
 
-def restore_program(
-    asset: ProgramAsset,
+def _restore_module_from_parts(
     *,
-    definition: ProgramDefinition | None = None,
+    schema_version: int,
+    definition_id: str | None,
+    contract: SpecContract,
+    predictors: tuple[PredictorAsset, ...],
+    label: str,
+    definition: SpecDefinition | None = None,
     factories: ProgramFactoryRegistry | Mapping[str, Callable[..., dspy.Module]] | None = None,
 ) -> dspy.Module:
-    """Reconstruct a fresh dspy.Module from a ProgramAsset with strict structural verification.
-
-    Checks schema version, definition compatibility, ordered predictor/field contracts,
-    and absence of bound LMs before loading instructions and demos strictly by predictor name.
-    """
-    if not isinstance(asset, ProgramAsset):
-        raise AssetError(f"asset must be a ProgramAsset, got {type(asset).__name__}")
-    if type(asset.schema_version) is not int or asset.schema_version != SCHEMA_VERSION:
+    if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
         raise AssetCompatibilityError(
-            f"Unsupported ProgramAsset schema_version={asset.schema_version!r} (expected {SCHEMA_VERSION})"
+            f"Unsupported {label} schema_version={schema_version!r} (expected {SCHEMA_VERSION})"
         )
-    if asset.contract.program_kind not in _VALID_PROGRAM_KINDS:
-        raise AssetCompatibilityError(f"Unsupported program_kind: {asset.contract.program_kind!r}")
+    if contract.program_kind not in _VALID_PROGRAM_KINDS:
+        raise AssetCompatibilityError(f"Unsupported program_kind: {contract.program_kind!r}")
 
     # Validate predictor asset completeness and uniqueness before constructing
-    contract_names = [pc.name for pc in asset.contract.predictors]
+    contract_names = [pc.name for pc in contract.predictors]
     if not contract_names or len(set(contract_names)) != len(contract_names):
         raise AssetCompatibilityError("Asset contract must have non-empty unique predictor names")
-    asset_pred_names = [pa.name for pa in asset.predictors]
+    asset_pred_names = [pa.name for pa in predictors]
     if len(set(asset_pred_names)) != len(asset_pred_names):
-        raise AssetCompatibilityError("Duplicate predictor names in ProgramAsset.predictors")
+        raise AssetCompatibilityError(f"Duplicate predictor names in {label}.predictors")
     if set(asset_pred_names) != set(contract_names):
         raise AssetCompatibilityError(
             f"Predictor parameter names {sorted(asset_pred_names)} do not match "
@@ -805,43 +899,43 @@ def restore_program(
 
     # Validate definition compatibility when explicitly supplied
     if definition is not None:
-        if not isinstance(definition, ProgramDefinition):
-            raise AssetError(f"definition must be a ProgramDefinition or None, got {type(definition).__name__}")
-        if asset.definition_id is not None and definition.definition_id != asset.definition_id:
+        if not isinstance(definition, SpecDefinition):
+            raise AssetError(f"definition must be a SpecDefinition or None, got {type(definition).__name__}")
+        if definition_id is not None and definition.definition_id != definition_id:
             raise AssetCompatibilityError(
-                f"definition_id mismatch: asset={asset.definition_id!r}, definition={definition.definition_id!r}"
+                f"definition_id mismatch: asset={definition_id!r}, definition={definition.definition_id!r}"
             )
         if (
-            asset.contract.feature_version is not None
-            and definition.feature_version != asset.contract.feature_version
+            contract.feature_version is not None
+            and definition.feature_version != contract.feature_version
         ):
             raise AssetCompatibilityError(
-                f"feature_version mismatch: asset={asset.contract.feature_version!r}, "
+                f"feature_version mismatch: asset={contract.feature_version!r}, "
                 f"definition={definition.feature_version!r}"
             )
-        if asset.contract.label_versions and dict(definition.label_versions) != dict(
-            asset.contract.label_versions
+        if contract.label_versions and dict(definition.label_versions) != dict(
+            contract.label_versions
         ):
             raise AssetCompatibilityError(
-                f"label_versions mismatch: asset={asset.contract.label_versions!r}, "
+                f"label_versions mismatch: asset={contract.label_versions!r}, "
                 f"definition={definition.label_versions!r}"
             )
-        if asset.contract.targets and definition.targets != asset.contract.targets:
+        if contract.targets and definition.targets != contract.targets:
             raise AssetCompatibilityError(
-                "Target definition mismatch between ProgramAsset and ProgramDefinition"
+                f"Target definition mismatch between {label} and SpecDefinition"
             )
 
     # Step 1: Build brand-new module instance
-    kind = asset.contract.program_kind
+    kind = contract.program_kind
     if kind == "plain_predict":
         if definition is not None:
             raise AssetCompatibilityError(
-                "Plain dspy.Predict asset does not match an explicit ProgramDefinition"
+                "Plain dspy.Predict asset does not match an explicit SpecDefinition"
             )
-        if len(asset.contract.predictors) != 1 or asset.contract.predictors[0].kind != "dspy.Predict":
+        if len(contract.predictors) != 1 or contract.predictors[0].kind != "dspy.Predict":
             raise AssetCompatibilityError("plain_predict asset must contain exactly one dspy.Predict")
-        pc = asset.contract.predictors[0]
-        pa = asset.predictors[0]
+        pc = contract.predictors[0]
+        pa = predictors[0]
         safe_config = validate_safe_config(pc.config, context="predictor.self.config")
         sig = _build_signature_from_contract(pc, instructions=pa.instructions)
         program: dspy.Module = dspy.Predict(sig, **safe_config)
@@ -849,28 +943,28 @@ def restore_program(
         if definition is not None:
             if definition.spec is None:
                 raise AssetCompatibilityError(
-                    "standard_spec asset cannot be restored with a factory-based ProgramDefinition"
+                    "standard_spec asset cannot be restored with a factory-based SpecDefinition"
                 )
-            spec = definition.spec
-        elif asset.contract.spec_data is not None:
-            spec = _deserialize_spec(asset.contract.spec_data)
+            spec_obj = definition.spec
+        elif contract.spec_data is not None:
+            spec_obj = _deserialize_spec(contract.spec_data)
         else:
             raise AssetCompatibilityError(
                 "standard_spec asset requires definition or embedded spec_data to restore"
             )
-        if len(asset.contract.predictors) != 1:
+        if len(contract.predictors) != 1:
             raise AssetCompatibilityError("standard_spec asset must contain exactly one predictor")
         safe_config = validate_safe_config(
-            asset.contract.predictors[0].config, context="predictor.self.config"
+            contract.predictors[0].config, context="predictor.self.config"
         )
-        program = ClassificationProgramBuilder.build(spec, **safe_config)
+        program = ClassificationProgramBuilder.build(spec_obj, **safe_config)
     else:  # custom_factory
-        factory_id = asset.contract.factory_id
-        factory_kwargs = dict(asset.contract.factory_kwargs)
+        factory_id = contract.factory_id
+        factory_kwargs = dict(contract.factory_kwargs)
         if definition is not None:
             if definition.factory_id is None:
                 raise AssetCompatibilityError(
-                    "custom_factory asset cannot be restored with a spec-based ProgramDefinition"
+                    "custom_factory asset cannot be restored with a spec-based SpecDefinition"
                 )
             if factory_id is not None and definition.factory_id != factory_id:
                 raise AssetCompatibilityError(
@@ -905,10 +999,10 @@ def restore_program(
                 f"Restored predictor {name!r} must not have an explicitly bound LM"
             )
 
-    predictors_by_name = _verify_program_matches_contracts(program, asset.contract.predictors)
+    predictors_by_name = _verify_program_matches_contracts(program, contract.predictors)
 
     # Step 3: Load instructions and validated demos strictly by predictor name
-    assets_by_name = {pa.name: pa for pa in asset.predictors}
+    assets_by_name = {pa.name: pa for pa in predictors}
     for name, pred in predictors_by_name.items():
         pa = assets_by_name[name]
         if not isinstance(pa.instructions, str):
@@ -946,7 +1040,7 @@ def restore_program(
         pred.load_state(fresh_state, allow_unsafe_lm_state=False)
 
     # Step 4: Post-load re-export verification
-    _verify_program_matches_contracts(program, asset.contract.predictors)
+    _verify_program_matches_contracts(program, contract.predictors)
     for name, pred in predictors_by_name.items():
         expected_pa = assets_by_name[name]
         actual_instructions = str(pred.signature.instructions or "")
@@ -961,58 +1055,51 @@ def restore_program(
     return program
 
 
-def asset_to_dict(asset: ProgramAsset) -> dict[str, Any]:
-    """Convert a ProgramAsset into a clean, deep-copied JSON-compatible dict."""
-    if not isinstance(asset, ProgramAsset):
-        raise AssetSerializationError(f"Expected ProgramAsset, got {type(asset).__name__}")
+def restore_spec(
+    spec: ClassificationSpec,
+    *,
+    definition: SpecDefinition | None = None,
+    factories: ProgramFactoryRegistry | Mapping[str, Callable[..., dspy.Module]] | None = None,
+) -> dspy.Module:
+    """Reconstruct a fresh dspy.Module from a ClassificationSpec with strict structural verification."""
+    if not isinstance(spec, ClassificationSpec):
+        raise AssetError(f"spec must be a ClassificationSpec, got {type(spec).__name__}")
+    return _restore_module_from_parts(
+        schema_version=spec.schema_version,
+        definition_id=spec.definition_id,
+        contract=spec.contract,
+        predictors=spec.predictors,
+        label="ClassificationSpec",
+        definition=definition,
+        factories=factories,
+    )
+
+
+def spec_to_dict(spec: ClassificationSpec) -> dict[str, Any]:
+    """Convert a ClassificationSpec into a clean, deep-copied JSON-compatible dict."""
+    if not isinstance(spec, ClassificationSpec):
+        raise AssetSerializationError(f"Expected ClassificationSpec, got {type(spec).__name__}")
     return {
-        "program_id": asset.program_id,
-        "schema_version": asset.schema_version,
-        "search_run_id": asset.search_run_id,
-        "candidate_id": asset.candidate_id,
-        "definition_id": asset.definition_id,
-        "profile_id": asset.profile_id,
-        "contract": {
-            "feature_version": asset.contract.feature_version,
-            "label_versions": copy.deepcopy(dict(asset.contract.label_versions)),
-            "targets": [
-                {
-                    "name": t.name,
-                    "labels": list(t.labels),
-                    "gold_field": t.gold_field,
-                    "prediction_field": t.prediction_field,
-                }
-                for t in asset.contract.targets
-            ],
-            "predictors": [
-                {
-                    "name": pc.name,
-                    "kind": pc.kind,
-                    "fields": copy.deepcopy(list(pc.fields)),
-                    "config": copy.deepcopy(dict(pc.config)),
-                }
-                for pc in asset.contract.predictors
-            ],
-            "program_kind": asset.contract.program_kind,
-            "factory_id": asset.contract.factory_id,
-            "factory_kwargs": copy.deepcopy(dict(asset.contract.factory_kwargs)),
-            "spec_data": copy.deepcopy(asset.contract.spec_data),
-        },
+        "spec_id": spec.spec_id,
+        "schema_version": spec.schema_version,
+        "search_run_id": spec.search_run_id,
+        "candidate_id": spec.candidate_id,
+        "definition_id": spec.definition_id,
+        "contract": _contract_to_dict(spec.contract),
         "predictors": [
             {
                 "name": pa.name,
                 "instructions": pa.instructions,
                 "demos": copy.deepcopy(list(pa.demos)),
             }
-            for pa in asset.predictors
+            for pa in spec.predictors
         ],
     }
 
 
-def serialize_asset(asset: ProgramAsset) -> str:
-    """Serialize a ProgramAsset to strict JSON (no NaN/Infinity, no pickle)."""
-    payload = asset_to_dict(asset)
-    return json.dumps(payload, allow_nan=False, ensure_ascii=False, sort_keys=True)
+def serialize_spec(spec: ClassificationSpec) -> str:
+    """Serialize a ClassificationSpec to strict JSON (no NaN/Infinity, no pickle)."""
+    return json.dumps(spec_to_dict(spec), allow_nan=False, ensure_ascii=False, sort_keys=True)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1063,12 +1150,9 @@ def _require_bool(value: Any, context: str) -> bool:
     return value
 
 
-def asset_from_dict(data: Mapping[str, Any]) -> ProgramAsset:
-    """Validate and construct a ProgramAsset from a decoded mapping with deep copies."""
-    if not isinstance(data, Mapping):
-        raise AssetSerializationError("Asset payload must be a JSON object")
-    _require_exact_keys(data, _ALLOWED_ASSET_KEYS, context="ProgramAsset")
-
+def _parse_contract_and_predictors(
+    data: Mapping[str, Any],
+) -> tuple[int, str | None, str, str | None, SpecContract, tuple[PredictorAsset, ...]]:
     schema_version = data["schema_version"]
     if type(schema_version) is not int:
         raise AssetSerializationError(
@@ -1079,11 +1163,9 @@ def asset_from_dict(data: Mapping[str, Any]) -> ProgramAsset:
             f"Unsupported schema_version={schema_version} (expected {SCHEMA_VERSION})"
         )
 
-    program_id = _require_str(data["program_id"], "program_id")
     search_run_id = _require_opt_str(data["search_run_id"], "search_run_id")
     candidate_id = _require_str(data["candidate_id"], "candidate_id")
     definition_id = _require_opt_str(data["definition_id"], "definition_id")
-    profile_id = _require_opt_str(data["profile_id"], "profile_id")
 
     raw_contract = data["contract"]
     if not isinstance(raw_contract, Mapping):
@@ -1218,7 +1300,7 @@ def asset_from_dict(data: Mapping[str, Any]) -> ProgramAsset:
     else:
         spec_data = None
 
-    contract = ProgramContract(
+    contract = SpecContract(
         feature_version=feature_version,
         label_versions=label_versions,
         targets=targets,
@@ -1255,24 +1337,10 @@ def asset_from_dict(data: Mapping[str, Any]) -> ProgramAsset:
             demos.append(cleaned_demo)
         predictors.append(PredictorAsset(name=pa_name, instructions=pa_inst, demos=tuple(demos)))
 
-    return ProgramAsset(
-        program_id=program_id,
-        schema_version=schema_version,
-        search_run_id=search_run_id,
-        candidate_id=candidate_id,
-        definition_id=definition_id,
-        profile_id=profile_id,
-        contract=contract,
-        predictors=tuple(predictors),
-    )
+    return schema_version, search_run_id, candidate_id, definition_id, contract, tuple(predictors)
 
 
-def deserialize_asset(
-    raw: str | bytes,
-    *,
-    max_bytes: int = DEFAULT_MAX_ASSET_BYTES,
-) -> ProgramAsset:
-    """Strictly deserialize a ProgramAsset from UTF-8 JSON (rejecting pickle, duplicates, NaN, oversized)."""
+def _load_json_strict(raw: str | bytes, *, max_bytes: int) -> Any:
     if isinstance(raw, bytes):
         if len(raw) > max_bytes:
             raise AssetSerializationError(f"Asset payload exceeds max_bytes={max_bytes}")
@@ -1292,7 +1360,7 @@ def deserialize_asset(
         raise AssetSerializationError(f"Asset input must be str or bytes, got {type(raw).__name__}")
 
     try:
-        decoded = json.loads(
+        return json.loads(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_finite_constant,
@@ -1302,7 +1370,34 @@ def deserialize_asset(
     except json.JSONDecodeError as exc:
         raise AssetSerializationError(f"Malformed JSON asset: {exc}") from exc
 
-    return asset_from_dict(decoded)
+
+def spec_from_dict(data: Mapping[str, Any]) -> ClassificationSpec:
+    """Validate and construct a ClassificationSpec from a decoded mapping with deep copies."""
+    if not isinstance(data, Mapping):
+        raise AssetSerializationError("ClassificationSpec payload must be a JSON object")
+    _require_exact_keys(data, _ALLOWED_SPEC_KEYS, context="ClassificationSpec")
+    spec_id = _require_str(data["spec_id"], "spec_id")
+    schema_version, search_run_id, candidate_id, definition_id, contract, predictors = (
+        _parse_contract_and_predictors(data)
+    )
+    return ClassificationSpec(
+        spec_id=spec_id,
+        schema_version=schema_version,
+        search_run_id=search_run_id,
+        candidate_id=candidate_id,
+        definition_id=definition_id,
+        contract=contract,
+        predictors=predictors,
+    )
+
+
+def deserialize_spec(
+    raw: str | bytes,
+    *,
+    max_bytes: int = DEFAULT_MAX_ASSET_BYTES,
+) -> ClassificationSpec:
+    """Strictly deserialize a ClassificationSpec from UTF-8 JSON."""
+    return spec_from_dict(_load_json_strict(raw, max_bytes=max_bytes))
 
 
 def _normalize_rendered_call(messages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1363,28 +1458,20 @@ def build_verification_cases(
     return tuple(built)
 
 
-def verify_program(
+def _verify_module_against_parts(
     program: dspy.Module,
     *,
-    asset: ProgramAsset,
-    profile: Any = None,
+    contract: SpecContract,
+    predictors: tuple[PredictorAsset, ...],
+    report_profile_id: str | None = None,
     cases: Sequence[VerificationCase] = (),
     adapter: dspy.Adapter | None = None,
 ) -> VerificationReport:
-    """Verify restored program structure, parameters, profile, and optional rendering fixtures offline."""
     if not isinstance(program, dspy.Module):
         raise AssetCompatibilityError(f"program must be a dspy.Module, got {type(program).__name__}")
-    if not isinstance(asset, ProgramAsset):
-        raise AssetError(f"asset must be a ProgramAsset, got {type(asset).__name__}")
 
-    profile_id = _extract_profile_id(profile)
-    if profile_id is not None and asset.profile_id is not None and profile_id != asset.profile_id:
-        raise AssetCompatibilityError(
-            f"Execution profile mismatch: expected {asset.profile_id!r}, got {profile_id!r}"
-        )
-
-    predictors_by_name = _verify_program_matches_contracts(program, asset.contract.predictors)
-    assets_by_name = {pa.name: pa for pa in asset.predictors}
+    predictors_by_name = _verify_program_matches_contracts(program, contract.predictors)
+    assets_by_name = {pa.name: pa for pa in predictors}
     for name, pred in predictors_by_name.items():
         if pred.lm is not None:
             raise AssetCompatibilityError(f"Predictor {name!r} must not have an explicitly bound LM")
@@ -1400,14 +1487,18 @@ def verify_program(
             structure_verified=True,
             rendering_verified=False,
             cases_checked=0,
-            profile_id=profile_id or asset.profile_id,
+            profile_id=report_profile_id,
         )
 
     active_adapter = adapter or dspy.JSONAdapter()
     for case in cases:
-        if case.profile_id is not None and profile_id is not None and case.profile_id != profile_id:
+        if (
+            case.profile_id is not None
+            and report_profile_id is not None
+            and case.profile_id != report_profile_id
+        ):
             raise AssetCompatibilityError(
-                f"Fixture case {case.case_id!r} profile {case.profile_id!r} does not match {profile_id!r}"
+                f"Fixture case {case.case_id!r} profile {case.profile_id!r} does not match {report_profile_id!r}"
             )
         lm = DummyLM([dict(r) for r in case.scripted_responses])
         with dspy.context(lm=lm, adapter=active_adapter, disable_history=False):
@@ -1433,7 +1524,27 @@ def verify_program(
         structure_verified=True,
         rendering_verified=True,
         cases_checked=len(cases),
-        profile_id=profile_id or asset.profile_id,
+        profile_id=report_profile_id,
+    )
+
+
+def verify_spec(
+    program: dspy.Module,
+    *,
+    spec: ClassificationSpec,
+    cases: Sequence[VerificationCase] = (),
+    adapter: dspy.Adapter | None = None,
+) -> VerificationReport:
+    """Verify restored program structure, instructions, demos, and optional rendering fixtures offline."""
+    if not isinstance(spec, ClassificationSpec):
+        raise AssetError(f"spec must be a ClassificationSpec, got {type(spec).__name__}")
+    return _verify_module_against_parts(
+        program,
+        contract=spec.contract,
+        predictors=spec.predictors,
+        report_profile_id=None,
+        cases=cases,
+        adapter=adapter,
     )
 
 
@@ -1443,21 +1554,22 @@ __all__ = [
     "AssetCompatibilityError",
     "AssetError",
     "AssetSerializationError",
+    "ClassificationSpec",
     "PredictorAsset",
     "PredictorContract",
-    "ProgramAsset",
-    "ProgramContract",
-    "ProgramDefinition",
     "ProgramFactoryRegistry",
+    "SpecContract",
+    "SpecDefinition",
     "VerificationCase",
     "VerificationReport",
-    "asset_from_dict",
-    "asset_to_dict",
+    "bind_program",
     "build_verification_cases",
-    "deserialize_asset",
-    "export_candidate",
-    "export_program",
-    "restore_program",
-    "serialize_asset",
-    "verify_program",
+    "deserialize_spec",
+    "export_spec",
+    "export_spec_candidate",
+    "restore_spec",
+    "serialize_spec",
+    "spec_from_dict",
+    "spec_to_dict",
+    "verify_spec",
 ]

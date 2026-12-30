@@ -266,12 +266,16 @@ class GEPACallbackAdapter:
         val_sample_ids: tuple[str, ...],
         error_tracker: ExecutionErrorTracker,
         predictor_signatures: Mapping[str, Any],
+        metric_calls_offset: int = 0,
     ) -> None:
+        if type(metric_calls_offset) is not int or metric_calls_offset < 0:
+            raise ValueError("metric_calls_offset must be a non-negative integer")
         self._context = context
         self._train_sample_ids = train_sample_ids
         self._val_sample_ids = val_sample_ids
         self._errors = error_tracker
         self._predictor_signatures = dict(predictor_signatures)
+        self._metric_calls_offset = metric_calls_offset
 
         self._current: _IterationBuffer | None = None
         self.iterations: list[SearchIterationRecord] = []
@@ -450,7 +454,7 @@ class GEPACallbackAdapter:
         buf.parent_ids = [str(p) for p in event.get("parent_ids", ()) if p is not None]
 
     def on_budget_updated(self, event: Mapping[str, Any]) -> None:
-        used = int(event["metric_calls_used"])
+        used = max(0, int(event["metric_calls_used"]) - self._metric_calls_offset)
         self.metric_calls = used
         self._emit_safe(
             "budget_updated",
@@ -579,7 +583,9 @@ class GEPACallbackAdapter:
     def on_optimization_end(self, event: Mapping[str, Any]) -> None:
         # Do not emit SEARCH_STOPPED here; search() validates and seals results first.
         if "total_metric_calls" in event and event["total_metric_calls"] is not None:
-            self.metric_calls = int(event["total_metric_calls"])
+            self.metric_calls = max(
+                0, int(event["total_metric_calls"]) - self._metric_calls_offset
+            )
 
 
 class GEPAStopAdapter:
@@ -592,13 +598,17 @@ class GEPAStopAdapter:
         error_tracker: ExecutionErrorTracker,
         stop_condition: SearchStopCondition | None = None,
         start_monotonic: float | None = None,
+        metric_calls_offset: int = 0,
     ) -> None:
+        if type(metric_calls_offset) is not int or metric_calls_offset < 0:
+            raise ValueError("metric_calls_offset must be a non-negative integer")
         self._context = context
         self._errors = error_tracker
         self._stop_condition = stop_condition
         self._start_monotonic = (
             start_monotonic if start_monotonic is not None else time.monotonic()
         )
+        self._metric_calls_offset = metric_calls_offset
         self.stop_reason: str | None = None
         self.checks: int = 0
 
@@ -635,7 +645,9 @@ class GEPAStopAdapter:
             iteration = max(0, int(raw_iter) + 1)
             snapshot = SearchSnapshot(
                 iteration=iteration,
-                metric_calls=int(getattr(state, "total_num_evals", 0)),
+                metric_calls=max(
+                    0, int(getattr(state, "total_num_evals", 0)) - self._metric_calls_offset
+                ),
                 candidate_count=len(getattr(state, "program_candidates", ())),
                 elapsed_seconds=max(0.0, time.monotonic() - self._start_monotonic),
                 usage=usage,

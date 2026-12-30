@@ -1,6 +1,6 @@
 """Store full search validation separately from independently evaluated predictions."""
 
-from .._contracts import Dataset
+from .._contracts import Dataset, Program
 from .._persistence import Repository
 from ..evidence import SearchEvidence
 from ..results import OptimizationResult, PredictionRecord, SearchResult
@@ -92,5 +92,24 @@ def search_evidence(
         if run_id not in searches:
             searches[run_id] = _sealed_search(repo, run_id, version)
         records = load_validation(repo, searches[run_id], cid)
-        sources.append(SearchEvidence(run_id, cid, version, records, ref))
+        candidate = next(c for c in searches[run_id].candidates if c.candidate_id == cid)
+        prog_id = candidate.program_id
+        model_digest: str | None = None
+        if prog_id is not None:
+            prog_ref = repo.root.get("programs", {}).get(prog_id)
+            if prog_ref is not None:
+                prog_obj = repo.get(prog_ref)
+                if isinstance(prog_obj, Program):
+                    model_digest = prog_obj.model_profile_digest
+        sources.append(
+            SearchEvidence(
+                run_id,
+                cid,
+                version,
+                records,
+                ref,
+                program_id=prog_id,
+                model_profile_digest=model_digest,
+            )
+        )
     return tuple(sources)

@@ -8,7 +8,7 @@ from typing import Any
 
 import dspy
 
-from sprint.engine._contracts import Dataset
+from sprint.engine._contracts import Dataset, GEPAConfig, ModelProfile, Program
 from sprint.engine._persistence import (
     Codec,
     decode_object_envelope,
@@ -49,14 +49,16 @@ __all__ = [
     "SerializationError",
     "StorageCorruptionError",
     "StorageError",
+    "Task",
     "TaskDatasets",
     "TaskDiagnostics",
+    "TaskModels",
     "TaskNotFoundError",
     "TaskPrograms",
     "TaskResults",
     "TaskRuns",
     "TaskSamples",
-    "TaskView",
+    "TaskSpecs",
     "load_task",
     "resolve_commit",
 ]
@@ -485,9 +487,9 @@ class ResultView:
 
 
 class TaskDatasets:
-    """Lazy version-pinned access to registered dataset snapshots."""
+    """Lazy version-pinned access to registered dataset snapshots and dataset actions."""
 
-    def __init__(self, view: TaskView) -> None:
+    def __init__(self, view: Task) -> None:
         self._view = view
 
     def list(
@@ -569,6 +571,56 @@ class TaskDatasets:
         )
         return Page(items=items, next_cursor=next_cursor, total_count=total)
 
+    def validate(
+        self,
+        *,
+        dataset_version: str | None = None,
+        require_test: bool = False,
+    ) -> Any:
+        """Validate a dataset snapshot without loading or calling any model."""
+        return self._view._require_engine()._validate_task_dataset(
+            self._view.task_id,
+            dataset_version=dataset_version,
+            require_test=require_test,
+            revision=self._view.revision,
+        )
+
+    def apply_reviews(
+        self,
+        decisions: Sequence[Any],
+        *,
+        sample_set_ref: str | None = None,
+        new_version: str | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        """Build a read-only ``DatasetMutationPlan`` to apply human review decisions."""
+        return self._view._require_engine()._plan_apply_reviews(
+            self._view,
+            decisions=decisions,
+            sample_set_ref=sample_set_ref,
+            new_version=new_version,
+            commit_id=commit_id,
+        )
+
+    def add_samples(
+        self,
+        examples: Sequence[dspy.Example],
+        *,
+        split: str = "train",
+        new_version: str | None = None,
+        label_versions: Mapping[str, str] | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        """Build a read-only ``DatasetMutationPlan`` to append development samples."""
+        return self._view._require_engine()._plan_add_samples(
+            self._view,
+            examples=examples,
+            split=split,
+            new_version=new_version,
+            label_versions=label_versions,
+            commit_id=commit_id,
+        )
+
     def _load_dataset(self, version: str, ref: str) -> Dataset:
         obj = self._view._read_reachable("datasets", version, ref)
         if not isinstance(obj, Dataset):
@@ -582,11 +634,133 @@ class TaskDatasets:
         return obj
 
 
-class TaskPrograms:
-    """Lazy version-pinned access to persisted program assets."""
+class TaskSpecs:
+    """Lazy version-pinned access to persisted ``ClassificationSpec`` rule assets."""
 
-    def __init__(self, view: TaskView) -> None:
+    def __init__(self, view: Task) -> None:
         self._view = view
+
+    def list(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> Page[Any]:
+        specs_map = self._view._root.get("specs", {})
+        entries = tuple(specs_map.items())
+        page_entries, next_cursor, total = paginate_items(
+            entries,
+            task_id=self._view.task_id,
+            revision=self._view.revision,
+            scope="specs.list",
+            params={},
+            cursor=cursor,
+            limit=limit,
+        )
+        items = tuple(self._load_spec(spec_id, ref) for spec_id, ref in page_entries)
+        return Page(items=items, next_cursor=next_cursor, total_count=total)
+
+    def get(self, spec_id: str) -> Any:
+        _require_nonblank("spec_id", spec_id)
+        ref = self._view._root.get("specs", {}).get(spec_id)
+        if ref is None:
+            raise ObjectNotFoundError(
+                self._view.task_id,
+                f"specs:{spec_id}",
+                f"ClassificationSpec {spec_id!r} not found in task {self._view.task_id!r} "
+                f"at revision {self._view.revision}",
+            )
+        return self._load_spec(spec_id, ref)
+
+    def _load_spec(self, spec_id: str, ref: str) -> Any:
+        obj = self._view._read_reachable("specs", spec_id, ref)
+        if isinstance(obj, dspy.Module):
+            raise StorageCorruptionError("Stored ClassificationSpec cannot be a live dspy.Module")
+        sid = getattr(obj, "spec_id", None)
+        if sid is not None and sid != spec_id:
+            raise StorageCorruptionError(
+                f"ClassificationSpec {spec_id!r} has mismatched spec_id={sid!r}"
+            )
+        return obj
+
+
+class TaskModels:
+    """Lazy version-pinned access to ``ModelProfile`` snapshots referenced by this task."""
+
+    def __init__(self, view: Task) -> None:
+        self._view = view
+
+    def list(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> Page[ModelProfile]:
+        models_map = self._view._root.get("models", {})
+        entries = tuple(models_map.items())
+        page_entries, next_cursor, total = paginate_items(
+            entries,
+            task_id=self._view.task_id,
+            revision=self._view.revision,
+            scope="models.list",
+            params={},
+            cursor=cursor,
+            limit=limit,
+        )
+        items = tuple(self._load_model(profile_id, ref) for profile_id, ref in page_entries)
+        return Page(items=items, next_cursor=next_cursor, total_count=total)
+
+    def get(self, profile_id: str) -> ModelProfile:
+        _require_nonblank("profile_id", profile_id)
+        ref = self._view._root.get("models", {}).get(profile_id)
+        if ref is None:
+            raise ObjectNotFoundError(
+                self._view.task_id,
+                f"models:{profile_id}",
+                f"ModelProfile {profile_id!r} not found in task {self._view.task_id!r} "
+                f"at revision {self._view.revision}",
+            )
+        return self._load_model(profile_id, ref)
+
+    def _load_model(self, profile_id: str, ref: str) -> ModelProfile:
+        obj = self._view._read_reachable("models", profile_id, ref)
+        if not isinstance(obj, ModelProfile):
+            raise StorageCorruptionError(
+                f"ModelProfile entry {profile_id!r} decoded to {type(obj).__name__}"
+            )
+        if obj.profile_id != profile_id:
+            raise StorageCorruptionError(
+                f"ModelProfile entry {profile_id!r} has mismatched profile_id={obj.profile_id!r}"
+            )
+        return obj
+
+
+class TaskPrograms:
+    """Lazy version-pinned access to executable ``Program`` bindings."""
+
+    def __init__(self, view: Task) -> None:
+        self._view = view
+
+    def create(
+        self,
+        spec_id: str,
+        model_profile_id: str,
+        *,
+        program_id: str | None = None,
+        expected_revision: int | None = None,
+        commit_id: str | None = None,
+    ) -> Program:
+        """Bind a persisted ``ClassificationSpec`` and ``ModelProfile`` into a new ``Program``."""
+        return self._view._require_engine()._create_program_binding(
+            self._view,
+            spec_id=spec_id,
+            model_profile_id=model_profile_id,
+            program_id=program_id,
+            expected_revision=(
+                self._view.revision if expected_revision is None else expected_revision
+            ),
+            commit_id=commit_id,
+        )
 
     def list(
         self,
@@ -636,7 +810,7 @@ class TaskPrograms:
 class TaskRuns:
     """Lazy version-pinned access to execution history (newest first)."""
 
-    def __init__(self, view: TaskView) -> None:
+    def __init__(self, view: Task) -> None:
         self._view = view
 
     def list(
@@ -713,7 +887,7 @@ class TaskRuns:
 class TaskResults:
     """Lazy version-pinned access to committed successful run results."""
 
-    def __init__(self, view: TaskView) -> None:
+    def __init__(self, view: Task) -> None:
         self._view = view
 
     def list(
@@ -790,7 +964,7 @@ def _normalize_tag_filter(name: str, tags: Iterable[str]) -> tuple[str, ...]:
 class TaskSamples:
     """Lazy version-pinned access to published sample sets and tag-filtered queries."""
 
-    def __init__(self, view: TaskView) -> None:
+    def __init__(self, view: Task) -> None:
         self._view = view
 
     def list(
@@ -953,7 +1127,7 @@ class TaskSamples:
 class TaskDiagnostics:
     """Lazy version-pinned access to diagnostic reports."""
 
-    def __init__(self, view: TaskView) -> None:
+    def __init__(self, view: Task) -> None:
         self._view = view
 
     def list(
@@ -991,15 +1165,20 @@ class TaskDiagnostics:
         return self._view._read_reachable("diagnostics", ref, obj_ref)
 
 
-class TaskView:
-    """Immutable, lazy, version-pinned read view of a committed task.
+class Task:
+    """Immutable, lazy, revision-pinned handle for a committed task.
 
-    Opening a ``TaskView`` reads only the single root catalog for the pinned
+    Opening a ``Task`` reads only the single root catalog for the pinned
     ``revision`` (zero object reads). Sub-views (:attr:`datasets`,
-    :attr:`programs`, :attr:`runs`, :attr:`results`, :attr:`samples`,
-    :attr:`diagnostics`) and :attr:`definition` read objects strictly on demand,
-    re-checking reachability against the pinned catalog and invoking
-    ``storage.read_object`` on every read so adapter authorization stays current.
+    :attr:`specs`, :attr:`models`, :attr:`programs`, :attr:`runs`,
+    :attr:`results`, :attr:`samples`, :attr:`diagnostics`) and
+    :attr:`definition` read objects strictly on demand, re-checking reachability
+    against the pinned catalog and invoking ``storage.read_object`` on every
+    read so adapter authorization stays current.
+
+    Execution methods (:meth:`evaluate`, :meth:`optimize`, :meth:`replay`,
+    :meth:`compare`, :meth:`diagnose`) return read-only ``Plan`` objects whose
+    synchronous ``.execute(control=...)`` validates CAS ``expected_revision``.
     """
 
     def __init__(
@@ -1010,13 +1189,17 @@ class TaskView:
         revision: int,
         root: Mapping[str, Any],
         codec: Codec | None = None,
+        engine: Any | None = None,
     ) -> None:
         self._storage = storage
         self._task_id = task_id
         self._revision = revision
         self._root = freeze_root(root)
         self._codec = codec or Codec()
+        self._engine = engine
         self._datasets = TaskDatasets(self)
+        self._specs = TaskSpecs(self)
+        self._models = TaskModels(self)
         self._programs = TaskPrograms(self)
         self._runs = TaskRuns(self)
         self._results = TaskResults(self)
@@ -1031,7 +1214,8 @@ class TaskView:
         *,
         revision: int | None = None,
         extra_types: Iterable[type] = (),
-    ) -> TaskView:
+        engine: Any | None = None,
+    ) -> Task:
         """Load a committed task at ``revision`` (or latest committed revision if ``None``)."""
         _require_nonblank("task_id", task_id)
         if revision is not None and (type(revision) is not int or revision < 1):
@@ -1053,6 +1237,24 @@ class TaskView:
             revision=actual_rev,
             root=parsed,
             codec=Codec(extra_types=extra_types),
+            engine=engine,
+        )
+
+    def _require_engine(self) -> Any:
+        if self._engine is None:
+            raise ValueError(
+                "Task handle is read-only (no SprintEngine attached); open via engine.tasks.get()"
+            )
+        return self._engine
+
+    def _bind_engine(self, engine: Any) -> Task:
+        return Task(
+            storage=self._storage,
+            task_id=self._task_id,
+            revision=self._revision,
+            root=self._root,
+            codec=self._codec,
+            engine=engine,
         )
 
     @property
@@ -1081,6 +1283,14 @@ class TaskView:
         return self._datasets
 
     @property
+    def specs(self) -> TaskSpecs:
+        return self._specs
+
+    @property
+    def models(self) -> TaskModels:
+        return self._models
+
+    @property
     def programs(self) -> TaskPrograms:
         return self._programs
 
@@ -1100,6 +1310,131 @@ class TaskView:
     def diagnostics(self) -> TaskDiagnostics:
         return self._diagnostics
 
+    def refresh(self) -> Task:
+        """Reload the latest committed revision of this task while preserving engine binding."""
+        return Task.load(self._storage, self._task_id, engine=self._engine)
+
+    def resolve_commit(self, commit_id: str) -> int | None:
+        """Query storage for an unconfirmed ``commit_id`` on this task."""
+        return resolve_commit(self._storage, self._task_id, commit_id)
+
+    def mark_interrupted(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int | None = None,
+        authorized_by: str | None = None,
+        lease_revoked: bool = False,
+        reason: str | None = None,
+        commit_id: str | None = None,
+    ) -> Task:
+        """Mark a lost active run as INTERRUPTED and release the task lock."""
+        target_rev = self._revision if expected_revision is None else expected_revision
+        return self._require_engine().mark_interrupted(
+            self._task_id,
+            run_id,
+            expected_revision=target_rev,
+            authorized_by=authorized_by,
+            lease_revoked=lease_revoked,
+            reason=reason,
+            commit_id=commit_id,
+        )
+
+    def evaluate(
+        self,
+        program_id: str,
+        *,
+        split: str,
+        dataset_version: str | None = None,
+        family_id: str | None = None,
+    ) -> Any:
+        """Build a read-only ``EvaluationPlan`` pinned to this task's revision."""
+        return self._require_engine()._plan_evaluate(
+            self,
+            program_id=program_id,
+            split=split,
+            dataset_version=dataset_version,
+            family_id=family_id,
+        )
+
+    def optimize(
+        self,
+        program_id: str | None = None,
+        *,
+        mode: str = "search",
+        optimizer: GEPAConfig | None = None,
+        reflection_profile: str | ModelProfile | None = None,
+        baseline_evaluation: str | None = "auto",
+        sample_plan: Any = None,
+        stop_condition: Any = None,
+    ) -> Any:
+        """Build a read-only ``OptimizationPlan`` pinned to this task's revision."""
+        return self._require_engine()._plan_optimize(
+            self,
+            program_id=program_id,
+            mode=mode,
+            optimizer=optimizer,
+            reflection_profile=reflection_profile,
+            baseline_evaluation=baseline_evaluation,
+            sample_plan=sample_plan,
+            stop_condition=stop_condition,
+        )
+
+    def replay(
+        self,
+        predictions: Iterable[Any],
+        *,
+        split: str,
+        dataset_version: str | None = None,
+        candidate_ref: tuple[str, str] | None = None,
+        family_id: str | None = None,
+        model_profile: str | ModelProfile | None = None,
+    ) -> Any:
+        """Build a read-only ``ReplayPlan`` pinned to this task's revision."""
+        return self._require_engine()._plan_replay(
+            self,
+            predictions=predictions,
+            split=split,
+            dataset_version=dataset_version,
+            candidate_ref=candidate_ref,
+            family_id=family_id,
+            model_profile=model_profile,
+        )
+
+    def compare(
+        self,
+        report_refs: Sequence[str | tuple[str, str]],
+        *,
+        baseline_ref: str | tuple[str, str] | None = None,
+        comparison_ref: str | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        """Build a read-only ``ComparisonPlan`` pinned to this task's revision."""
+        return self._require_engine()._plan_compare(
+            self,
+            report_refs=report_refs,
+            baseline_ref=baseline_ref,
+            comparison_ref=comparison_ref,
+            commit_id=commit_id,
+        )
+
+    def diagnose(
+        self,
+        plan: Any,
+        *,
+        dataset_version: str | None = None,
+        ref: str | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        """Build a read-only ``DiagnosticPlan`` pinned to this task's revision."""
+        return self._require_engine()._plan_diagnose(
+            self,
+            plan=plan,
+            dataset_version=dataset_version,
+            ref=ref,
+            commit_id=commit_id,
+        )
+
     def _read_reachable(self, section: str, entry_key: str, ref: str) -> Any:
         section_map = self._root.get(section)
         if section_map is None or section_map.get(entry_key) != ref:
@@ -1112,7 +1447,7 @@ class TaskView:
         )
 
     def __repr__(self) -> str:
-        return f"TaskView(task_id={self._task_id!r}, revision={self._revision})"
+        return f"Task(task_id={self._task_id!r}, revision={self._revision})"
 
 
 def load_task(
@@ -1121,6 +1456,6 @@ def load_task(
     *,
     revision: int | None = None,
     extra_types: Iterable[type] = (),
-) -> TaskView:
-    """Open a read-only version-pinned :class:`TaskView` without requiring any LLM client."""
-    return TaskView.load(storage, task_id, revision=revision, extra_types=extra_types)
+) -> Task:
+    """Open a lazy revision-pinned :class:`Task` handle without requiring gateway credentials."""
+    return Task.load(storage, task_id, revision=revision, extra_types=extra_types)

@@ -1,4 +1,4 @@
-"""Managed persisted task workflows mixed into OptimizationEngine."""
+"""Managed persisted task state, CAS/idempotency helpers, and diagnostics alignment."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 import dspy
 
@@ -20,6 +20,8 @@ from ._contracts import (
     Dataset,
     EvaluationPolicy,
     GEPAConfig,
+    ModelProfile,
+    Program,
 )
 from ._evaluation import SampleEvaluator
 from ._persistence import (
@@ -31,12 +33,12 @@ from ._persistence import (
 from ._persistence import resolve_commit as _resolve_commit
 from .assets import (
     AssetCompatibilityError,
-    ProgramAsset,
-    ProgramDefinition,
-    _extract_profile_id,
-    export_program,
-    restore_program,
-    verify_program,
+    ClassificationSpec,
+    SpecDefinition,
+    bind_program,
+    export_spec,
+    restore_spec,
+    verify_spec,
 )
 from .data import (
     ContrastGroup,
@@ -44,7 +46,7 @@ from .data import (
     DatasetValidationError,
     validate_dataset,
 )
-from .diagnostics import DiagnosticReport, EvidenceSource
+from .diagnostics import EvidenceSource
 from .feedback import (
     AnnotationFeedback,
     ClassificationFeedback,
@@ -56,14 +58,12 @@ from .feedback import (
 from .metrics import EvaluationComparison, EvaluationReport
 from .results import (
     OptimizationResult,
-    PredictionInput,
     PredictionRecord,
     RuntimeStatistics,
     SearchCandidate,
     SearchResult,
 )
 from .sample_sets import (
-    ReviewDecision,
     SampleSetPlan,
     TrustStatus,
     _clone_example,
@@ -77,7 +77,7 @@ from .storage import (
     TaskNotFoundError,
     TaskStorage,
 )
-from .tasks import RunRecord, TaskView
+from .tasks import RunRecord, Task
 from .tasks import load_task as _load_task
 from .workflows import validation
 
@@ -143,7 +143,11 @@ class _RunMetadata:
     dataset_version: str
     split: str | None = None
     program_id: str | None = None
-    profile_id: str | None = None
+    spec_id: str | None = None
+    model_profile_id: str | None = None
+    model_profile_digest: str | None = None
+    baseline_evaluation_ref: str | None = None
+    records_digest: str | None = None
     seen_sample_ids: frozenset[str] = frozenset()
 
 
@@ -169,12 +173,13 @@ class ComparisonSummary:
     baseline: tuple[str, str]
     report_refs: tuple[tuple[str, str], ...]
     comparisons: Mapping[tuple[str, str], EvaluationComparison]
-    profile_id: str | None = None
+    model_profile_id: str | None = None
+    model_profile_digest: str | None = None
 
 
 @dataclass(frozen=True)
 class TaskDefinition:
-    """Persisted, serializable task definition stored in the task root catalog."""
+    """Persisted, serializable Schema v2 task definition stored in the task root catalog."""
 
     task_id: str
     targets: tuple[ClassificationTarget, ...]
@@ -182,10 +187,9 @@ class TaskDefinition:
     seed_program_id: str
     evaluation: EvaluationPolicy
     optimizer: GEPAConfig
-    program_definition: ProgramDefinition | None = None
-    profile_id: str | None = None
+    spec_definition: SpecDefinition | None = None
     contrast_library: ContrastLibrary | None = None
-    schema_version: int = 1
+    schema_version: int = 2
 
     def __post_init__(self) -> None:
         _require_nonblank("task_id", self.task_id)
@@ -197,12 +201,10 @@ class TaskDefinition:
             raise TypeError("TaskDefinition.evaluation must be an EvaluationPolicy")
         if not isinstance(self.optimizer, GEPAConfig):
             raise TypeError("TaskDefinition.optimizer must be a GEPAConfig")
-        if self.program_definition is not None and not isinstance(
-            self.program_definition, ProgramDefinition
+        if self.spec_definition is not None and not isinstance(
+            self.spec_definition, SpecDefinition
         ):
-            raise TypeError("TaskDefinition.program_definition must be ProgramDefinition or None")
-        if self.profile_id is not None:
-            _require_nonblank("profile_id", self.profile_id)
+            raise TypeError("TaskDefinition.spec_definition must be SpecDefinition or None")
         if self.contrast_library is not None and not isinstance(
             self.contrast_library, ContrastLibrary
         ):
@@ -211,24 +213,24 @@ class TaskDefinition:
     @property
     def definition_id(self) -> str | None:
         return (
-            self.program_definition.definition_id
-            if self.program_definition is not None
+            self.spec_definition.definition_id
+            if self.spec_definition is not None
             else None
         )
 
     @property
     def feature_version(self) -> str | None:
         return (
-            self.program_definition.feature_version
-            if self.program_definition is not None
+            self.spec_definition.feature_version
+            if self.spec_definition is not None
             else None
         )
 
     @property
     def label_versions(self) -> Mapping[str, str]:
-        if self.program_definition is None:
+        if self.spec_definition is None:
             return {}
-        return dict(self.program_definition.label_versions)
+        return dict(self.spec_definition.label_versions)
 
     @property
     def seed(self) -> int:
@@ -334,7 +336,6 @@ def _encode_evaluation_policy(policy: EvaluationPolicy) -> EvaluationPolicy:
         feedback=_encode_feedback(policy.feedback),
         additional_metrics=tuple(policy.additional_metrics),
     )
-    # Fail fast during create_task if any scorer/aggregator/objective/metric is unserializable.
     Codec().encode(encoded)
     return encoded
 
@@ -585,29 +586,54 @@ def _extract_report_from_run(
 
 
 class ManagedTasks(ABC):
-    """Mixin supplying persisted task lifecycle, run CAS/idempotency, and diagnostics APIs.
+    """Mixin supplying persisted task state, CAS/idempotency, and diagnostics helpers.
 
-    Inherited by ``OptimizationEngine``. Defines no ``__init__``; expects the host
-    class to expose ``storage``, ``factories``, ``task_lm``, ``reflection_lm``,
+    Inherited by ``SprintEngine``. Expects ``storage``, ``gateway``, ``factories``,
     ``runtime``, ``_context``, ``_execute``, and ``_evaluate``.
     """
 
     storage: TaskStorage | None
+    gateway: Any
     factories: Any
-    task_lm: Any
-    reflection_lm: Any
     runtime: Any
 
     @abstractmethod
-    def _context(self, control=None, *, replay=False, mode="evaluate"): ...
+    def _context(
+        self,
+        control: Any = None,
+        *,
+        replay: bool = False,
+        mode: str = "evaluate",
+        task_profile: ModelProfile | None = None,
+        reflection_profile: ModelProfile | None = None,
+    ) -> Any: ...
 
     @abstractmethod
-    def _execute(self, task, context, *, mode, stop_condition=None, sample_sets=None,
-                 seal_search=None, seal_report=None): ...
+    def _execute(
+        self,
+        task: ClassificationTask,
+        context: Any,
+        *,
+        mode: str,
+        stop_condition: Any = None,
+        sample_sets: Any = None,
+        seal_search: Any = None,
+        seal_report: Any = None,
+        precomputed_seed_validation: Sequence[PredictionRecord] | None = None,
+    ) -> Any: ...
 
     @abstractmethod
-    def _evaluate(self, targets, evaluation, dataset, context, *, program=None,
-                  predictions=None, candidate_ref=None): ...
+    def _evaluate(
+        self,
+        targets: Any,
+        evaluation: Any,
+        dataset: Any,
+        context: Any,
+        *,
+        program: Any = None,
+        predictions: Any = None,
+        candidate_ref: Any = None,
+    ) -> Any: ...
 
     def _require_storage(self) -> TaskStorage:
         storage = getattr(self, "storage", None)
@@ -635,8 +661,6 @@ class ManagedTasks(ABC):
             if latest_repo.revision != expected_revision:
                 if commit_id is None:
                     raise RevisionConflictError(task_id, expected_revision, latest_repo.revision)
-                # Load exact historical revision so an idempotent commit_id retry reconstructs
-                # identical bytes; non-matching retries fail CAS in repo.commit().
                 repo = Repository(storage, task_id, revision=expected_revision)
                 locked_rev = expected_revision
             else:
@@ -673,6 +697,48 @@ class ManagedTasks(ABC):
             )
         return defn
 
+    def _load_program_bundle(
+        self,
+        repo: Repository,
+        program_id: str,
+    ) -> tuple[Program, ClassificationSpec, ModelProfile]:
+        """Load and digest-verify ``(Program, ClassificationSpec, ModelProfile)``."""
+        _require_nonblank("program_id", program_id)
+        prog_ref = repo.root.get("programs", {}).get(program_id)
+        if prog_ref is None:
+            raise ObjectNotFoundError(repo.task_id, f"programs:{program_id}")
+        prog = repo.get(prog_ref)
+        if not isinstance(prog, Program):
+            raise StorageCorruptionError(
+                f"Program {program_id!r} decoded to {type(prog).__name__}, expected Program"
+            )
+        spec_ref = repo.root.get("specs", {}).get(prog.spec_id)
+        if spec_ref is None:
+            raise ObjectNotFoundError(repo.task_id, f"specs:{prog.spec_id}")
+        spec = repo.get(spec_ref)
+        if not isinstance(spec, ClassificationSpec):
+            raise StorageCorruptionError(
+                f"ClassificationSpec {prog.spec_id!r} decoded to {type(spec).__name__}"
+            )
+        if spec.spec_digest != prog.spec_digest:
+            raise StorageCorruptionError(
+                f"Program {program_id!r} spec_digest mismatch for spec {prog.spec_id!r}"
+            )
+        model_ref = repo.root.get("models", {}).get(prog.model_profile_id)
+        if model_ref is None:
+            raise ObjectNotFoundError(repo.task_id, f"models:{prog.model_profile_id}")
+        profile = repo.get(model_ref)
+        if not isinstance(profile, ModelProfile):
+            raise StorageCorruptionError(
+                f"ModelProfile {prog.model_profile_id!r} decoded to {type(profile).__name__}"
+            )
+        if profile.model_fingerprint != prog.model_profile_digest:
+            raise StorageCorruptionError(
+                f"Program {program_id!r} model_profile_digest mismatch for profile "
+                f"{prog.model_profile_id!r}"
+            )
+        return prog, spec, profile
+
     def _snapshot(self, repo: Repository, version: str | None) -> tuple[TaskDefinition, Dataset]:
         """Use the matching historical contrast library, not the current train snapshot."""
         definition = self._load_definition(repo)
@@ -681,7 +747,6 @@ class ManagedTasks(ABC):
         if ref is None:
             raise ObjectNotFoundError(repo.task_id, f"datasets:{version}")
         if version != definition.current_dataset_version:
-            # Find the first revision containing this version in the append-only catalog.
             storage = self._require_storage()
             revisions = range(1, repo.revision + 1)
             index = bisect_left(
@@ -695,23 +760,15 @@ class ManagedTasks(ABC):
 
     def _restore_and_verify(
         self,
-        asset: ProgramAsset,
+        spec: ClassificationSpec,
         task_def: TaskDefinition,
-        *,
-        profile: Any = None,
     ) -> dspy.Module:
-        effective_profile = profile if profile is not None else task_def.profile_id
-        program = restore_program(
-            asset,
-            definition=task_def.program_definition,
+        program = restore_spec(
+            spec,
+            definition=task_def.spec_definition,
             factories=getattr(self, "factories", None),
         )
-        verify_program(
-            program,
-            asset=asset,
-            profile=effective_profile,
-            adapter=getattr(self, "task_adapter", None),
-        )
+        verify_spec(program, spec=spec)
         return program
 
     def _hydrate_search_result(
@@ -719,18 +776,13 @@ class ManagedTasks(ABC):
         repo: Repository,
         task_def: TaskDefinition,
         search_res: SearchResult,
-        *,
-        profile: Any = None,
     ) -> SearchResult:
         live_cands: list[SearchCandidate] = []
         for cand in search_res.candidates:
             program = cand.program
             if program is None and cand.program_id is not None:
-                prog_ref = repo.root["programs"].get(cand.program_id)
-                if prog_ref is None:
-                    raise ObjectNotFoundError(repo.task_id, f"programs:{cand.program_id}")
-                asset = repo.get(prog_ref)
-                program = self._restore_and_verify(asset, task_def, profile=profile)
+                _, spec, _ = self._load_program_bundle(repo, cand.program_id)
+                program = self._restore_and_verify(spec, task_def)
             live_cands.append(dataclasses.replace(cand, program=program))
         if search_res.validation_dataset_version is not None:
             search_res = dataclasses.replace(search_res, validation_records={
@@ -783,13 +835,19 @@ class ManagedTasks(ABC):
                     records=records,
                     seen_sample_ids=seen_ids,
                     source_ref=canonical_ref,
+                    program_id=meta.program_id if meta is not None else None,
+                    model_profile_digest=meta.model_profile_digest if meta is not None else None,
                 )
             )
         return tuple(sources)
 
     @staticmethod
-    def _check_holdout(repo: Repository, definition: TaskDefinition, dataset: Dataset,
-                       search_run_id: str | None) -> None:
+    def _check_holdout(
+        repo: Repository,
+        definition: TaskDefinition,
+        dataset: Dataset,
+        search_run_id: str | None,
+    ) -> None:
         """Recheck the test rows against the actual search snapshot, not just today's train."""
         source = dataset
         if search_run_id is not None and search_run_id in repo.root["runs"]:
@@ -797,23 +855,23 @@ class ManagedTasks(ABC):
             if run.mode not in ("run", "search") or run.dataset_version not in repo.root["datasets"]:
                 raise ValueError("candidate_ref does not identify a search snapshot")
             source = repo.get(repo.root["datasets"][run.dataset_version])
-        # Imported predictions may have no locally registered search. In that
-        # case only local split isolation is verifiable, not external training history.
         validate_dataset(
             dataclasses.replace(source, test=dataset.test),
-            definition.targets, require_test=True, feature_version=definition.feature_version,
+            definition.targets,
+            require_test=True,
+            feature_version=definition.feature_version,
         )
 
     def _compute_seen_sample_ids(
         self,
         repo: Repository,
-        program_asset: ProgramAsset,
+        spec: ClassificationSpec,
         dataset: Dataset,
         split: str,
     ) -> frozenset[str]:
-        if split != "train" or program_asset.search_run_id is None:
+        if split != "train" or spec.search_run_id is None:
             return frozenset()
-        search_run_ref = repo.root["runs"].get(program_asset.search_run_id)
+        search_run_ref = repo.root["runs"].get(spec.search_run_id)
         if search_run_ref is None:
             return frozenset()
         search_run = repo.get(search_run_ref)
@@ -838,7 +896,7 @@ class ManagedTasks(ABC):
     def _check_or_fail(self, context: Any) -> None:
         try:
             context.check()
-        except Exception as exc:  # noqa: BLE001 - runtime check raises engine-defined control errors
+        except Exception as exc:  # noqa: BLE001
             self._fail_and_raise(context, exc)
 
     def _prepare_success(self, context: Any, *, committed: bool = False) -> None:
@@ -929,52 +987,50 @@ class ManagedTasks(ABC):
             ),
             phase=str(getattr(wrapped_exc, "phase", last_phase)),
         )
-        # Reset to last committed revision so uncommitted mutations (results/programs/records)
-        # staged before the failure are never published into the terminal failure root.
         clean_repo = Repository(storage, task_id, revision=cur_rev)
         clean_repo.root["runs"][run_id] = clean_repo.put(failed_run)
         clean_repo.root["active"] = None
         try:
             clean_repo.commit(cur_rev, commit_id=f"fail:{run_id}", run_id=run_id)
         except RevisionConflictError:
-            # Another authority (e.g. scheduler mark_interrupted) already fenced this worker out.
             return
 
-    # ------------------------------------------------------------------
-    # Public persisted APIs
-    # ------------------------------------------------------------------
-
-    def create_task(
+    def _create_task_record(
         self,
         task_id: str,
         task: ClassificationTask,
         *,
-        definition: ProgramDefinition | None = None,
-        profile: Any = None,
+        model_profile: ModelProfile,
+        definition: SpecDefinition | None = None,
+        spec_id: str = "spec-seed",
+        program_id: str = "prog-seed",
         commit_id: str | None = None,
-    ) -> TaskView:
-        """Create and persist a new task at revision 1 with seed program and initial dataset."""
+    ) -> Task:
+        """Persist a new Schema v2 task with separated ClassificationSpec, ModelProfile, and Program."""
         storage = self._require_storage()
         _require_nonblank("task_id", task_id)
+        _require_nonblank("spec_id", spec_id)
+        _require_nonblank("program_id", program_id)
         if not isinstance(task, ClassificationTask):
             raise TypeError(f"task must be a ClassificationTask, got {type(task).__name__}")
         if not isinstance(task.optimizer, GEPAConfig):
             raise TypeError(
                 f"task.optimizer must be a GEPAConfig, got {type(task.optimizer).__name__}"
             )
+        if not isinstance(model_profile, ModelProfile):
+            raise TypeError(
+                f"model_profile must be a ModelProfile, got {type(model_profile).__name__}"
+            )
         if definition is not None:
-            if not isinstance(definition, ProgramDefinition):
+            if not isinstance(definition, SpecDefinition):
                 raise TypeError(
-                    f"definition must be a ProgramDefinition or None, got {type(definition).__name__}"
+                    f"definition must be a SpecDefinition or None, got {type(definition).__name__}"
                 )
             if definition.targets != tuple(task.targets):
                 raise AssetCompatibilityError(
-                    "ProgramDefinition.targets must exactly match ClassificationTask.targets"
+                    "SpecDefinition.targets must exactly match ClassificationTask.targets"
                 )
 
-        profile_id = _extract_profile_id(profile)
-
-        # Validate scoring/objectives/aggregator and ensure evaluation policy is serializable.
         SampleEvaluator(task.targets, task.evaluation)
         persisted_evaluation = _encode_evaluation_policy(task.evaluation)
 
@@ -992,15 +1048,14 @@ class ManagedTasks(ABC):
             )
         )
 
-        seed_program_id = "prog-seed"
-        seed_asset = export_program(
+        seed_spec = export_spec(
             task.program,
-            program_id=seed_program_id,
+            spec_id=spec_id,
             definition=definition,
-            profile=profile,
             search_run_id=None,
             candidate_id="0",
         )
+        seed_program = bind_program(program_id, seed_spec, model_profile)
 
         input_specs = (
             definition.spec.inputs
@@ -1022,21 +1077,20 @@ class ManagedTasks(ABC):
             task_id=task_id,
             targets=tuple(task.targets),
             current_dataset_version=dataset_version,
-            seed_program_id=seed_program_id,
+            seed_program_id=program_id,
             evaluation=persisted_evaluation,
             optimizer=task.optimizer,
-            program_definition=definition,
-            profile_id=profile_id,
+            spec_definition=definition,
             contrast_library=task.contrast_library,
         )
 
         repo = Repository(storage, task_id)
-        # Always construct a fresh rev-1 root so expected_revision=0 CAS checks duplicates
-        # and supports idempotent retries when the caller supplies the same commit_id.
         repo.root = empty_root()
         repo.root["definition"] = repo.put(task_def)
         repo.root["datasets"][dataset_version] = repo.put(dataset)
-        repo.root["programs"][seed_program_id] = repo.put(seed_asset)
+        repo.root["specs"][spec_id] = repo.put(seed_spec)
+        repo.root["models"][model_profile.profile_id] = repo.put(model_profile)
+        repo.root["programs"][program_id] = repo.put(seed_program)
 
         effective_commit_id = (
             _require_nonblank("commit_id", commit_id)
@@ -1044,17 +1098,7 @@ class ManagedTasks(ABC):
             else f"create-{uuid.uuid4().hex}"
         )
         repo.commit(0, commit_id=effective_commit_id)
-        return repo.view()
-
-    def load_task(
-        self,
-        task_id: str,
-        *,
-        revision: int | None = None,
-    ) -> TaskView:
-        """Open a lazy, read-only, version-pinned TaskView without requiring any LM."""
-        storage = self._require_storage()
-        return _load_task(storage, task_id, revision=revision)
+        return repo.view()._bind_engine(self)
 
     def resolve_commit(
         self,
@@ -1064,185 +1108,6 @@ class ManagedTasks(ABC):
         """Query storage for an unconfirmed ``commit_id`` and return its committed revision or None."""
         storage = self._require_storage()
         return _resolve_commit(storage, task_id, commit_id)
-
-    def optimize(
-        self,
-        task_id: str,
-        *,
-        mode: Literal["search", "run"] = "search",
-        baseline_program_id: str | None = None,
-        expected_revision: int | None = None,
-        stop_condition: Any = None,
-        sample_plan: SampleSetPlan | None = None,
-        control: Any = None,
-        optimizer: GEPAConfig | None = None,
-        profile: Any = None,
-    ) -> SearchResult | OptimizationResult:
-        """Run persisted GEPA search (``mode='search'``) or full search+test (``mode='run'``)."""
-        from .workflows.optimization import optimize
-
-        return optimize(
-            self,
-            task_id,
-            mode=mode,
-            baseline_program_id=baseline_program_id,
-            expected_revision=expected_revision,
-            stop_condition=stop_condition,
-            sample_plan=sample_plan,
-            control=control,
-            optimizer=optimizer,
-            profile=profile,
-        )
-
-    def evaluate_program(
-        self,
-        task_id: str,
-        *,
-        program_id: str,
-        split: str,
-        dataset_version: str | None = None,
-        expected_revision: int | None = None,
-        family_id: str | None = None,
-        profile: Any = None,
-        control: Any = None,
-    ) -> EvaluationReport:
-        """Restore a persisted program asset, evaluate it on a dataset split, and commit history."""
-        from .workflows.evaluation import evaluate_program
-
-        return evaluate_program(
-            self,
-            task_id,
-            program_id=program_id,
-            split=split,
-            dataset_version=dataset_version,
-            expected_revision=expected_revision,
-            family_id=family_id,
-            profile=profile,
-            control=control,
-        )
-
-    def replay_predictions(
-        self,
-        task_id: str,
-        *,
-        predictions: Iterable[PredictionInput],
-        split: str,
-        dataset_version: str | None = None,
-        candidate_ref: tuple[str, str] | None = None,
-        expected_revision: int | None = None,
-        family_id: str | None = None,
-        profile: Any = None,
-        control: Any = None,
-    ) -> EvaluationReport:
-        """Offline-replay and score pre-existing predictions without requiring any LM."""
-        from .workflows.evaluation import replay_predictions
-
-        return replay_predictions(
-            self,
-            task_id,
-            predictions=predictions,
-            split=split,
-            dataset_version=dataset_version,
-            candidate_ref=candidate_ref,
-            expected_revision=expected_revision,
-            family_id=family_id,
-            profile=profile,
-            control=control,
-        )
-
-    def compare_results(
-        self,
-        task_id: str,
-        *,
-        report_refs: Sequence[str | tuple[str, str]],
-        baseline_ref: str | tuple[str, str] | None = None,
-        expected_revision: int | None = None,
-        comparison_ref: str | None = None,
-        commit_id: str | None = None,
-    ) -> ComparisonSummary:
-        """Align and compare persisted evaluation reports across runs and commit a summary."""
-        from .workflows.evaluation import compare_results
-
-        return compare_results(
-            self,
-            task_id,
-            report_refs=report_refs,
-            baseline_ref=baseline_ref,
-            expected_revision=expected_revision,
-            comparison_ref=comparison_ref,
-            commit_id=commit_id,
-        )
-
-    def diagnose(
-        self,
-        task_id: str,
-        *,
-        plan: SampleSetPlan,
-        dataset_version: str | None = None,
-        expected_revision: int | None = None,
-        ref: str | None = None,
-        commit_id: str | None = None,
-    ) -> DiagnosticReport:
-        """Run offline diagnostics over persisted development reports and publish sample sets."""
-        from .workflows.samples import diagnose
-
-        return diagnose(
-            self,
-            task_id,
-            plan=plan,
-            dataset_version=dataset_version,
-            expected_revision=expected_revision,
-            ref=ref,
-            commit_id=commit_id,
-        )
-
-    def apply_reviews(
-        self,
-        task_id: str,
-        *,
-        sample_set_ref: str | None = None,
-        decisions: Sequence[ReviewDecision],
-        expected_revision: int | None = None,
-        new_version: str | None = None,
-        commit_id: str | None = None,
-    ) -> TaskView:
-        """Apply human review decisions, isolate pending rows/groups, and commit a new snapshot."""
-        from .workflows.samples import apply_reviews
-
-        return apply_reviews(
-            self,
-            task_id,
-            sample_set_ref=sample_set_ref,
-            decisions=decisions,
-            expected_revision=expected_revision,
-            new_version=new_version,
-            commit_id=commit_id,
-        )
-
-    def add_samples(
-        self,
-        task_id: str,
-        *,
-        examples: Sequence[dspy.Example],
-        split: str = "train",
-        expected_revision: int | None = None,
-        new_version: str | None = None,
-        label_versions: Mapping[str, str] | None = None,
-        commit_id: str | None = None,
-    ) -> TaskView:
-        """Append new development samples, validate isolation & label versions, and commit a new snapshot."""
-        from .workflows.samples import add_samples
-
-        return add_samples(
-            self,
-            task_id,
-            examples=examples,
-            split=split,
-            expected_revision=expected_revision,
-            new_version=new_version,
-            label_versions=label_versions,
-            commit_id=commit_id,
-        )
 
     def mark_interrupted(
         self,
@@ -1254,13 +1119,8 @@ class ManagedTasks(ABC):
         lease_revoked: bool = False,
         reason: str | None = None,
         commit_id: str | None = None,
-    ) -> TaskView:
-        """Mark a lost active run as INTERRUPTED and release the task lock.
-
-        Requires explicit application authorization proving the stale worker's
-        lease expired and write permission was revoked (``lease_revoked=True``
-        and a nonblank ``authorized_by`` authority identifier).
-        """
+    ) -> Task:
+        """Mark a lost active run as INTERRUPTED and release the task lock."""
         storage = self._require_storage()
         _require_nonblank("task_id", task_id)
         _require_nonblank("run_id", run_id)
@@ -1277,9 +1137,6 @@ class ManagedTasks(ABC):
         latest_repo = Repository(storage, task_id)
         if latest_repo.revision == 0:
             raise TaskNotFoundError(task_id)
-
-        # Load the exact state at expected_revision so idempotent commit_id retries can
-        # reconstruct identical bytes, while stale callers without matching commit_id fail CAS.
         if latest_repo.revision < expected_revision:
             raise RevisionConflictError(task_id, expected_revision, latest_repo.revision)
         if latest_repo.revision != expected_revision and commit_id is None:
@@ -1325,4 +1182,8 @@ class ManagedTasks(ABC):
             else f"interrupt-{uuid.uuid4().hex}"
         )
         repo.commit(expected_revision, commit_id=effective_commit_id, run_id=run_id)
-        return repo.view()
+        return repo.view()._bind_engine(self)
+
+    def _load_task_handle(self, task_id: str, *, revision: int | None = None) -> Task:
+        storage = self._require_storage()
+        return _load_task(storage, task_id, revision=revision)._bind_engine(self)

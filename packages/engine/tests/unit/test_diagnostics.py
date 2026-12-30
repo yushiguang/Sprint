@@ -692,3 +692,62 @@ def test_empty_result_and_manual_vs_machine_tags() -> None:
     assert len(report.sample_sets.members) == 1
     assert report.sample_sets.members[0].tags == frozenset({"HARD"})
     assert report.sample_sets.members[0].trust == TrustStatus.TRUSTED
+
+
+def test_evidence_source_provenance_alignment() -> None:
+    dataset = EvaluationDataset(
+        examples=(_ex("s1", label="A"),),
+        split="development",
+        version="v1",
+    )
+    rec = _rec("c1", "s1", {"completeness": "A"}, {"completeness": "A"})
+    rep1 = _report("r1", "c1", [rec], split="development")
+    rep2 = _report("r2", "c1", [rec], split="development")
+
+    with pytest.raises(ValueError, match="program_id"):
+        EvidenceSource(rep1, "f1", program_id="   ")
+    with pytest.raises(ValueError, match="model_profile_digest"):
+        EvidenceSource(rep1, "f1", model_profile_digest="")
+
+    s1 = EvidenceSource(rep1, "f1", program_id="prog-1", model_profile_digest="digest-1")
+    s2 = EvidenceSource(rep2, "f2", program_id="prog-2", model_profile_digest="digest-2")
+
+    # Without expected provenance, multi-family diagnostics accepts distinct programs.
+    mixed = diagnose_dataset(
+        dataset,
+        (TARGET,),
+        DiagnosticPolicy("p1"),
+        sources=(s1, s2),
+        reference=("r1", "c1"),
+    )
+    assert mixed.dataset_version == "v1"
+
+    # With expected provenance, matching source succeeds and mismatch/missing fails closed.
+    matched = diagnose_dataset(
+        dataset,
+        (TARGET,),
+        DiagnosticPolicy("p1"),
+        sources=(s1,),
+        expected_program_id="prog-1",
+        expected_model_profile_digest="digest-1",
+    )
+    assert matched.source_refs == ("r1:c1",)
+
+    with pytest.raises(ValueError, match="program_id"):
+        diagnose_dataset(
+            dataset,
+            (TARGET,),
+            DiagnosticPolicy("p1"),
+            sources=(s1, s2),
+            reference=("r1", "c1"),
+            expected_program_id="prog-1",
+        )
+    with pytest.raises(ValueError, match="model_profile_digest"):
+        diagnose_dataset(
+            dataset,
+            (TARGET,),
+            DiagnosticPolicy("p1"),
+            sources=(EvidenceSource(rep1, "f1", program_id="prog-1"),),
+            expected_program_id="prog-1",
+            expected_model_profile_digest="digest-1",
+        )

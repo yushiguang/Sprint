@@ -31,6 +31,8 @@ class SearchEvidence:
     dataset_version: str
     records: tuple[PredictionRecord, ...]
     source_ref: str
+    program_id: str | None = None
+    model_profile_digest: str | None = None
 
     # Search candidates lack independent family provenance, even across runs.
     family_id: ClassVar[str] = "search"
@@ -40,6 +42,10 @@ class SearchEvidence:
         if _parse_search_ref(self.source_ref) != (self.run_id, self.candidate_id):
             raise ValueError("search source_ref does not match run_id and candidate_id")
         _require_nonblank(self.dataset_version, "dataset_version")
+        if self.program_id is not None:
+            _require_nonblank(self.program_id, "program_id")
+        if self.model_profile_digest is not None:
+            _require_nonblank(self.model_profile_digest, "model_profile_digest")
 
 
 @dataclass(frozen=True)
@@ -219,10 +225,18 @@ def align_sources(
     examples_by_id: Mapping[str, dspy.Example],
     targets: Sequence[ClassificationTarget],
     sources: Sequence[EvidenceSource | SearchEvidence],
+    *,
+    expected_program_id: str | None = None,
+    expected_model_profile_digest: str | None = None,
 ) -> tuple[_AlignedSource, ...]:
     aligned: list[_AlignedSource] = []
     seen_report_keys: set[tuple[str, str]] = set()
     expected_count = len(examples_by_id)
+
+    if expected_program_id is not None:
+        _require_nonblank(expected_program_id, "expected_program_id")
+    if expected_model_profile_digest is not None:
+        _require_nonblank(expected_model_profile_digest, "expected_model_profile_digest")
 
     if dataset.split == "validation" and not sources:
         raise ValueError("validation split requires persisted search evidence")
@@ -247,6 +261,19 @@ def align_sources(
             raise ValueError(
                 f"source {report_key!r} dataset_version {evidence.dataset_version!r} "
                 f"does not match dataset version {dataset.version!r}"
+            )
+        if expected_program_id is not None and source.program_id != expected_program_id:
+            raise ValueError(
+                f"source {report_key!r} program_id {source.program_id!r} "
+                f"does not match expected program_id {expected_program_id!r}"
+            )
+        if (
+            expected_model_profile_digest is not None
+            and source.model_profile_digest != expected_model_profile_digest
+        ):
+            raise ValueError(
+                f"source {report_key!r} model_profile_digest {source.model_profile_digest!r} "
+                f"does not match expected model_profile_digest {expected_model_profile_digest!r}"
             )
         if isinstance(source, SearchEvidence):
             records = source.records

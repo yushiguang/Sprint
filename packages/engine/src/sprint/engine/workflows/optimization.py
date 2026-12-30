@@ -1,4 +1,4 @@
-"""Persisted optimization workflows. Public signatures and wire types stay in _managed."""
+"""Persisted Schema v2 optimization workflows with Scope I baseline validation reuse."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from .._contracts import (
     ClassificationTask,
     Dataset,
     GEPAConfig,
+    ModelProfile,
 )
 from .._evaluation import SampleEvaluator
 from .._managed import (
@@ -26,9 +27,8 @@ from .._managed import (
 from .._persistence import Repository
 from ..assets import (
     AssetError,
-    ProgramAsset,
-    _extract_profile_id,
-    export_program,
+    bind_program,
+    export_spec,
 )
 from ..data import validate_dataset
 from ..diagnostics import DiagnosticReport, diagnose_dataset
@@ -53,6 +53,7 @@ from ..storage import (
 )
 from ..tasks import RunRecord
 from . import validation
+from .baseline_reuse import resolve_baseline_validation
 
 
 def optimize(
@@ -60,13 +61,14 @@ def optimize(
     task_id: str,
     *,
     mode: Literal["search", "run"] = "search",
-    baseline_program_id: str | None = None,
+    program_id: str | None = None,
     expected_revision: int | None = None,
     stop_condition: Any = None,
     sample_plan: SampleSetPlan | None = None,
     control: Any = None,
     optimizer: GEPAConfig | None = None,
-    profile: Any = None,
+    reflection_profile: ModelProfile | None = None,
+    baseline_evaluation: str | None = "auto",
 ) -> SearchResult | OptimizationResult:
     """Run persisted GEPA search (``mode='search'``) or full search+test (``mode='run'``)."""
     storage = engine._require_storage()
@@ -79,24 +81,33 @@ def optimize(
         )
     if sample_plan is not None and sample_plan.split == "validation":
         raise ValueError("Search validation evidence is only available via explicit diagnose()")
-    # Keep pre-capture request hashes stable for historical retries.
-    capture = getattr(engine.runtime, "capture_search_predictions", False)
-    capture_options = {"capture_search_predictions": True} if capture else {}
     if optimizer is not None and not isinstance(optimizer, GEPAConfig):
         raise TypeError(f"optimizer must be GEPAConfig or None, got {type(optimizer).__name__}")
-    if baseline_program_id is not None:
-        _require_nonblank("baseline_program_id", baseline_program_id)
+    if program_id is not None:
+        _require_nonblank("program_id", program_id)
+    if reflection_profile is not None and not isinstance(reflection_profile, ModelProfile):
+        raise TypeError(
+            f"reflection_profile must be ModelProfile or None, got {type(reflection_profile).__name__}"
+        )
+    if baseline_evaluation is not None:
+        _require_nonblank("baseline_evaluation", baseline_evaluation)
 
-    context = engine._context(control=control, mode=mode)
-    run_id = _require_nonblank("context.run_id", context.run_id)
-    engine._check_or_fail(context)
+    capture = getattr(engine.runtime, "capture_search_predictions", False)
+    capture_options = {"capture_search_predictions": True} if capture else {}
 
     repo = Repository(storage, task_id)
     if repo.revision == 0:
         raise TaskNotFoundError(task_id)
 
-    # Idempotent queue redelivery check BEFORE checking revision/active/LMs.
-    if run_id in repo.root["runs"]:
+    supplied_run_id = getattr(control, "run_id", None) if control is not None else None
+    if supplied_run_id is not None:
+        _require_nonblank("context.run_id", supplied_run_id)
+
+    # Idempotent retry check pinned to start_repo revision BEFORE active/gateway checks (INV-012).
+    if supplied_run_id is not None and supplied_run_id in repo.root["runs"]:
+        probe_context = engine._context(control=control, mode=mode)
+        run_id = _require_nonblank("context.run_id", probe_context.run_id)
+        engine._check_or_fail(probe_context)
         existing_run: RunRecord = repo.get(repo.root["runs"][run_id])
         if (
             expected_revision is not None
@@ -115,19 +126,37 @@ def optimize(
             else repo
         )
         start_def = engine._load_definition(start_repo)
-        eff_prog_id = baseline_program_id or start_def.seed_program_id
+        start_ds_ref = start_repo.root["datasets"].get(start_def.current_dataset_version)
+        if start_ds_ref is None:
+            raise ObjectNotFoundError(task_id, f"datasets:{start_def.current_dataset_version}")
+        start_ds: Dataset = start_repo.get(start_ds_ref)
+        eff_prog_id = program_id or start_def.seed_program_id
+        _, start_spec, start_model_profile = engine._load_program_bundle(start_repo, eff_prog_id)
+        eff_refl_profile = reflection_profile or start_model_profile
         eff_opt = optimizer if optimizer is not None else start_def.optimizer
-        eff_profile_id = (
-            _extract_profile_id(profile) if profile is not None else start_def.profile_id
+        start_eval_policy = _decode_evaluation_policy(start_def.evaluation)
+        start_reuse = resolve_baseline_validation(
+            start_repo,
+            dataset=start_ds,
+            targets=start_def.targets,
+            evaluation_policy=start_eval_policy,
+            program_id=eff_prog_id,
+            model_profile_digest=start_model_profile.model_fingerprint,
+            baseline_evaluation=baseline_evaluation,
         )
         expected_key = _compute_request_key(
             {
                 "op": "optimize",
                 "mode": mode,
                 "dataset_version": start_def.current_dataset_version,
-                "baseline_program_id": eff_prog_id,
+                "program_id": eff_prog_id,
+                "spec_id": start_spec.spec_id,
+                "model_profile_digest": start_model_profile.model_fingerprint,
+                "reflection_profile_digest": eff_refl_profile.model_fingerprint,
                 "optimizer": eff_opt,
-                "profile_id": eff_profile_id,
+                "baseline_evaluation": baseline_evaluation,
+                "baseline_reuse_ref": start_reuse.source_ref,
+                "baseline_reuse_reused": start_reuse.reused,
                 "sample_plan": sample_plan,
                 **capture_options,
                 "has_stop_condition": stop_condition is not None,
@@ -153,11 +182,11 @@ def optimize(
         committed = repo.get(repo.root["results"][run_id])
         if isinstance(committed, SearchResult):
             hydrated: SearchResult | OptimizationResult = engine._hydrate_search_result(
-                repo, start_def, committed, profile=profile
+                repo, start_def, committed
             )
         elif isinstance(committed, OptimizationResult):
             hydrated_search = engine._hydrate_search_result(
-                repo, start_def, committed.search, profile=profile
+                repo, start_def, committed.search
             )
             hydrated_reports = {
                 cid: engine._hydrate_report_records(repo, run_id, rep)
@@ -175,8 +204,8 @@ def optimize(
             raise StorageCorruptionError(
                 f"Unexpected committed result type for run {run_id!r}: {type(committed).__name__}"
             )
-        engine._prepare_success(context, committed=True)
-        context.finish()
+        engine._prepare_success(probe_context, committed=True)
+        probe_context.finish()
         return hydrated
 
     # Fresh run validation and CAS lock check.
@@ -194,10 +223,9 @@ def optimize(
             f"Task {task_id!r} has active run {repo.root['active']!r}",
         )
 
-    if getattr(engine, "task_lm", None) is None:
-        raise ValueError("task_lm is required for optimize()")
-    if getattr(engine, "reflection_lm", None) is None:
-        raise ValueError("reflection_lm is required for optimize()")
+    gateway = getattr(engine, "gateway", None)
+    if gateway is None:
+        raise ValueError("ModelGateway is required for optimize()")
 
     task_def = engine._load_definition(repo)
     dataset_version = task_def.current_dataset_version
@@ -206,30 +234,37 @@ def optimize(
         raise ObjectNotFoundError(task_id, f"datasets:{dataset_version}")
     dataset: Dataset = repo.get(ds_ref)
 
-    effective_program_id = baseline_program_id or task_def.seed_program_id
-    prog_ref = repo.root["programs"].get(effective_program_id)
-    if prog_ref is None:
-        raise ObjectNotFoundError(task_id, f"programs:{effective_program_id}")
-    baseline_asset: ProgramAsset = repo.get(prog_ref)
-    if not isinstance(baseline_asset, ProgramAsset):
-        raise StorageCorruptionError(
-            f"Program {effective_program_id!r} decoded to {type(baseline_asset).__name__}"
-        )
-
-    effective_profile_id = (
-        _extract_profile_id(profile) if profile is not None else task_def.profile_id
+    effective_program_id = program_id or task_def.seed_program_id
+    prog, baseline_spec, task_model_profile = engine._load_program_bundle(
+        repo, effective_program_id
     )
-    context.profile_id = effective_profile_id
-    baseline_program = engine._restore_and_verify(baseline_asset, task_def, profile=profile)
+    effective_reflection_profile = reflection_profile or task_model_profile
+
+    gw_errors = list(gateway.validate_profile(task_model_profile))
+    if effective_reflection_profile.endpoint_id != task_model_profile.endpoint_id:
+        gw_errors.extend(gateway.validate_profile(effective_reflection_profile))
+    if gw_errors:
+        raise ValueError("; ".join(dict.fromkeys(gw_errors)))
+
+    context = engine._context(
+        control=control,
+        mode=mode,
+        task_profile=task_model_profile,
+        reflection_profile=effective_reflection_profile,
+    )
+    run_id = _require_nonblank("context.run_id", context.run_id)
+    context.profile_id = task_model_profile.profile_id
+    engine._check_or_fail(context)
+    baseline_program = engine._restore_and_verify(baseline_spec, task_def)
 
     evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
     SampleEvaluator(task_def.targets, evaluation_policy)
     effective_optimizer = optimizer if optimizer is not None else task_def.optimizer
 
     input_specs = (
-        task_def.program_definition.spec.inputs
-        if task_def.program_definition is not None
-        and task_def.program_definition.spec is not None
+        task_def.spec_definition.spec.inputs
+        if task_def.spec_definition is not None
+        and task_def.spec_definition.spec is not None
         else None
     )
     validate_dataset(
@@ -243,6 +278,17 @@ def optimize(
         feature_version=task_def.feature_version,
     )
     _check_training_eligibility(dataset, task_def.targets)
+
+    # Resolve Scope I baseline validation reuse strictly against locked_revision snapshot.
+    reuse = resolve_baseline_validation(
+        repo,
+        dataset=dataset,
+        targets=task_def.targets,
+        evaluation_policy=evaluation_policy,
+        program_id=effective_program_id,
+        model_profile_digest=task_model_profile.model_fingerprint,
+        baseline_evaluation=baseline_evaluation,
+    )
 
     # Precompute sample sets during VALIDATING before reserving / calling models.
     published_sample_set: SampleSetResult | None = None
@@ -274,9 +320,14 @@ def optimize(
             "op": "optimize",
             "mode": mode,
             "dataset_version": dataset_version,
-            "baseline_program_id": effective_program_id,
+            "program_id": effective_program_id,
+            "spec_id": prog.spec_id,
+            "model_profile_digest": task_model_profile.model_fingerprint,
+            "reflection_profile_digest": effective_reflection_profile.model_fingerprint,
             "optimizer": effective_optimizer,
-            "profile_id": effective_profile_id,
+            "baseline_evaluation": baseline_evaluation,
+            "baseline_reuse_ref": reuse.source_ref,
+            "baseline_reuse_reused": reuse.reused,
             "sample_plan": sample_plan,
             **capture_options,
             "has_stop_condition": stop_condition is not None,
@@ -297,6 +348,10 @@ def optimize(
         revision=locked_revision,
         phase="VALIDATING",
     )
+    if effective_reflection_profile.profile_id not in repo.root.get("models", {}):
+        repo.root.setdefault("models", {})[effective_reflection_profile.profile_id] = repo.put(
+            effective_reflection_profile
+        )
     repo.root["runs"][run_id] = repo.put(initial_run)
     repo.root["active"] = run_id
     repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
@@ -306,7 +361,10 @@ def optimize(
             dataset_version=dataset_version,
             split="test" if mode == "run" else "validation",
             program_id=effective_program_id,
-            profile_id=effective_profile_id,
+            spec_id=prog.spec_id,
+            model_profile_id=task_model_profile.profile_id,
+            model_profile_digest=task_model_profile.model_fingerprint,
+            baseline_evaluation_ref=reuse.source_ref,
         )
     )
     reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
@@ -321,7 +379,11 @@ def optimize(
         context.check()
 
         # Commit 1b (optional): Publish sample sets before exiting VALIDATING.
-        if published_sample_set is not None and published_diag is not None and sample_set_ref is not None:
+        if (
+            published_sample_set is not None
+            and published_diag is not None
+            and sample_set_ref is not None
+        ):
             context.check()
             repo.root["samples"][sample_set_ref] = repo.put(published_sample_set)
             repo.root["diagnostics"][sample_set_ref] = repo.put(published_diag)
@@ -347,22 +409,28 @@ def optimize(
                 validation.stage_validation(repo, search_res, dataset, run_id)
             live_cands: list[SearchCandidate] = []
             stripped_cands: list[SearchCandidate] = []
+            if task_model_profile.profile_id not in repo.root.get("models", {}):
+                repo.root.setdefault("models", {})[task_model_profile.profile_id] = repo.put(
+                    task_model_profile
+                )
             for cand in search_res.candidates:
                 _validate_candidate_id(cand.candidate_id)
                 if cand.program is None:
                     raise AssetError(
                         f"SearchCandidate {cand.candidate_id!r} has no live program to export"
                     )
+                spec_id = f"spec:{run_id}:{cand.candidate_id}"
                 pid = f"prog:{run_id}:{cand.candidate_id}"
-                asset = export_program(
+                exported_spec = export_spec(
                     cand.program,
-                    program_id=pid,
-                    definition=task_def.program_definition,
-                    profile=effective_profile_id,
+                    spec_id=spec_id,
+                    definition=task_def.spec_definition,
                     search_run_id=run_id,
                     candidate_id=cand.candidate_id,
                 )
-                repo.root["programs"][pid] = repo.put(asset)
+                bound_prog = bind_program(pid, exported_spec, task_model_profile)
+                repo.root.setdefault("specs", {})[spec_id] = repo.put(exported_spec)
+                repo.root["programs"][pid] = repo.put(bound_prog)
                 live_cands.append(dataclasses.replace(cand, program_id=pid))
                 stripped_cands.append(
                     dataclasses.replace(cand, program=None, program_id=pid)
@@ -473,9 +541,9 @@ def optimize(
             sample_sets=summary_sample_set,
             seal_search=_seal_search,
             seal_report=_seal_report,
+            precomputed_seed_validation=reuse.records if reuse.reused else None,
         )
 
-        # Final cancellation gate before committing SUCCEEDED.
         context.check()
 
         if mode == "search":

@@ -51,10 +51,10 @@ def _make_synthetic_repo(tmp_path: Path) -> HarnessPaths:
     (paths.engine_pkg_dir / "_persistence.py").write_text(
         "from dataclasses import dataclass\n"
         "from enum import StrEnum\n\n"
-        "SCHEMA_VERSION = 1\n"
-        'OBJECT_REF_PREFIX = "obj:v1:"\n'
-        'TYPE_TAG = "__ce_type__"\n'
-        '_WIRE_PACKAGE = "classification_engine"\n'
+        "SCHEMA_VERSION = 2\n"
+        'OBJECT_REF_PREFIX = "obj:v2:"\n'
+        'TYPE_TAG = "__sprint_type__"\n'
+        '_WIRE_PACKAGE = "sprint.engine"\n'
         '_PACKAGE = "sprint.engine"\n'
         'REQUIRED_ROOT_KEYS = ("definition", "runs")\n'
         'ROOT_MAP_KEYS = ("runs",)\n'
@@ -208,7 +208,7 @@ def _make_synthetic_repo(tmp_path: Path) -> HarnessPaths:
                     "id": "INV-001",
                     "title": "Wire stability",
                     "severity": "critical",
-                    "statement": "v1 wire IDs must remain immutable.",
+                    "statement": "Schema v2 wire IDs must remain immutable.",
                     "affected_modules": ["core"],
                     "enforcement_type": "both",
                     "verification_tests": [
@@ -337,8 +337,8 @@ def test_wire_id_guard_blocks_removals_renames_and_allows_additions(tmp_path: Pa
     paths = _make_synthetic_repo(tmp_path)
     baseline = extract_wire_snapshot(paths)
     assert set(baseline["wire_types"]) == {
-        "classification_engine._persistence.Record",
-        "classification_engine._persistence.Status",
+        "sprint.engine._persistence.Record",
+        "sprint.engine._persistence.Status",
     }
 
     # Additive new dataclass is permitted by diff_wire_baseline
@@ -352,13 +352,13 @@ def test_wire_id_guard_blocks_removals_renames_and_allows_additions(tmp_path: Pa
     additive = extract_wire_snapshot(paths)
     assert diff_wire_baseline(baseline, additive) == []
 
-    # Rename field & remove enum value -> blocked
+    # Rename field & remove enum value & change wire_package -> blocked
     (paths.engine_pkg_dir / "_persistence.py").write_text(
         (paths.engine_pkg_dir / "_persistence.py")
         .read_text(encoding="utf-8")
         .replace("record_id: str", "id: str")
         .replace('    FAIL = "fail"\n', "")
-        .replace('_WIRE_PACKAGE = "classification_engine"', '_WIRE_PACKAGE = "sprint_engine"'),
+        .replace('_WIRE_PACKAGE = "sprint.engine"', '_WIRE_PACKAGE = "legacy_engine"'),
         encoding="utf-8",
     )
     broken = extract_wire_snapshot(paths)
@@ -370,7 +370,7 @@ def test_wire_id_guard_blocks_removals_renames_and_allows_additions(tmp_path: Pa
     (paths.engine_pkg_dir / "_persistence.py").write_text(
         (paths.engine_pkg_dir / "_persistence.py")
         .read_text(encoding="utf-8")
-        .replace('_WIRE_PACKAGE = "sprint_engine"', '_WIRE_PACKAGE = "classification_engine"'),
+        .replace('_WIRE_PACKAGE = "legacy_engine"', '_WIRE_PACKAGE = "sprint.engine"'),
         encoding="utf-8",
     )
     broken_members = extract_wire_snapshot(paths)

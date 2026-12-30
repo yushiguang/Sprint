@@ -1,9 +1,9 @@
 ---
 title: 七大领域与模块边界
-description: 由 Layered SSOT 自动投影的 7 个领域、32 个源码文件、允许依赖方向与 L3 交互视图。
+description: 由 Layered SSOT 自动投影的 7 个领域、35 个源码文件、允许依赖方向与 L3 交互视图。
 ---
 
-`sprint-engine` 的全部 32 个源码文件被严格划归到 7 个领域，依赖方向遵循 `foundation → runtime → domain → integration → workflow`，由 `architecture/registry/modules.yaml`、`import-linter` 与 `tools/harness/likec4_guard.py` 三重锁定。
+`sprint-engine` 的全部 35 个源码文件被严格划归到 7 个领域，依赖方向遵循 `foundation → runtime → domain → integration → workflow`，由 `architecture/registry/modules.yaml`、`import-linter` 与 `tools/harness/likec4_guard.py` 三重锁定。
 
 <Callout type="info" title="GEPA 只是内置优化器实现之一">
   在 `optimization` 领域中，`dspy.GEPA`（`gepa==0.1.4`）仅是当前内置的一种优化器后端。领域契约、反馈检索与诊断隔离反思机制本身不与 GEPA 强绑定，后续可按需接入其他搜索或优化后端（见 Issue `#16`）。
@@ -15,7 +15,7 @@ description: 由 Layered SSOT 自动投影的 7 个领域、32 个源码文件�
   viewId="engine_domains"
   title="L2 引擎 7 大核心领域与依赖方向"
   height={520}
-  caption="镜像 architecture/registry/modules.yaml 的 7 个领域与 17 条允许依赖边。"
+  caption="镜像 architecture/registry/modules.yaml 的 7 个领域与允许依赖边。"
 />
 
 ## 领域与文件目录（SSOT 自动投影）
@@ -28,10 +28,10 @@ description: 由 Layered SSOT 自动投影的 7 个领域、32 个源码文件�
 
 如需全屏拖拽与关系追踪，可使用以下直链或点击图框右上角展开独立浏览器：
 
-- [`domain_engine`](../../../architecture/#/view/domain_engine/)：入口门面、CAS 编排与 `workflows/` 下 5 个文件
-- [`domain_optimization`](../../../architecture/#/view/domain_optimization/)：反馈检索、诊断隔离反思、回调与内置 `dspy.GEPA` 适配器
+- [`domain_engine`](../../../architecture/#/view/domain_engine/)：`SprintEngine` / `Task` 句柄、两阶段 `plans.py`、CAS 编排与 `workflows/`（含 `baseline_reuse.py`）
+- [`domain_optimization`](../../../architecture/#/view/domain_optimization/)：反馈检索、诊断隔离反思、回调、种子验证注入与内置 `dspy.GEPA` 适配器
 - [`domain_diagnostics`](../../../architecture/#/view/domain_diagnostics/)：证据对齐、离线数据集诊断与纯函数样本集快照
-- [`domain_storage`](../../../architecture/#/view/domain_storage/)：共享契约、五态结果模型、5 操作协议、v1 编解码与只读 `TaskView`
+- [`domain_storage`](../../../architecture/#/view/domain_storage/)：共享契约、五态结果模型、5 操作协议 + `ListableTaskStorage`、Schema v2 编解码与 `Task` 读写门面
 
 ### L3：`engine`（入口与工作流编排）
 

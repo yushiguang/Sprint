@@ -1,32 +1,32 @@
 ---
 title: 核心执行链路
-description: 一站式优化与测试、离线诊断与人工复核、跨进程恢复与并发围栏的交互式动态流程。
+description: 两阶段 Plan → execute()、Scope I 基线验证复用、离线诊断与人工复核、跨进程恢复的动态流程。
 ---
 
 以下三个动态视图由 `architecture/model/views.c4` 编译生成，均支持在**时序图**与**流程图**之间一键切换，也可点击展开全屏浏览器逐步回放。
 
-## 1. 一站式优化与测试：`optimize(mode="run")`
+## 1. 一站式优化与测试：`task.optimize(mode="run").execute()`
 
-完整生命周期依次经过：恢复固定修订 → 零推理预检与缺失 `test` 拦截（`INV-001`）→ 预留运行状态 → 并发搜索与按需 `validation` 捕获 → 暂存并封存验证证据 → 独立 `test` 集评价与原版对照 → CAS 原子提交。
+完整生命周期依次经过：固定修订 `Task` 句柄 → 只读预检生成 `OptimizationPlan`（零推理、`test` 拦截 `INV-001`、Scope I 基线验证复用匹配）→ 同步调用 `plan.execute(control=...)` → `Commit 1 (reserve)` 校验 `expected_revision = plan.revision` → 内置 `ModelGateway` 并发搜索（若命中基线复用则 0 task-LM 调用跳过种子全验并释放 `max_metric_calls` 预算）→ 暂存并封存验证证据 → 独立 `test` 集评价与原版对照 → CAS 原子提交。
 
 <LikeC4Embed
   viewId="flow_optimize_run"
-  title="一站式优化与测试 optimize(mode=&quot;run&quot;)"
+  title="一站式优化与测试 task.optimize(mode=&quot;run&quot;).execute()"
   dynamicVariant="sequence"
   height={540}
   caption="搜索阶段严禁传入 test 分区，且排除 merge 探测；取消发生时按 INV-005 封存并拒绝发布残缺明细。"
 />
 
-### 并发与取消围栏（PR #8）
+### 基线验证复用（Scope I）与内置网关围栏
 
-- **线程隔离**：搜索与独立评价通过 `RuntimeConfig(num_threads=..., evaluation_num_threads=...)` 分别设置并发度；每次预测在独立的每线程 `dspy.settings` 上下文中执行，隔离共享 `trace` 与全局 LM `history`（`INV-014`）。
-- **并发批次安全**：PR #8 已安全开放并发 GEPA 搜索，对并发批次执行锁定、慢任务不重投，并在预算超限或致命异常时触发快速取消，隔离在途请求的迟到结果或异常，防止污染已完成状态（`INV-005`）。
-- **严格取消裁决**：`ExecutionControl` 在宣告成功前先裁决取消状态；进入 `prepare_success` / 提交成功后拦截迟到取消；在搜索已封存后发生取消时保留已确认部分结果并跳过独立评价；在采集合并暂存期间取消时严禁发布残缺明细。
-- **同步请求说明**：取消不会强制中断已发出的底层同步网络请求，业务网关需自行配置请求超时与硬限额。
+- **Scope I 基线复用（`baseline_evaluation="auto" | "<ref>" | None`）**：默认 `"auto"` 在 `plan.revision` 快照中按最新优先匹配 `(program_id, model_profile_digest, dataset_version, split="validation")` 的独立 `evaluate` 报告或 `search:<run_id>:<cid>` 验证明细；显式引用不匹配时 fail-closed；`None` 强制重新验证。
+- **离线复算与预算释放**：采用前通过 `SampleEvaluator` 校验摘要、样本集与金标并离线复算分数（`INV-008` / `INV-013`）。命中的种子验证不计入 `max_metric_calls`，引擎内部对停止器与统计值扣除 `len(validation)` 偏移量。
+- **内置 `ModelGateway` 线程隔离与原生计量**：`dspy.lm15` 传输封装在每线程隔离上下文中原生记录去重 `AttemptRecord` 元数据与 `Usage`（`INV-012` / `INV-014`），支持跨线程取消（`ModelRequestCancelled`）与可选脱敏 `trace_sink`（剥离鉴权头，`INV-015`）。
+- **并发批次与取消裁决**：`RuntimeConfig(num_threads=..., evaluation_num_threads=...)` 分别控制搜索与独立评价并发度；`ExecutionControl` 在宣告成功前先裁决取消状态；采集合并暂存期间取消时严禁发布残缺明细（`INV-005`）。
 
 ## 2. 离线诊断与人工复核闭环
 
-`diagnose()` 仅读取封存证据（不将搜索验证预测升格为独立评价报告），经摘要与来源对齐校验后输出复核清单与补样建议，由人工裁决后再通过 `apply_reviews` 生成下一版数据集快照。
+`task.diagnose(plan).execute()` 仅读取封存证据（不将搜索验证预测升格为独立评价报告），经摘要与来源对齐校验后输出复核清单与补样建议，由人工裁决后再通过 `task.datasets.apply_reviews(...).execute()` 生成下一版不可变 `Dataset` 快照。
 
 <LikeC4Embed
   viewId="flow_diagnose_review"
@@ -41,7 +41,7 @@ description: 一站式优化与测试、离线诊断与人工复核、跨进程�
 
 ## 3. 跨进程恢复、并发防重与 `CommitUnconfirmed` 核对
 
-新进程仅凭 `task_id` 即可恢复固定修订的只读 `TaskView`。所有状态变更必须携带 `expected_revision` 与原 `run_id`，通过 CAS 提交与陈旧 worker 围栏保证幂等与单次计费。
+新进程仅凭 `task_id` 通过 `engine.tasks.get(task_id)` 即可恢复固定修订的懒加载 `Task` 句柄（可选通过 `ListableTaskStorage` 发现任务列表）。所有状态变更必须通过 `Plan.execute()` 携带 `expected_revision = plan.revision` 与原 `run_id`，通过 CAS 提交与陈旧 worker 围栏保证幂等与单次计费。
 
 <LikeC4Embed
   viewId="flow_recovery_commit"
@@ -53,9 +53,9 @@ description: 一站式优化与测试、离线诊断与人工复核、跨进程�
 
 ### CAS 提交与故障恢复原则
 
-1. **乐观修订锁定**：写操作携带 `expected_revision=view.revision`；提交前验证引用闭包完整，拒绝悬空或跨任务引用。
-2. **陈旧 worker 围栏**：执行 `mark_interrupted` 后，滞留的旧 worker 无法再覆盖任务状态。
-3. **确认丢失不盲重跑**：一旦底层存储返回或抛出 `CommitUnconfirmed`，必须先调用 `resolve_commit` 核对幂等提交记录与字节完整性，**绝不更换 `run_id` 重新触发模型调用**。
-4. **部分结果可读取**：若搜索已封存而后续阶段未完成，调用方可从 `view.runs.get(run_id).partial` 安全读取已确认的部分结果。
+1. **乐观修订锁定**：`plan.execute()` 自动携带 `expected_revision=plan.revision`；提交前验证引用闭包完整，拒绝悬空或跨任务引用。
+2. **陈旧 worker 围栏**：执行 `task.mark_interrupted(...)` 后，滞留的旧 worker 无法再覆盖任务状态。
+3. **确认丢失不盲重跑**：一旦底层存储返回或抛出 `CommitUnconfirmed`，必须先调用 `task.resolve_commit(...)` 核对幂等提交记录与字节完整性，**绝不更换 `run_id` 重新触发模型调用**。
+4. **部分结果可读取**：若搜索已封存而后续阶段未完成，调用方可从 `task.runs.get(run_id).partial` 安全读取已确认的部分结果。
 
 各阶段受保护的硬不变量清单见 [硬不变量与门禁体系](/docs/engine/invariants/)。

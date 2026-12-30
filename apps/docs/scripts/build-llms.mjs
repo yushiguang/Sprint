@@ -66,10 +66,10 @@ function getOrderedMdxEntries(dirRel, urlPrefix) {
 function stripMdxForPlainMarkdown(body) {
   const replacements = new Map([
     ['ModulesDirectory', '> [已展开于下方 SSOT 章节：7 大核心领域与模块边界]'],
-    ['CapabilitiesMatrix', '> [已展开于下方 SSOT 章节：能力状态矩阵 CAP-001..CAP-012]'],
+    ['CapabilitiesMatrix', '> [已展开于下方 SSOT 章节：能力状态矩阵 CAP-001..CAP-013]'],
     ['InvariantsCatalog', '> [已展开于下方 SSOT 章节：硬不变量目录 INV-001..INV-015]'],
     ['ApiReference', '> [已展开于下方 SSOT 章节：公共 API 导出快照]'],
-    ['WireTypesSummary', '> [已展开于下方 SSOT 章节：v1 持久化线协议摘要]'],
+    ['WireTypesSummary', '> [已展开于下方 SSOT 章节：Schema v2 持久化线协议摘要]'],
     ['ArchitectureExplorerCard', `> 全屏交互式架构浏览器：\`${base}/architecture/\``],
   ]);
 
@@ -159,7 +159,7 @@ function buildSsotMarkdown({
   }
   lines.push('');
 
-  // 2. Capabilities (CAP-001..CAP-012)
+  // 2. Capabilities (CAP-001..CAP-013)
   lines.push(`### 能力状态矩阵（${capabilitiesYaml.capabilities.length} 项）`, '');
   for (const cap of capabilitiesYaml.capabilities) {
     lines.push(`- **${cap.id}** [\`${cap.status}\`] ${cap.name}（领域：${cap.module_ids.join(', ')}）`);
@@ -199,10 +199,10 @@ function buildSsotMarkdown({
   }
   lines.push('');
 
-  // 5. Wire types v1 summary
+  // 5. Wire types summary (Schema v2 per ADR-0002)
   const wireIds = Object.keys(wireTypes.wire_types).sort();
   lines.push(
-    `### v1 持久化线协议冻结清单（INV-003，共 ${wireIds.length} 项）`,
+    `### Schema v${wireTypes.schema_version} 持久化线协议冻结清单（INV-003，共 ${wireIds.length} 项）`,
     '',
     `- 冻结包前缀：\`${wireTypes.wire_package}.*\``,
     `- Schema 版本：\`${wireTypes.schema_version}\`，对象引用前缀：\`${wireTypes.object_ref_prefix}\`，类型标签：\`${wireTypes.type_tag}\``,

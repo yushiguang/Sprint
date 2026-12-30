@@ -1402,3 +1402,259 @@ def test_search_default_adapter_normalizes_empty_json_without_aborting() -> None
     assert result.candidates[0].objective_scores == {"valid": 0.5, "recall_A": 0.5}
     assert result.candidates[1].validation_score == pytest.approx(1.0)
     assert result.candidates[1].objective_scores == {"valid": 1.0, "recall_A": 1.0}
+
+
+# ---------------------------------------------------------------------------
+# 7. Precomputed seed validation reuse & max_metric_calls budget release
+# ---------------------------------------------------------------------------
+
+
+def _make_seed_records(
+    targets: tuple[ClassificationTarget, ...],
+    val: list[dspy.Example],
+    predicted_labels: list[str],
+    *,
+    status: PredictionStatus = PredictionStatus.VALID,
+    candidate_id: str = "prior-eval",
+) -> tuple[PredictionRecord, ...]:
+    evaluator = FakeSampleEvaluator(targets, EvaluationPolicy())
+    records: list[PredictionRecord] = []
+    for example, label in zip(val, predicted_labels, strict=True):
+        pred = dspy.Prediction(label=label, output_status=status.value)
+        rec = evaluator.evaluate(example, pred, status=status, candidate_id=candidate_id)
+        records.append(rec)
+    return tuple(records)
+
+
+def test_reused_seed_releases_full_max_metric_calls_budget() -> None:
+    """Reused seed spends 0 task-LM calls, allows max_metric_calls <= len(val), and releases full budget."""
+    targets = _single_target(("A", "B", "C"))
+    train = [_make_example("tr-1", "还是前一本好。", "C")]
+    val = [
+        _make_example("v1", "val one", "A"),
+        _make_example("v2", "val two", "A"),
+        _make_example("v3", "val three", "B"),
+        _make_example("v4", "val four", "B"),
+    ]
+    # Precomputed seed: A, B, B, B -> scores [1.0, 0.0, 1.0, 1.0] (avg 0.75)
+    seed_records = _make_seed_records(targets, val, ["A", "B", "B", "B"])
+
+    # Budget=2 is strictly <= len(val)=4 (would fail without seed reuse).
+    # Exploration spends BOTH metric calls on iteration 1:
+    #   1) parent train minibatch (A -> 0.0)
+    #   2) child train minibatch (C -> 1.0)
+    # Then child val runs (4 calls -> overshoot after iteration budget hit):
+    #   A, A, B, B -> avg 1.0
+    task_lm = RecordingDummyLM([{"label": p} for p in ("A", "C", "A", "A", "B", "B")])
+    refl_lm = RecordingDummyLM([{"new_instruction": "Distinguish A and B precisely."}])
+
+    task = ClassificationTask(
+        program=_SinglePredictModule(),
+        targets=targets,
+        dataset=Dataset(train=train, validation=val),
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(
+            max_metric_calls=2,
+            reflection_minibatch_size=1,
+            use_merge=False,
+            seed=42,
+        ),
+    )
+
+    # Without precomputed seed, max_metric_calls=2 <= len(val)=4 must be rejected.
+    ctx_rejected = FakeContext(
+        run_id="run-budget-no-reuse",
+        task_lm=RecordingDummyLM([{"label": "A"}]),
+        reflection_lm=RecordingDummyLM([]),
+        sample_evaluator=FakeSampleEvaluator(targets, task.evaluation),
+    )
+    with pytest.raises(ValueError, match="greater than validation set size"):
+        search(task, ctx_rejected)
+    assert len(ctx_rejected.task_lm.recorded_messages) == 0
+
+    seen_snapshots: list[SearchSnapshot] = []
+    ctx = FakeContext(
+        run_id="run-budget-reused",
+        task_lm=task_lm,
+        reflection_lm=refl_lm,
+        sample_evaluator=FakeSampleEvaluator(targets, task.evaluation),
+    )
+    result = search(
+        task,
+        ctx,
+        stop_condition=lambda snap: (seen_snapshots.append(snap), False)[1],
+        precomputed_seed_validation=seed_records,
+    )
+
+    # Seed consumed 0 task-LM calls; only exploration calls (2 train + 4 child val = 6) ran.
+    assert len(task_lm.recorded_messages) == 6
+    assert len(refl_lm.recorded_messages) == 1
+    assert len(result.candidates) == 2
+
+    c0, c1 = result.candidates
+    assert c0.validation_score == pytest.approx(0.75)
+    assert c0.validation_sample_scores == {"v1": 1.0, "v2": 0.0, "v3": 1.0, "v4": 1.0}
+    assert c0.discovery_metric_calls == 0
+
+    assert c1.parent_ids == ("0",)
+    assert c1.validation_score == pytest.approx(1.0)
+    assert c1.validation_sample_scores == {"v1": 1.0, "v2": 1.0, "v3": 1.0, "v4": 1.0}
+    # Parent train (1) + child train (1) = 2 new metric calls (seed offset 4 subtracted!).
+    assert c1.discovery_metric_calls == 2
+
+    stats = result.statistics
+    assert stats.budget_limit == 2
+    assert stats.metric_calls == 6
+    assert stats.num_full_val_evals == 1  # Only child full val eval performed; seed reused.
+    assert stats.stop_reason == "BUDGET"
+
+    # Snapshot after seed validation reports 0 new metric calls, then 6 after iteration 1.
+    assert [s.metric_calls for s in seen_snapshots] == [0, 6]
+
+    # All budget_updated events must exclude the seed offset and remain >= 0.
+    budget_events = [d["metric_calls"] for stage, d in ctx.events if stage == "budget_updated"]
+    assert budget_events
+    assert all(m >= 0 for m in budget_events)
+    assert budget_events[-1] == 6
+
+
+def test_reused_seed_with_capture_objectives_and_demo_inheritance() -> None:
+    """Seed reuse integrates with ValidationCapture, objective reconstruction, and demo inheritance."""
+    targets = _single_target(("A", "B"))
+    train = [_make_example("tr-1", "train item", "B")]
+    val = [
+        _make_example("v1", "val one", "A"),
+        _make_example("v2", "val two", "B"),
+    ]
+    eval_policy = EvaluationPolicy(
+        objectives=(
+            FakePrecisionObjective("precision_A", "completeness", "A"),
+            FakeRecallObjective("recall_A", "completeness", "A"),
+        )
+    )
+    evaluator = FakeSampleEvaluator(targets, eval_policy)
+    # Seed predicts B, B -> precision_A omitted (sparse), recall_A=0.0, avg score=0.5.
+    seed_records = (
+        replace_rec := evaluator.evaluate(val[0], dspy.Prediction(label="B"), candidate_id="old"),
+        evaluator.evaluate(val[1], dspy.Prediction(label="B"), candidate_id="old"),
+    )
+    assert replace_rec.score == 0.0
+
+    # Attach a few-shot demo to the seed predictor; derived candidate MUST inherit it.
+    student = _SinglePredictModule(instructions="Initial seed rule.")
+    demo = dspy.Example(review="demo review", synopsis="", label="A").with_inputs(
+        "review", "synopsis"
+    )
+    student.classify.demos = [demo]
+
+    # Only exploration calls: parent train (B -> 1.0) is perfect -> SKIPPED? Make parent train A (0.0).
+    task_lm = RecordingDummyLM([{"label": p} for p in ("A", "B", "A", "B")])
+    refl_lm = RecordingDummyLM([{"new_instruction": "Updated rule inheriting demos."}])
+    task = ClassificationTask(
+        program=student,
+        targets=targets,
+        dataset=Dataset(train=train, validation=val, version="v1"),
+        evaluation=eval_policy,
+        optimizer=GEPAConfig(
+            max_metric_calls=2,
+            reflection_minibatch_size=1,
+            frontier_type="hybrid",
+            seed=7,
+        ),
+    )
+    ctx = FakeContext(
+        run_id="run-reused-capture",
+        task_lm=task_lm,
+        reflection_lm=refl_lm,
+        runtime=RuntimeConfig(capture_search_predictions=True),
+        sample_evaluator=evaluator,
+    )
+
+    result = GEPARunner().run(task, ctx, precomputed_seed_validation=seed_records)
+
+    assert len(task_lm.recorded_messages) == 4  # 0 for seed!
+    assert len(result.candidates) == 2
+    assert result.candidates[0].objective_scores == {"recall_A": 0.0}
+    assert "precision_A" not in result.candidates[0].objective_scores
+    assert result.candidates[1].objective_scores == {"precision_A": 1.0, "recall_A": 1.0}
+
+    # Derived candidate inherits seed predictor demos while updating instructions.
+    child_prog = result.candidates[1].program
+    assert child_prog is not None
+    assert "Updated rule inheriting demos." in child_prog.classify.signature.instructions
+    assert len(child_prog.classify.demos) == 1
+    assert child_prog.classify.demos[0].review == "demo review"
+
+    # ValidationCapture seals candidate "0" from precomputed records and "1" from live eval.
+    assert result.validation_records is not None
+    assert result.validation_dataset_version == "v1"
+    assert set(result.validation_records) == {"0", "1"}
+    assert [r.candidate_id for r in result.validation_records["0"]] == ["0", "0"]
+    assert [r.sample_id for r in result.validation_records["0"]] == ["v1", "v2"]
+    assert all(r.rationale is None for r in result.validation_records["0"])
+    assert [r.sample_id for r in result.validation_records["1"]] == ["v1", "v2"]
+    assert result.statistics.num_full_val_evals == 1
+
+
+def test_reused_seed_rejects_invalid_records_before_any_lm_call() -> None:
+    targets = _single_target(("A", "B"))
+    train = [_make_example("tr-1", "r-tr", "B")]
+    val = [_make_example("v1", "r-v1", "A"), _make_example("v2", "r-v2", "B")]
+    good = _make_seed_records(targets, val, ["A", "B"])
+
+    bad_cases: list[Any] = [
+        good[:1],  # missing sample_id
+        (*good, good[0]),  # duplicate sample_id
+        (
+            good[0],
+            PredictionRecord(
+                candidate_id="x",
+                sample_id="v2",
+                entity_ids={},
+                gold={"completeness": "A"},  # gold mismatch (val has B)
+                predicted={"completeness": "A"},
+                status=PredictionStatus.VALID,
+                score=1.0,
+                target_scores={"completeness": 1.0},
+            ),
+        ),
+        "not-a-sequence-of-records",
+        (object(), object()),
+    ]
+    for bad in bad_cases:
+        task_lm = RecordingDummyLM([{"label": "A"}])
+        refl_lm = RecordingDummyLM([])
+        task = ClassificationTask(
+            program=_SinglePredictModule(),
+            targets=targets,
+            dataset=Dataset(train=train, validation=val),
+            evaluation=EvaluationPolicy(),
+            optimizer=GEPAConfig(max_metric_calls=1, reflection_minibatch_size=1),
+        )
+        ctx = FakeContext(
+            run_id="run-bad-seed",
+            task_lm=task_lm,
+            reflection_lm=refl_lm,
+            sample_evaluator=FakeSampleEvaluator(targets, task.evaluation),
+        )
+        with pytest.raises((ValueError, TypeError)):
+            search(task, ctx, precomputed_seed_validation=bad)
+        assert len(task_lm.recorded_messages) == 0
+        assert len(refl_lm.recorded_messages) == 0
+
+    # Zero budget must still be rejected even when seed is reused.
+    task_zero = ClassificationTask(
+        program=_SinglePredictModule(),
+        targets=targets,
+        dataset=Dataset(train=train, validation=val),
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(max_metric_calls=0, reflection_minibatch_size=1),
+    )
+    ctx_zero = FakeContext(
+        run_id="run-zero-budget",
+        task_lm=RecordingDummyLM([]),
+        reflection_lm=RecordingDummyLM([]),
+        sample_evaluator=FakeSampleEvaluator(targets, task_zero.evaluation),
+    )
+    with pytest.raises(ValueError, match="positive integer"):
+        search(task_zero, ctx_zero, precomputed_seed_validation=good)

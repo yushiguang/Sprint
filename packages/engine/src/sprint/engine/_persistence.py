@@ -32,7 +32,7 @@ from sprint.engine.storage import (
 )
 
 if TYPE_CHECKING:
-    from sprint.engine.tasks import TaskView
+    from sprint.engine.tasks import Task
 
 __all__ = [
     "REQUIRED_ROOT_KEYS",
@@ -51,14 +51,19 @@ __all__ = [
     "validate_root",
 ]
 
-SCHEMA_VERSION = 1
-OBJECT_REF_PREFIX = "obj:v1:"
-TYPE_TAG = "__ce_type__"
+SCHEMA_VERSION = 2
+OBJECT_REF_PREFIX = "obj:v2:"
+TYPE_TAG = "__sprint_type__"
 MAX_CODEC_DEPTH = 64
 
+# Temporary bridge: legacy v0.1 root keys ("definition", "programs") remain
+# alongside v0.2 catalog sections ("specs", "models", "programs") while upper
+# waves migrate to ClassificationSpec / ModelProfile / Program (ADR-0002).
 REQUIRED_ROOT_KEYS = (
     "definition",
     "datasets",
+    "specs",
+    "models",
     "programs",
     "runs",
     "results",
@@ -66,13 +71,20 @@ REQUIRED_ROOT_KEYS = (
     "diagnostics",
     "active",
 )
-ROOT_MAP_KEYS = ("datasets", "programs", "runs", "results", "samples", "diagnostics")
+ROOT_MAP_KEYS = (
+    "datasets",
+    "specs",
+    "models",
+    "programs",
+    "runs",
+    "results",
+    "samples",
+    "diagnostics",
+)
 OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records", "validation_records", "run_metadata")
 
 _ALLOWED_MODULE_RE = re.compile(r"^sprint\.engine(\.[A-Za-z_][A-Za-z0-9_]*)*$")
-# Schema v1 module identifiers participate in record digests and idempotency
-# keys. Keep them stable across the package rename, never import the old path.
-_WIRE_PACKAGE = "classification_engine"
+_WIRE_PACKAGE = "sprint.engine"
 _PACKAGE = "sprint.engine"
 _ALLOWED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -223,8 +235,6 @@ class Codec:
     def _resolve_type(self, module_name: str, type_name: str, *, expect: str) -> type:
         if type(module_name) is not str or type(type_name) is not str:
             raise StorageCorruptionError("Invalid encoded type metadata")
-        if module_name == _WIRE_PACKAGE or module_name.startswith(_WIRE_PACKAGE + "."):
-            module_name = _PACKAGE + module_name.removeprefix(_WIRE_PACKAGE)
         if (module_name, type_name) in self._extra_by_key:
             cls = self._extra_by_key[(module_name, type_name)]
         elif expect == "dataclass" and module_name == "dspy.lm15" and type_name == "Usage":
@@ -564,6 +574,8 @@ def empty_root() -> dict[str, Any]:
     return {
         "definition": None,
         "datasets": {},
+        "specs": {},
+        "models": {},
         "programs": {},
         "runs": {},
         "results": {},
@@ -577,6 +589,8 @@ def _copy_root(root: Mapping[str, Any]) -> dict[str, Any]:
     copied: dict[str, Any] = {
         "definition": root["definition"],
         "datasets": dict(root["datasets"]),
+        "specs": dict(root["specs"]),
+        "models": dict(root["models"]),
         "programs": dict(root["programs"]),
         "runs": dict(root["runs"]),
         "results": dict(root["results"]),
@@ -595,6 +609,8 @@ def freeze_root(root: Mapping[str, Any]) -> Mapping[str, Any]:
     frozen: dict[str, Any] = {
         "definition": root["definition"],
         "datasets": MappingProxyType(dict(root["datasets"])),
+        "specs": MappingProxyType(dict(root["specs"])),
+        "models": MappingProxyType(dict(root["models"])),
         "programs": MappingProxyType(dict(root["programs"])),
         "runs": MappingProxyType(dict(root["runs"])),
         "results": MappingProxyType(dict(root["results"])),
@@ -734,6 +750,10 @@ def validate_object_envelope(
     recorded_sha = envelope["sha256"]
     if type(recorded_sha) is not str or not _SHA256_HEX_RE.match(recorded_sha):
         raise StorageCorruptionError(f"Invalid sha256 digest in envelope for {key!r}")
+    if key.startswith("obj:v1:"):
+        raise StorageCorruptionError(
+            f"Legacy v1 object key {key!r} is unsupported in schema version {SCHEMA_VERSION}"
+        )
     if key.startswith(OBJECT_REF_PREFIX):
         key_digest = key[len(OBJECT_REF_PREFIX):]
         if not hmac.compare_digest(key_digest, recorded_sha):
@@ -1018,13 +1038,13 @@ class Repository:
             raise ObjectNotFoundError(self._task_id, ref) from exc
         return decode_object_envelope(self._task_id, ref, raw, codec=self._codec)
 
-    def view(self) -> TaskView:
-        """Return a lazy read-only :class:`TaskView` pinned to the last committed revision."""
+    def view(self) -> Task:
+        """Return a lazy :class:`Task` handle pinned to the last committed revision."""
         if self._revision == 0 or self._committed_root is None:
             raise TaskNotFoundError(self._task_id)
-        from sprint.engine.tasks import TaskView
+        from sprint.engine.tasks import Task
 
-        return TaskView(
+        return Task(
             storage=self._storage,
             task_id=self._task_id,
             revision=self._revision,

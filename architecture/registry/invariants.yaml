@@ -42,23 +42,24 @@ invariants:
       - tests/unit/test_quality.py::test_invalid_gold_does_not_mask_isolation_errors_on_the_same_row
 
   - id: INV-003
-    title: v1 存储线协议类型标识不可变
+    title: Schema v2 存储线协议类型标识不可变
     severity: critical
     statement: >-
-      已持久化的 v1 schema 线协议类型标识（_WIRE_PACKAGE = "classification_engine"、
-      SCHEMA_VERSION = 1、OBJECT_REF_PREFIX = "obj:v1:"、TYPE_TAG = "__ce_type__"
-      及白名单内建/数据类线协议名）必须保持不可变，确保历史 v1 任务在包名或内部模块
-      重构后无需迁移即可直接读取。
+      Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = "sprint.engine"、
+      SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = "obj:v2:"、TYPE_TAG = "__sprint_type__"）
+      并显式拒绝历史 v1 载荷。此后白名单内建/数据类/枚举的 Schema v2 线协议类型标识
+      必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。
     rationale: >-
-      v1 类型标识直接参与记录摘要、对象信封和幂等性校验；重命名或删除会破坏既有
-      持久化数据的向后兼容性。
+      Schema v2 类型标识直接参与记录摘要、对象信封和幂等性校验；静默重命名或删除会
+      破坏持久化任务的可读性与完整性校验。
     affected_modules:
       - storage
     enforcement_type: both
     verification_tests:
-      - tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]
-      - tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[VALID]
+      - tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]
+      - tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[VALID]
       - tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types
+      - tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets
     static_checks:
       - harness:wire-types-v1
 
@@ -83,6 +84,8 @@ invariants:
       - tests/unit/test_storage.py::test_commit_recovery_detects_conflicting_bytes[sqlite_file]
       - tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun
       - tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing
+      - tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection
+      - tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]
 
   - id: INV-005
     title: 取消判定与已提交结果严格一致（含并发中止隔离）
@@ -181,6 +184,7 @@ invariants:
       - tests/unit/test_evaluation_metrics.py::test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports
       - tests/unit/test_evaluation_dataset.py::test_program_evaluation_roundtrip_to_replay_and_engine_internal_evaluate
       - tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests
+      - tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity
 
   - id: INV-009
     title: 诊断证据摘要校验与人工裁决成员归属约束
@@ -224,6 +228,7 @@ invariants:
       - tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks
       - tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory
       - tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration
+      - tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance
       - tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow
 
   - id: INV-011
@@ -275,6 +280,8 @@ invariants:
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]
       - tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection
+      - tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel
+      - tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation
 
   - id: INV-013
     title: 搜索验证预测证据严格限定于 validation 分区
@@ -300,6 +307,10 @@ invariants:
       - tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]
       - tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]
       - tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only
+      - tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1
+      - tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget
+      - tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance
+      - tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call
 
   - id: INV-014
     title: 线程级 DSPy 上下文与 LM trace/history 隔离
@@ -321,6 +332,7 @@ invariants:
       - tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history
       - tests/contracts/test_gepa_search.py::test_search_isolates_dspy_settings_trace
       - tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe
+      - tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel
 
   - id: INV-015
     title: 安全的纯 JSON 白名单序列化与持久化编解码
@@ -341,3 +353,6 @@ invariants:
       - tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected
       - tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes
       - tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity
+      - tests/unit/test_storage_codec.py::test_model_profile_and_program_roundtrip_and_reject_secrets
+      - tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls
+      - tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance

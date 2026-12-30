@@ -19,13 +19,20 @@ from sprint.engine._contracts import (
     Dataset,
     EvaluationPolicy,
     GEPAConfig,
+    ModelProfile,
+    Program,
     RuntimeConfig,
 )
 from sprint.engine._persistence import (
+    OBJECT_REF_PREFIX,
+    SCHEMA_VERSION,
+    TYPE_TAG,
     Codec,
+    decode_cursor,
     decode_object_envelope,
     decode_root_envelope,
     empty_root,
+    encode_cursor,
     encode_object_envelope,
     encode_root_envelope,
 )
@@ -41,20 +48,172 @@ from sprint.engine.results import (
     SearchResult,
     TargetSignal,
 )
-from sprint.engine.storage import SerializationError, StorageCorruptionError
+from sprint.engine.storage import CursorError, SerializationError, StorageCorruptionError
 from sprint.engine.tasks import RunRecord
 
 
 @pytest.mark.parametrize("value", [RuntimeConfig(), PredictionStatus.VALID])
-def test_namespace_rename_preserves_v1_type_ids(value):
+def test_schema_v2_wire_roundtrip_and_rejects_v1(value):
+    assert SCHEMA_VERSION == 2
+    assert OBJECT_REF_PREFIX == "obj:v2:"
+    assert TYPE_TAG == "__sprint_type__"
+
     codec = Codec()
     encoded = codec.encode(value)
-    assert encoded["module"] == type(value).__module__.replace("sprint.engine", "classification_engine")
+    assert TYPE_TAG in encoded
+    assert encoded["module"] == type(value).__module__
+    assert "classification_engine" not in encoded["module"]
     assert codec.decode(encoded) == value
     assert codec.encode(codec.decode(encoded)) == encoded
-    for module in ("sprint.utils", "sprintXengine.results", "classification_engine_extra"):
+
+    # Reject legacy v1 module alias and untrusted modules.
+    legacy_module = type(value).__module__.replace("sprint.engine", "classification_engine")
+    for module in (legacy_module, "sprint.utils", "sprintXengine.results", "classification_engine_extra"):
         with pytest.raises(StorageCorruptionError, match="allowlist"):
             codec.decode({**encoded, "module": module})
+
+    # Reject legacy v1 object envelope and obj:v1: key.
+    ref, raw = encode_object_envelope("task-1", value, codec=codec)
+    assert ref.startswith("obj:v2:")
+    env = json.loads(raw.decode("utf-8"))
+    assert env["schema_version"] == 2
+    v1_env = {**env, "schema_version": 1}
+    with pytest.raises(StorageCorruptionError, match="schema_version"):
+        decode_object_envelope("task-1", ref, json.dumps(v1_env).encode("utf-8"), codec=codec)
+    with pytest.raises(StorageCorruptionError):
+        decode_object_envelope("task-1", "obj:v1:" + env["sha256"], raw, codec=codec)
+
+    # Reject legacy v1 root envelope.
+    root_raw = encode_root_envelope("task-1", empty_root())
+    root_env = json.loads(root_raw.decode("utf-8"))
+    assert root_env["schema_version"] == 2
+    with pytest.raises(StorageCorruptionError, match="schema_version"):
+        decode_root_envelope("task-1", json.dumps({**root_env, "schema_version": 1}).encode("utf-8"))
+
+    # Reject legacy v1 cursor.
+    import base64
+
+    v1_cursor = base64.urlsafe_b64encode(
+        json.dumps(
+            {"v": 1, "task_id": "task-1", "revision": 1, "scope": "runs", "params": {}, "offset": 0}
+        ).encode("utf-8")
+    ).decode("ascii")
+    with pytest.raises(CursorError):
+        decode_cursor(
+            v1_cursor,
+            expected_task_id="task-1",
+            expected_revision=1,
+            expected_scope="runs",
+            expected_params={},
+        )
+    v2_cursor = encode_cursor(task_id="task-1", revision=1, scope="runs", params={}, offset=2)
+    assert (
+        decode_cursor(
+            v2_cursor,
+            expected_task_id="task-1",
+            expected_revision=1,
+            expected_scope="runs",
+            expected_params={},
+        )
+        == 2
+    )
+
+
+def test_model_profile_and_program_roundtrip_and_reject_secrets() -> None:
+    profile_a = ModelProfile(
+        profile_id="prof-a",
+        endpoint_id="openai-gateway",
+        model="gpt-4o-mini",
+        temperature=0,
+        top_p=0.9,
+        max_tokens=512,
+        reasoning_effort="low",
+        seed=42,
+        adapter_strategy="json",
+        extra_options={"presence_penalty": 0.1, "stop": ["END"]},
+    )
+    profile_b = ModelProfile(
+        profile_id="prof-b",
+        endpoint_id="openai-gateway",
+        model="gpt-4o-mini",
+        temperature=0.0,
+        top_p=0.9,
+        max_tokens=512,
+        reasoning_effort="low",
+        seed=42,
+        adapter_strategy="json",
+        extra_options={"stop": ("END",), "presence_penalty": 0.1},
+    )
+    profile_c = ModelProfile(
+        profile_id="prof-c",
+        endpoint_id="openai-gateway",
+        model="gpt-4o-mini",
+        temperature=0.7,
+    )
+
+    assert profile_a.model_fingerprint == profile_b.model_fingerprint
+    assert profile_a.model_fingerprint != profile_c.model_fingerprint
+    assert isinstance(profile_a.extra_options, MappingProxyType)
+    assert profile_a.extra_options["stop"] == ("END",)
+    assert _roundtrip(profile_a) == profile_a
+
+    program = Program(
+        program_id="prog-1",
+        spec_id="spec-1",
+        model_profile_id=profile_a.profile_id,
+        spec_digest="a" * 64,
+        model_profile_digest=profile_a.model_fingerprint,
+    )
+    assert _roundtrip(program) == program
+
+    # Reject secret/URL keys in extra_options (including nested dicts) and URLs in endpoint/model.
+    for bad_key in (
+        "api_key",
+        "base_url",
+        "headers",
+        "token",
+        "secret",
+        "password",
+        "authorization",
+        "cookie",
+        "x-api-key",
+    ):
+        with pytest.raises(ValueError):
+            ModelProfile(
+                profile_id="p-bad",
+                endpoint_id="ep",
+                model="m",
+                extra_options={bad_key: "value"},
+            )
+    with pytest.raises(ValueError):
+        ModelProfile(
+            profile_id="p-bad",
+            endpoint_id="ep",
+            model="m",
+            extra_options={"nested": {"Authorization": "Bearer sk-123"}},
+        )
+    with pytest.raises(ValueError):
+        ModelProfile(profile_id="p-bad", endpoint_id="https://proxy.example/v1", model="m")
+    with pytest.raises(ValueError):
+        ModelProfile(profile_id="p-bad", endpoint_id="ep", model="https://proxy.example/model")
+    with pytest.raises(ValueError):
+        ModelProfile(
+            profile_id="p-bad",
+            endpoint_id="ep",
+            model="m",
+            extra_options={"callback": "https://evil.example/hook"},
+        )
+    # Reject live LM / Module / arbitrary non-JSON objects.
+    for bad_model in (dspy.Predict("review -> label"), object()):
+        with pytest.raises(ValueError):
+            ModelProfile(profile_id="p-bad", endpoint_id="ep", model=bad_model)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        ModelProfile(
+            profile_id="p-bad",
+            endpoint_id="ep",
+            model="m",
+            extra_options={"mod": dspy.Predict("review -> label")},
+        )
 
 
 @dataclass(frozen=True)
@@ -100,7 +259,7 @@ def test_primitives_and_containers_roundtrip() -> None:
         "tuple_val": (1, "two", (3, 4)),
         "frozenset_val": frozenset({"SUSPECTED_LABEL", "BOUNDARY", "LOW_MARGIN"}),
         "proxy_map": MappingProxyType({"a": 1, "b": (2, 3)}),
-        "reserved_key_dict": {"__ce_type__": "not-a-tag", "x": 1},
+        "reserved_key_dict": {"__sprint_type__": "not-a-tag", "x": 1},
     }
     decoded = _roundtrip(payload)
     assert decoded["none"] is None
@@ -116,7 +275,7 @@ def test_primitives_and_containers_roundtrip() -> None:
     assert decoded["frozenset_val"] == frozenset({"SUSPECTED_LABEL", "BOUNDARY", "LOW_MARGIN"})
     assert type(decoded["frozenset_val"]) is frozenset
     assert decoded["proxy_map"] == {"a": 1, "b": (2, 3)}
-    assert decoded["reserved_key_dict"] == {"__ce_type__": "not-a-tag", "x": 1}
+    assert decoded["reserved_key_dict"] == {"__sprint_type__": "not-a-tag", "x": 1}
 
 
 def test_tuple_keys_and_strenum_keys_roundtrip() -> None:
@@ -266,10 +425,10 @@ def test_contract_and_result_dataclasses_roundtrip() -> None:
         runtime_statistics=stats,
         sample_sets=None,
     )
-    # v1 snapshots from before opt-in capture contain neither field.
+    # Earlier Schema v2 snapshots missing optional fields decode defaults cleanly.
     codec = Codec()
     old_search = codec.encode(search_res)
-    assert old_search["module"] == "classification_engine.results"
+    assert old_search["module"] == "sprint.engine.results"
     del old_search["fields"]["validation_records"]
     del old_search["fields"]["validation_dataset_version"]
     assert codec.decode(old_search) == search_res
@@ -360,28 +519,32 @@ def test_decode_rejects_unallowlisted_classes_and_tampered_envelopes() -> None:
     codec = Codec()
     # Craft a valid envelope wrapping a malicious/non-allowlisted dataclass reference.
     malicious_payloads = [
-        {"__ce_type__": "dataclass", "module": "os", "name": "system", "fields": {}},
-        {"__ce_type__": "dataclass", "module": "builtins", "name": "eval", "fields": {}},
+        {"__sprint_type__": "dataclass", "module": "os", "name": "system", "fields": {}},
+        {"__sprint_type__": "dataclass", "module": "builtins", "name": "eval", "fields": {}},
         {
-            "__ce_type__": "dataclass",
+            "__sprint_type__": "dataclass",
             "module": "sprint.engine.storage",
             "name": "RLock",
             "fields": {},
         },
         {
-            "__ce_type__": "dataclass",
+            "__sprint_type__": "dataclass",
             "module": "sprint.engine._contracts",
             "name": "ClassificationTarget",
-            "fields": {"name": "t", "labels": {"__ce_type__": "tuple", "items": ["A"]}, "extra": 1},
+            "fields": {
+                "name": "t",
+                "labels": {"__sprint_type__": "tuple", "items": ["A"]},
+                "extra": 1,
+            },
         },
         {
-            "__ce_type__": "enum",
+            "__sprint_type__": "enum",
             "module": "sprint.engine.results",
             "name": "PredictionStatus",
             "value": "NOT_A_REAL_STATUS",
         },
-        {"__ce_type__": "builtin_type", "name": "object"},
-        {"__ce_type__": "unknown_tag"},
+        {"__sprint_type__": "builtin_type", "name": "object"},
+        {"__sprint_type__": "unknown_tag"},
     ]
     for payload in malicious_payloads:
         with pytest.raises(StorageCorruptionError):
@@ -397,7 +560,7 @@ def test_decode_rejects_unallowlisted_classes_and_tampered_envelopes() -> None:
 
     # Wrong key
     with pytest.raises(StorageCorruptionError):
-        decode_object_envelope("task-1", "obj:v1:" + "0" * 64, raw)
+        decode_object_envelope("task-1", "obj:v2:" + "0" * 64, raw)
 
     # Unsupported schema_version
     bad_ver = dict(env, schema_version=99)
@@ -422,12 +585,19 @@ def test_decode_rejects_unallowlisted_classes_and_tampered_envelopes() -> None:
 
 def test_root_envelope_validation_and_integrity() -> None:
     root = empty_root()
-    root["runs"]["r2"] = "obj:v1:" + "a" * 64
-    root["runs"]["r1"] = "obj:v1:" + "b" * 64
+    assert {"specs", "models", "programs", "definition"}.issubset(root.keys())
+    root["specs"]["s1"] = "obj:v2:" + "c" * 64
+    root["models"]["m1"] = "obj:v2:" + "d" * 64
+    root["programs"]["p1"] = "obj:v2:" + "e" * 64
+    root["runs"]["r2"] = "obj:v2:" + "a" * 64
+    root["runs"]["r1"] = "obj:v2:" + "b" * 64
     raw = encode_root_envelope("task-1", root)
     decoded = decode_root_envelope("task-1", raw)
     # Insertion order inside root sections must be preserved!
     assert list(decoded["runs"].keys()) == ["r2", "r1"]
+    assert decoded["specs"] == {"s1": "obj:v2:" + "c" * 64}
+    assert decoded["models"] == {"m1": "obj:v2:" + "d" * 64}
+    assert decoded["programs"] == {"p1": "obj:v2:" + "e" * 64}
 
     with pytest.raises(StorageCorruptionError):
         decode_root_envelope("other-task", raw)
@@ -438,7 +608,7 @@ def test_root_envelope_validation_and_integrity() -> None:
 
 
 def test_real_sibling_domain_dataclasses_roundtrip_without_extra_types() -> None:
-    from sprint.engine.assets import ProgramDefinition, export_program
+    from sprint.engine.assets import SpecDefinition, export_spec
     from sprint.engine.diagnostics import DiagnosticPolicy, diagnose_dataset
     from sprint.engine.metrics import (
         F1,
@@ -470,7 +640,7 @@ def test_real_sibling_domain_dataclasses_roundtrip_without_extra_types() -> None
         enable_rationale_output=True,
         enable_confidence_output=True,
     )
-    definition = ProgramDefinition(
+    definition = SpecDefinition(
         definition_id="def-v1",
         feature_version="feat-v1",
         label_versions={"completeness": "lbl-v1"},
@@ -478,7 +648,7 @@ def test_real_sibling_domain_dataclasses_roundtrip_without_extra_types() -> None
         spec=spec,
     )
     prog = ClassificationProgramBuilder.build(spec, temperature=0.0)
-    asset = export_program(prog, program_id="prog-seed", definition=definition)
+    asset = export_spec(prog, spec_id="spec-seed", definition=definition)
 
     scorer = MatrixScorer(
         {

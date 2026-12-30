@@ -8,11 +8,12 @@ from sprint.engine import (
     Dataset,
     EvaluationPolicy,
     GEPAConfig,
-    OptimizationEngine,
+    ModelProfile,
     ReviewDecision,
+    SprintEngine,
     validate_dataset,
 )
-from sprint.engine.assets import ProgramDefinition
+from sprint.engine.assets import SpecDefinition
 from sprint.engine.data import (
     ContrastGroup,
     ContrastLibrary,
@@ -145,7 +146,7 @@ def test_persisted_inspection_is_read_only_and_uses_versioned_contrasts():
     spec = ClassificationProgramSpec(
         instructions="Classify.", inputs=(InputSpec("text", str),), target=TARGET
     )
-    definition = ProgramDefinition("classifier", "f1", {"topic": "1"}, TARGETS, spec=spec)
+    definition = SpecDefinition("classifier", "f1", {"topic": "1"}, TARGETS, spec=spec)
     dataset = Dataset([row("t", "train")], [row("v", "val")], version="v1")
     task = ClassificationTask(
         ClassificationProgramBuilder.build(spec),
@@ -155,24 +156,24 @@ def test_persisted_inspection_is_read_only_and_uses_versioned_contrasts():
         GEPAConfig(max_metric_calls=5),
         ContrastLibrary([ContrastGroup("original", "topic", dataset.train, "train")]),
     )
+    profile = ModelProfile(profile_id="p-quality", endpoint_id="ep-q", model="gpt-4o-mini")
     storage = MemoryTaskStorage()
-    engine = OptimizationEngine(storage=storage)
-    engine.create_task("check", task, definition=definition)
-    updated = engine.apply_reviews(
-        "check",
-        decisions=[
+    engine = SprintEngine(storage=storage)
+    handle = engine.tasks.create("check", task, model_profile=profile, definition=definition)
+    updated = handle.datasets.apply_reviews(
+        [
             ReviewDecision("t", "topic", ReviewOutcome.RELABEL, new_label="b", reason="fixed")
         ],
-    )
-    reader = OptimizationEngine(storage=storage)
-    current = reader.validate_dataset("check")
-    original = reader.validate_dataset("check", dataset_version="v1")
+    ).execute()
+    reader = SprintEngine(storage=storage).tasks.get("check")
+    current = reader.datasets.validate()
+    original = reader.datasets.validate(dataset_version="v1")
     assert current.ok and original.ok
     assert current.dataset_version == "v2"
     assert original.dataset_version == "v1"
     assert current.splits["train"].label_counts["topic"]["b"] == 1
     assert original.splits["train"].label_counts["topic"]["b"] == 0
-    assert not reader.validate_dataset("check", require_test=True).ok
+    assert not reader.datasets.validate(require_test=True).ok
     with pytest.raises(ObjectNotFoundError):
-        reader.validate_dataset("check", dataset_version="absent")
-    assert reader.load_task("check").revision == updated.revision
+        reader.datasets.validate(dataset_version="absent")
+    assert SprintEngine(storage=storage).tasks.get("check").revision == updated.revision

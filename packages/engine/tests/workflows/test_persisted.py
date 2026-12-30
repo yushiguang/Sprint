@@ -1,4 +1,4 @@
-"""End-to-end persisted workflow test across three isolated Python subprocesses."""
+"""End-to-end persisted workflow test across three isolated Python subprocesses (v0.2)."""
 
 from __future__ import annotations
 
@@ -8,38 +8,42 @@ import math
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import dspy
-from dspy.clients.engines.dummy_engine import AsyncDummyEngine, DummyEngine
-from dspy.lm15 import Request
-from dspy.utils import DummyLM
+from dspy._vendor.lm15.transports import TransportResponse
 
 from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
     DiagnosticPolicy,
+    EndpointConfig,
     EvaluationPolicy,
     ExecutionCancelled,
     ExecutionControl,
     ExecutionFailed,
+    GatewayConfig,
     GEPAConfig,
-    OptimizationEngine,
+    ModelProfile,
+    ObserverConfig,
     PredictionInput,
     PredictionStatus,
     ReviewDecision,
     RuntimeConfig,
     SampleSetPlan,
+    SprintEngine,
     TargetSignal,
-    TaskView,
+    Task,
 )
 from sprint.engine.storage import ObjectNotFoundError
 
 PROPOSED_V1 = "先判断评论是否脱离简介自足。"
 PROPOSED_V2 = "结合复核修正规则再判断评论完整性。"
 PROFILE_ID = "persisted-profile-v1"
+REFL_PROFILE_ID = "persisted-refl-v1"
 
 
 def _load_sqlite_storage() -> type[Any]:
@@ -51,32 +55,91 @@ def _load_sqlite_storage() -> type[Any]:
     return module.SQLiteStorage
 
 
-class _FailingAfterNEngine(DummyEngine):
-    def __init__(self, owner: DummyLM, fail_on: int) -> None:
-        super().__init__(owner)
-        self._fail_on = fail_on
-        self._count = 0
+class _MockTransport:
+    """Deterministic in-memory SyncTransport with optional failure injection."""
 
-    def complete(self, request: Request) -> Any:
-        self._count += 1
-        if self._count == self._fail_on:
-            raise RuntimeError("simulated model outage")
-        return super().complete(request)
+    def __init__(
+        self,
+        responder: Callable[[Any], dict[str, Any]],
+        *,
+        fail_task_on: int | None = None,
+    ) -> None:
+        self._responder = responder
+        self._fail_task_on = fail_task_on
+        self._task_count = 0
+
+    def stream(self, request: Any) -> TransportResponse:
+        if "/reflection/" not in request.url:
+            self._task_count += 1
+            if self._fail_task_on is not None and self._task_count == self._fail_task_on:
+                raise RuntimeError("simulated model outage")
+        payload = self._responder(request)
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return TransportResponse(
+            status=200,
+            reason="OK",
+            headers=[("content-type", "application/json"), ("x-request-id", "persisted-req")],
+            http_version="HTTP/1.1",
+            chunks=iter((raw,)),
+            release=lambda _done: None,
+        )
 
 
-class _FailingAfterNDummyLM(DummyLM):
-    def __init__(self, answers: list[dict[str, Any]], *, fail_on: int) -> None:
-        super().__init__(answers)
-        self._fail_on = fail_on
-        self._engine_spec = _FailingAfterNEngine(self, fail_on)
-        self._async_engine_spec = AsyncDummyEngine(self._engine_spec)
+def _chat_ok(content: dict[str, Any], model: str) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-persisted",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": json.dumps(content, ensure_ascii=False)},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+    }
 
-    def copy(self, **kwargs: Any) -> _FailingAfterNDummyLM:
-        copied = super().copy(**kwargs)
-        copied._fail_on = self._fail_on
-        copied._engine_spec = _FailingAfterNEngine(copied, self._fail_on)
-        copied._async_engine_spec = AsyncDummyEngine(copied._engine_spec)
-        return copied
+
+def _make_gateway(
+    task_seq: str,
+    reflection_instructions: list[str],
+    *,
+    fail_task_on: int | None = None,
+) -> GatewayConfig:
+    t_iter = iter(task_seq)
+    r_iter = iter(reflection_instructions)
+
+    def _respond(request: Any) -> dict[str, Any]:
+        if "/reflection/" in request.url:
+            return _chat_ok({"new_instruction": next(r_iter)}, "refl-model")
+        return _chat_ok({"label": next(t_iter)}, "task-model")
+
+    return GatewayConfig(
+        endpoints={
+            "task-ep": EndpointConfig(
+                protocol="openai-chat",
+                base_url="https://task-gateway.example/v1",
+                api_key="ephemeral-key",
+                max_retries=0,
+            ),
+            "refl-ep": EndpointConfig(
+                protocol="openai-chat",
+                base_url="https://reflection-gateway.example/reflection/v1",
+                api_key="ephemeral-key",
+                max_retries=0,
+            ),
+        },
+        transport=_MockTransport(_respond, fail_task_on=fail_task_on),
+    )
+
+
+def _task_profile() -> ModelProfile:
+    return ModelProfile(profile_id=PROFILE_ID, endpoint_id="task-ep", model="task-model")
+
+
+def _refl_profile() -> ModelProfile:
+    return ModelProfile(profile_id=REFL_PROFILE_ID, endpoint_id="refl-ep", model="refl-model")
 
 
 def _row(sample_id: str, review: str, label: str, synopsis: str = "") -> dspy.Example:
@@ -130,9 +193,11 @@ def _build_task() -> ClassificationTask:
 def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
     sqlite_storage_cls = _load_sqlite_storage()
     with sqlite_storage_cls(db_path) as storage:
-        replay_engine = OptimizationEngine(storage=storage, runtime=RuntimeConfig(num_threads=1))
-        created = replay_engine.create_task(task_id, _build_task(), profile=PROFILE_ID)
-        assert created.revision == 1
+        replay_engine = SprintEngine(storage=storage, runtime=RuntimeConfig(num_threads=1))
+        replay_engine.models.register(_task_profile())
+        replay_engine.models.register(_refl_profile())
+        task = replay_engine.tasks.create(task_id, _build_task(), model_profile=PROFILE_ID)
+        assert task.revision == 1
 
         preds_fam1 = (
             PredictionInput(
@@ -174,12 +239,10 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
             PredictionInput("tr-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
             PredictionInput("tr-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
         )
-        rep1 = replay_engine.replay_predictions(
-            task_id, predictions=preds_fam1, split="train", family_id="fam-1"
-        )
-        rep2 = replay_engine.replay_predictions(
-            task_id, predictions=preds_fam2, split="train", family_id="fam-2"
-        )
+        rep1 = task.replay(preds_fam1, split="train", family_id="fam-1").execute()
+        task = task.refresh()
+        rep2 = task.replay(preds_fam2, split="train", family_id="fam-2").execute()
+        task = task.refresh()
         assert rep1.prediction_source == "replay"
         assert rep1.runtime_statistics.task_requests == 0
         assert rep1.runtime_statistics.reflection_requests == 0
@@ -195,17 +258,17 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
             reference=(rep1.run_id, rep1.candidate_id),
         )
 
-        # seed=0 picks tr-3 (gold C) for minibatch 1: val(A), mb0(A->wrong), mb1(C->right), val(A).
         search_seq = "AACA"
         eval_seq = "AAC" + "ABC"
-        engine = OptimizationEngine(
+        engine = SprintEngine(
             storage=storage,
-            task_lm=DummyLM([{"label": p} for p in search_seq + eval_seq]),
-            reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
-            task_adapter=dspy.JSONAdapter(),
+            gateway=_make_gateway(search_seq + eval_seq, [PROPOSED_V1]),
             runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
         )
-        opt = engine.optimize(task_id, mode="run", sample_plan=plan)
+        task = engine.tasks.get(task_id)
+        opt = task.optimize(
+            mode="run", reflection_profile=REFL_PROFILE_ID, sample_plan=plan
+        ).execute()
         assert len(opt.search.candidates) == 2
         assert opt.search.baseline_id == "0"
         assert opt.search.candidates[1].parent_ids == ("0",)
@@ -228,16 +291,16 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
         assert (comp.both_correct, comp.fixed, comp.regressed, comp.both_wrong) == (2, 1, 0, 0)
 
         # Partial failure during candidate 1 evaluation preserves sealed search + baseline report.
-        fail_engine = OptimizationEngine(
+        fail_engine = SprintEngine(
             storage=storage,
-            task_lm=_FailingAfterNDummyLM([{"label": p} for p in search_seq + eval_seq], fail_on=8),
-            reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
-            task_adapter=dspy.JSONAdapter(),
+            gateway=_make_gateway(search_seq + eval_seq, [PROPOSED_V1], fail_task_on=8),
             runtime=RuntimeConfig(num_threads=1),
         )
         fail_ctrl = ExecutionControl(run_id="run-fail")
         try:
-            fail_engine.optimize(task_id, mode="run", control=fail_ctrl)
+            fail_engine.tasks.get(task_id).optimize(
+                mode="run", reflection_profile=REFL_PROFILE_ID, baseline_evaluation=None
+            ).execute(control=fail_ctrl)
         except ExecutionFailed as exc:
             assert exc.run_id == "run-fail"
         else:
@@ -250,16 +313,16 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
             if event.kind == "STATE_CHANGED" and event.state == "EVALUATING":
                 cancel_ctrl.request_cancel()
 
-        cancel_engine = OptimizationEngine(
+        cancel_engine = SprintEngine(
             storage=storage,
-            task_lm=DummyLM([{"label": p} for p in search_seq + eval_seq]),
-            reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
-            task_adapter=dspy.JSONAdapter(),
+            gateway=_make_gateway(search_seq + eval_seq, [PROPOSED_V1]),
             runtime=RuntimeConfig(num_threads=1),
-            event_handler=_cancel_on_eval,
+            observer=ObserverConfig(event_handler=_cancel_on_eval),
         )
         try:
-            cancel_engine.optimize(task_id, mode="run", control=cancel_ctrl)
+            cancel_engine.tasks.get(task_id).optimize(
+                mode="run", reflection_profile=REFL_PROFILE_ID, baseline_evaluation=None
+            ).execute(control=cancel_ctrl)
         except ExecutionCancelled as exc:
             assert exc.run_id == "run-cancel"
         else:
@@ -287,7 +350,7 @@ def _collect_pages(fetch: Any) -> list[Any]:
 def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
     sqlite_storage_cls = _load_sqlite_storage()
     with sqlite_storage_cls(db_path) as storage:
-        view = TaskView.load(storage, task_id)
+        view = Task.load(storage, task_id)
         assert view.active_run_id is None
         assert view.definition.current_dataset_version == "v1"
 
@@ -343,7 +406,7 @@ def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
         assert [r.sample_id for r in recs_c1] == ["test-1", "test-2", "test-3"]
         assert [r.predicted["completeness"] for r in recs_c1] == ["A", "B", "C"]
         assert res.search.validation_dataset_version == "v1"
-        assert res.search.validation_records is None  # separately paged
+        assert res.search.validation_records is None
         for cid in ("0", "1"):
             page = res.records(source="search", candidate_id=cid)
             assert page.total_count == 1
@@ -391,14 +454,12 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
     with sqlite_storage_cls(db_path) as storage:
         search_seq = "AACA"
         eval_seq = "ABC" + "ABC"
-        engine = OptimizationEngine(
+        engine = SprintEngine(
             storage=storage,
-            task_lm=DummyLM([{"label": p} for p in search_seq + eval_seq]),
-            reflection_lm=DummyLM([{"new_instruction": PROPOSED_V2}]),
-            task_adapter=dspy.JSONAdapter(),
+            gateway=_make_gateway(search_seq + eval_seq, [PROPOSED_V2]),
             runtime=RuntimeConfig(num_threads=1),
         )
-        before = engine.load_task(task_id)
+        before = engine.tasks.get(task_id)
         old_rev = before.revision
         old_run = before.runs.list(mode="run", status="SUCCEEDED").items[0]
         assert old_run.sample_set_ref is not None
@@ -421,12 +482,10 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
                 reason="Confirmed boundary B",
             ),
         ]
-        updated = engine.apply_reviews(
-            task_id,
+        updated = before.datasets.apply_reviews(
+            decisions,
             sample_set_ref=old_run.sample_set_ref,
-            decisions=decisions,
-            expected_revision=old_rev,
-        )
+        ).execute()
         assert updated.revision == old_rev + 1
         assert updated.definition.current_dataset_version == "v2"
 
@@ -437,15 +496,14 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
         tr2_v2 = next(ex for ex in ds_v2.train if ex["sample_id"] == "tr-2")
         assert "boundary-checked" in tr2_v2["metadata"]["tags_by_target"]["completeness"]
         assert (
-            engine.load_task(task_id, revision=old_rev).definition.current_dataset_version == "v1"
+            engine.tasks.get(task_id, revision=old_rev).definition.current_dataset_version == "v1"
         )
 
-        opt2 = engine.optimize(
-            task_id,
+        opt2 = updated.optimize(
+            program_id=selected_pid,
             mode="run",
-            baseline_program_id=selected_pid,
-            expected_revision=updated.revision,
-        )
+            reflection_profile=REFL_PROFILE_ID,
+        ).execute()
         assert opt2.search.candidates[0].program is not None
         assert opt2.search.candidates[1].program is not None
         assert PROPOSED_V1 in _instruction(opt2.search.candidates[0].program)
@@ -455,7 +513,7 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
         assert opt2.runtime_statistics.task_requests == 10
         assert opt2.runtime_statistics.reflection_requests == 1
 
-        final_view = engine.load_task(task_id)
+        final_view = engine.tasks.get(task_id)
         assert final_view.active_run_id is None
         old_run_after = final_view.runs.get(old_run.run_id)
         new_run = final_view.runs.get(opt2.search.run_id)
@@ -519,17 +577,20 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
 
     storage = MemoryTaskStorage()
     runtime = RuntimeConfig(capture_search_predictions=True)
-    engine = OptimizationEngine(
-        storage=storage, runtime=runtime, task_adapter=dspy.JSONAdapter(),
-        task_lm=DummyLM([{"label": p} for p in "BACB"]),
-        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    engine = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("BACB", [PROPOSED_V1]),
+        runtime=runtime,
     )
-    engine.create_task("book", _build_task(), profile=PROFILE_ID)
-    search = engine.optimize("book", control=ExecutionControl(run_id="s:1"))
+    engine.models.register(_task_profile())
+    engine.models.register(_refl_profile())
+    task = engine.tasks.create("book", _build_task(), model_profile=PROFILE_ID)
+    plan = task.optimize(reflection_profile=REFL_PROFILE_ID)
+    search = plan.execute(control=ExecutionControl(run_id="s:1"))
     assert search.validation_records is not None
     assert search.runtime_statistics.task_requests == 4
-    offline = OptimizationEngine(storage=storage, runtime=runtime)
-    view = offline.load_task("book")
+    offline = SprintEngine(storage=storage, runtime=runtime)
+    view = offline.tasks.get("book")
     assert not view.samples.list().items
     result = view.results.get("s:1")
     assert not result.reports
@@ -537,29 +598,44 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
         page = result.records(source="search", candidate_id=cid)
         assert page.items == search.validation_records[cid]
         assert page.items[0].score == 0 and page.items[0].status == PredictionStatus.VALID
-    retry = offline.optimize("book", control=ExecutionControl(run_id="s:1"))
-    assert retry.validation_records == search.validation_records
-    assert offline.load_task("book").revision == view.revision
-    with pytest.raises(CommitConflictError):
-        OptimizationEngine(storage=storage).optimize("book", control=ExecutionControl(run_id="s:1"))
+    # Idempotent retry of succeeded run works offline via direct workflow or plan from original revision.
+    from sprint.engine.workflows.optimization import optimize as _wf_optimize
 
-    plan = SampleSetPlan(
-        split="validation", policy=DiagnosticPolicy(version="pick"),
-        source_refs=("search:s:1:0", "search:s:1:1"), reference=("s:1", "0"),
+    retry = _wf_optimize(
+        offline,
+        "book",
+        program_id="prog-seed",
+        expected_revision=1,
+        reflection_profile=_refl_profile(),
+        control=ExecutionControl(run_id="s:1"),
     )
-    diag = offline.diagnose("book", plan=plan, expected_revision=view.revision)
+    assert retry.validation_records == search.validation_records
+    assert offline.tasks.get("book").revision == view.revision
+    with pytest.raises(CommitConflictError):
+        _wf_optimize(
+            SprintEngine(storage=storage),
+            "book",
+            program_id="prog-seed",
+            reflection_profile=_refl_profile(),
+            control=ExecutionControl(run_id="s:1"),
+        )
+
+    diag_plan = SampleSetPlan(
+        split="validation",
+        policy=DiagnosticPolicy(version="pick"),
+        source_refs=("search:s:1:0", "search:s:1:1"),
+        reference=("s:1", "0"),
+    )
+    diag = view.diagnose(diag_plan).execute()
     assert diag.split == "validation" and diag.dataset_version == "v1"
-    # Two wrong candidates from one family warrant a spot check, not consensus.
     assert diag.review_items[0].reasons == ("DISAGREEMENT",)
     assert len({v.family_id for v in diag.review_items[0].source_votes}) == 1
-    with pytest.raises(ValueError):
-        offline.optimize("book", sample_plan=plan)
-    with pytest.raises(ValueError):
-        offline.apply_reviews("book", sample_set_ref=diag.sample_sets.ref, decisions=[])
-    offline.add_samples("book", examples=[_row("new", "新增样本", "B")], new_version="v2")
-    with pytest.raises(ValueError, match="dataset_version"):
-        offline.diagnose("book", plan=plan)
-    assert offline.diagnose("book", plan=plan, dataset_version="v1") == diag
+    assert view.optimize(sample_plan=diag_plan).ok is False
+    view = view.refresh()
+    assert view.datasets.apply_reviews([], sample_set_ref=diag.sample_sets.ref).ok is False
+    view = view.datasets.add_samples([_row("new", "新增样本", "B")], new_version="v2").execute()
+    assert view.diagnose(diag_plan).ok is False
+    assert view.diagnose(diag_plan, dataset_version="v1").execute() == diag
 
 
 def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
@@ -584,29 +660,44 @@ def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
 
     storage = LostAck()
     runtime = RuntimeConfig(capture_search_predictions=True)
-    engine = OptimizationEngine(
-        storage=storage, runtime=runtime, task_adapter=dspy.JSONAdapter(),
-        task_lm=DummyLM([{"label": p} for p in "BACB"]),
-        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    engine = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("BACB", [PROPOSED_V1]),
+        runtime=runtime,
     )
-    engine.create_task("book", _build_task(), profile=PROFILE_ID)
+    engine.models.register(_task_profile())
+    engine.models.register(_refl_profile())
+    task = engine.tasks.create("book", _build_task(), model_profile=PROFILE_ID)
+    plan = task.optimize(reflection_profile=REFL_PROFILE_ID)
     with pytest.raises(CommitUnconfirmed) as error:
-        engine.optimize("book", control=ExecutionControl(run_id="captured"))
+        plan.execute(control=ExecutionControl(run_id="captured"))
     storage.offline = False
-    reader = OptimizationEngine(storage=storage, runtime=runtime)
-    assert reader.resolve_commit("book", error.value.commit_id) == reader.load_task("book").revision
-    retry = reader.optimize("book", control=ExecutionControl(run_id="captured"))
+    reader = SprintEngine(storage=storage, runtime=runtime)
+    assert reader.resolve_commit("book", error.value.commit_id) == reader.tasks.get("book").revision
+    retry = plan.execute(control=ExecutionControl(run_id="captured"))
     assert set(retry.validation_records) == {"0", "1"}
-    engine.runtime = RuntimeConfig()
-    engine.task_lm = DummyLM([{"label": p} for p in "BACB"])
-    engine.reflection_lm = DummyLM([{"new_instruction": PROPOSED_V1}])
-    engine.optimize("book", control=ExecutionControl(run_id="legacy"))
+
+    no_capture = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("BACB", [PROPOSED_V1]),
+        runtime=RuntimeConfig(),
+    )
+    no_capture.tasks.get("book").optimize(
+        reflection_profile=REFL_PROFILE_ID, baseline_evaluation=None
+    ).execute(control=ExecutionControl(run_id="legacy"))
+    refreshed = reader.tasks.get("book")
     with pytest.raises(ObjectNotFoundError, match="unavailable"):
-        reader.load_task("book").results.get("legacy").records(source="search", candidate_id="0")
-    with pytest.raises(ObjectNotFoundError, match="unavailable"):
-        reader.diagnose("book", plan=SampleSetPlan(
-            split="validation", source_refs=("search:legacy:0",), policy=DiagnosticPolicy("v1")
-        ))
+        refreshed.results.get("legacy").records(source="search", candidate_id="0")
+    bad_diag = refreshed.diagnose(
+        SampleSetPlan(
+            split="validation",
+            source_refs=("search:legacy:0",),
+            policy=DiagnosticPolicy("v1"),
+        )
+    )
+    assert bad_diag.ok is False
+    with pytest.raises(ValueError, match="unavailable"):
+        bad_diag.execute()
 
 
 def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -> None:
@@ -617,13 +708,15 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
     from sprint.engine.workflows import validation
 
     storage = MemoryTaskStorage()
-    engine = OptimizationEngine(
-        storage=storage, runtime=RuntimeConfig(capture_search_predictions=True),
-        task_adapter=dspy.JSONAdapter(), task_lm=DummyLM([{"label": p} for p in "BACB"]),
-        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    engine = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("BACB", [PROPOSED_V1]),
+        runtime=RuntimeConfig(capture_search_predictions=True),
     )
+    engine.models.register(_task_profile())
+    engine.models.register(_refl_profile())
     control = ExecutionControl(run_id="cancel-seal")
-    engine.create_task("book", _build_task(), profile=PROFILE_ID)
+    task = engine.tasks.create("book", _build_task(), model_profile=PROFILE_ID)
     stage = validation.stage_validation
 
     def cancel(*args: Any) -> None:
@@ -632,9 +725,9 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
 
     monkeypatch.setattr(validation, "stage_validation", cancel)
     with pytest.raises(ExecutionCancelled):
-        engine.optimize("book", control=control)
+        task.optimize(reflection_profile=REFL_PROFILE_ID).execute(control=control)
     assert not Repository(storage, "book").root.get("validation_records")
-    assert engine.load_task("book").runs.get("cancel-seal").partial.search is None
+    assert engine.tasks.get("book").runs.get("cancel-seal").partial.search is None
 
 
 if __name__ == "__main__":

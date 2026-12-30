@@ -1,4 +1,4 @@
-"""Persisted evaluation workflows. Public signatures and wire types stay in _managed."""
+"""Persisted Schema v2 evaluation, replay, and comparison workflows."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from .._contracts import Dataset
+from .._contracts import Dataset, ModelProfile
 from .._evaluation import SampleEvaluator
 from .._managed import (
     DEFAULT_EVIDENCE_FAMILY_ID,
@@ -23,10 +23,6 @@ from .._managed import (
     _validate_candidate_ref,
 )
 from .._persistence import Repository
-from ..assets import (
-    ProgramAsset,
-    _extract_profile_id,
-)
 from ..data import validate_evaluation_dataset
 from ..metrics import EvaluationComparison, EvaluationReport, compare_reports
 from ..results import (
@@ -53,10 +49,9 @@ def evaluate_program(
     dataset_version: str | None = None,
     expected_revision: int | None = None,
     family_id: str | None = None,
-    profile: Any = None,
     control: Any = None,
 ) -> EvaluationReport:
-    """Restore a persisted program asset, evaluate it on a dataset split, and commit history."""
+    """Restore a persisted Program (ClassificationSpec x ModelProfile), evaluate it, and commit."""
     storage = engine._require_storage()
     _require_nonblank("task_id", task_id)
     _require_nonblank("program_id", program_id)
@@ -69,16 +64,19 @@ def evaluate_program(
         else DEFAULT_EVIDENCE_FAMILY_ID
     )
 
-    context = engine._context(control=control, replay=False)
-    run_id = _require_nonblank("context.run_id", context.run_id)
-    engine._check_or_fail(context)
-
     repo = Repository(storage, task_id)
     if repo.revision == 0:
         raise TaskNotFoundError(task_id)
 
-    # Idempotent retry check before revision/active/LM checks.
-    if run_id in repo.root["runs"]:
+    supplied_run_id = getattr(control, "run_id", None) if control is not None else None
+    if supplied_run_id is not None:
+        _require_nonblank("context.run_id", supplied_run_id)
+
+    # Idempotent retry check before revision/active/gateway checks.
+    if supplied_run_id is not None and supplied_run_id in repo.root["runs"]:
+        context = engine._context(control=control, replay=False, mode="evaluate")
+        run_id = _require_nonblank("context.run_id", context.run_id)
+        engine._check_or_fail(context)
         existing_run: RunRecord = repo.get(repo.root["runs"][run_id])
         if (
             expected_revision is not None
@@ -98,17 +96,16 @@ def evaluate_program(
         )
         start_def = engine._load_definition(start_repo)
         eff_ds_ver = dataset_version or start_def.current_dataset_version
-        eff_prof_id = (
-            _extract_profile_id(profile) if profile is not None else start_def.profile_id
-        )
+        prog, spec, model_profile = engine._load_program_bundle(start_repo, program_id)
         expected_key = _compute_request_key(
             {
                 "op": "evaluate",
                 "dataset_version": eff_ds_ver,
                 "split": split,
                 "program_id": program_id,
+                "spec_id": spec.spec_id,
+                "model_profile_digest": model_profile.model_fingerprint,
                 "family_id": resolved_family_id,
-                "profile_id": eff_prof_id,
             }
         )
         if existing_run.request_key != expected_key:
@@ -152,8 +149,9 @@ def evaluate_program(
             f"Task {task_id!r} has active run {repo.root['active']!r}",
         )
 
-    if getattr(engine, "task_lm", None) is None:
-        raise ValueError("task_lm is required for evaluate_program()")
+    gateway = getattr(engine, "gateway", None)
+    if gateway is None:
+        raise ValueError("ModelGateway is required for evaluate()")
 
     task_def = engine._load_definition(repo)
     effective_ds_ver = dataset_version or task_def.current_dataset_version
@@ -163,29 +161,30 @@ def evaluate_program(
     dataset: Dataset = repo.get(ds_ref)
     eval_ds = dataset.partition(split)
 
-    prog_ref = repo.root["programs"].get(program_id)
-    if prog_ref is None:
-        raise ObjectNotFoundError(task_id, f"programs:{program_id}")
-    program_asset: ProgramAsset = repo.get(prog_ref)
-    if not isinstance(program_asset, ProgramAsset):
-        raise StorageCorruptionError(
-            f"Program {program_id!r} decoded to {type(program_asset).__name__}"
-        )
+    prog, spec, model_profile = engine._load_program_bundle(repo, program_id)
+    gw_errors = gateway.validate_profile(model_profile)
+    if gw_errors:
+        raise ValueError("; ".join(gw_errors))
 
-    effective_profile_id = (
-        _extract_profile_id(profile) if profile is not None else task_def.profile_id
+    context = engine._context(
+        control=control,
+        replay=False,
+        mode="evaluate",
+        task_profile=model_profile,
     )
-    context.profile_id = effective_profile_id
+    run_id = _require_nonblank("context.run_id", context.run_id)
+    context.profile_id = model_profile.profile_id
+    engine._check_or_fail(context)
     if split == "test":
-        engine._check_holdout(repo, task_def, dataset, program_asset.search_run_id)
-    program = engine._restore_and_verify(program_asset, task_def, profile=profile)
+        engine._check_holdout(repo, task_def, dataset, spec.search_run_id)
+    program = engine._restore_and_verify(spec, task_def)
     evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
     SampleEvaluator(task_def.targets, evaluation_policy)
 
     input_specs = (
-        task_def.program_definition.spec.inputs
-        if task_def.program_definition is not None
-        and task_def.program_definition.spec is not None
+        task_def.spec_definition.spec.inputs
+        if task_def.spec_definition is not None
+        and task_def.spec_definition.spec is not None
         else None
     )
     validate_evaluation_dataset(
@@ -197,18 +196,19 @@ def evaluate_program(
     )
 
     candidate_ref: tuple[str | None, str] = (
-        program_asset.search_run_id,
-        _validate_candidate_id(program_asset.candidate_id),
+        spec.search_run_id,
+        _validate_candidate_id(spec.candidate_id),
     )
-    seen_ids = engine._compute_seen_sample_ids(repo, program_asset, dataset, split)
+    seen_ids = engine._compute_seen_sample_ids(repo, spec, dataset, split)
     request_key = _compute_request_key(
         {
             "op": "evaluate",
             "dataset_version": effective_ds_ver,
             "split": split,
             "program_id": program_id,
+            "spec_id": spec.spec_id,
+            "model_profile_digest": model_profile.model_fingerprint,
             "family_id": resolved_family_id,
-            "profile_id": effective_profile_id,
         }
     )
 
@@ -233,7 +233,9 @@ def evaluate_program(
             dataset_version=effective_ds_ver,
             split=split,
             program_id=program_id,
-            profile_id=effective_profile_id,
+            spec_id=prog.spec_id,
+            model_profile_id=model_profile.profile_id,
+            model_profile_digest=model_profile.model_fingerprint,
             seen_sample_ids=seen_ids,
         )
     )
@@ -256,6 +258,20 @@ def evaluate_program(
             repo.root.setdefault("records", {})[f"{run_id}:{report.candidate_id}"] = repo.put(
                 tuple(report.records)
             )
+        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
+            _RunMetadata(
+                run_id=run_id,
+                family_id=resolved_family_id,
+                dataset_version=effective_ds_ver,
+                split=split,
+                program_id=program_id,
+                spec_id=prog.spec_id,
+                model_profile_id=model_profile.profile_id,
+                model_profile_digest=model_profile.model_fingerprint,
+                records_digest=report.records_digest,
+                seen_sample_ids=seen_ids,
+            )
+        )
         persisted_report = dataclasses.replace(report, records=None)
         repo.root["results"][run_id] = repo.put(persisted_report)
         final_run = RunRecord(
@@ -316,15 +332,19 @@ def replay_predictions(
     candidate_ref: tuple[str, str] | None = None,
     expected_revision: int | None = None,
     family_id: str | None = None,
-    profile: Any = None,
+    model_profile: ModelProfile | None = None,
     control: Any = None,
 ) -> EvaluationReport:
-    """Offline-replay and score pre-existing predictions without requiring any LM."""
+    """Offline-replay and score pre-existing predictions without requiring any gateway."""
     storage = engine._require_storage()
     _require_nonblank("task_id", task_id)
     _require_nonblank("split", split)
     if dataset_version is not None:
         _require_nonblank("dataset_version", dataset_version)
+    if model_profile is not None and not isinstance(model_profile, ModelProfile):
+        raise TypeError(
+            f"model_profile must be ModelProfile or None, got {type(model_profile).__name__}"
+        )
     candidate_ref = _validate_candidate_ref(candidate_ref)
     resolved_family_id = (
         _require_nonblank("family_id", family_id)
@@ -333,7 +353,7 @@ def replay_predictions(
     )
     pred_tuple = tuple(predictions)
 
-    context = engine._context(control=control, replay=True)
+    context = engine._context(control=control, replay=True, mode="evaluate")
     run_id = _require_nonblank("context.run_id", context.run_id)
     engine._check_or_fail(context)
 
@@ -361,9 +381,11 @@ def replay_predictions(
         )
         start_def = engine._load_definition(start_repo)
         eff_ds_ver = dataset_version or start_def.current_dataset_version
-        eff_prof_id = (
-            _extract_profile_id(profile) if profile is not None else start_def.profile_id
-        )
+        if model_profile is not None:
+            eff_prof_digest: str | None = model_profile.model_fingerprint
+        else:
+            _, _, seed_profile = engine._load_program_bundle(start_repo, start_def.seed_program_id)
+            eff_prof_digest = seed_profile.model_fingerprint
         expected_key = _compute_request_key(
             {
                 "op": "replay",
@@ -371,7 +393,7 @@ def replay_predictions(
                 "split": split,
                 "candidate_ref": candidate_ref,
                 "family_id": resolved_family_id,
-                "profile_id": eff_prof_id,
+                "model_profile_digest": eff_prof_digest,
                 "predictions": pred_tuple,
             }
         )
@@ -419,10 +441,12 @@ def replay_predictions(
     dataset: Dataset = repo.get(ds_ref)
     eval_ds = dataset.partition(split)
 
-    effective_profile_id = (
-        _extract_profile_id(profile) if profile is not None else task_def.profile_id
-    )
-    context.profile_id = effective_profile_id
+    if model_profile is not None:
+        effective_profile = model_profile
+    else:
+        _, _, effective_profile = engine._load_program_bundle(repo, task_def.seed_program_id)
+
+    context.profile_id = effective_profile.profile_id
     evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
     SampleEvaluator(task_def.targets, evaluation_policy)
 
@@ -441,7 +465,7 @@ def replay_predictions(
             "split": split,
             "candidate_ref": candidate_ref,
             "family_id": resolved_family_id,
-            "profile_id": effective_profile_id,
+            "model_profile_digest": effective_profile.model_fingerprint,
             "predictions": pred_tuple,
         }
     )
@@ -467,7 +491,8 @@ def replay_predictions(
             dataset_version=effective_ds_ver,
             split=split,
             program_id=None,
-            profile_id=effective_profile_id,
+            model_profile_id=effective_profile.profile_id,
+            model_profile_digest=effective_profile.model_fingerprint,
         )
     )
     reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
@@ -489,6 +514,18 @@ def replay_predictions(
             repo.root.setdefault("records", {})[f"{run_id}:{report.candidate_id}"] = repo.put(
                 tuple(report.records)
             )
+        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
+            _RunMetadata(
+                run_id=run_id,
+                family_id=resolved_family_id,
+                dataset_version=effective_ds_ver,
+                split=split,
+                program_id=None,
+                model_profile_id=effective_profile.profile_id,
+                model_profile_digest=effective_profile.model_fingerprint,
+                records_digest=report.records_digest,
+            )
+        )
         persisted_report = dataclasses.replace(report, records=None)
         repo.root["results"][run_id] = repo.put(persisted_report)
         final_run = RunRecord(
@@ -594,7 +631,8 @@ def compare_results(
         raise ValueError("Baseline report is missing dataset_version")
     ds_ver = base_report.dataset_version
     split = base_report.split
-    base_profile_id = base_meta.profile_id if base_meta is not None else None
+    base_profile_id = base_meta.model_profile_id if base_meta is not None else None
+    base_profile_digest = base_meta.model_profile_digest if base_meta is not None else None
 
     ds_ref = repo.root["datasets"].get(ds_ver)
     if ds_ref is None:
@@ -612,15 +650,15 @@ def compare_results(
             raise ValueError(f"Duplicate report reference in compare_results: {cand_key!r}")
         seen_cand_keys.add(cand_key)
 
-        cand_profile_id = cand_meta.profile_id if cand_meta is not None else None
+        cand_profile_digest = cand_meta.model_profile_digest if cand_meta is not None else None
         if (
-            base_profile_id is not None
-            and cand_profile_id is not None
-            and cand_profile_id != base_profile_id
+            base_profile_digest is not None
+            and cand_profile_digest is not None
+            and cand_profile_digest != base_profile_digest
         ):
             raise ValueError(
-                f"Incompatible execution profile between baseline ({base_profile_id!r}) "
-                f"and candidate {cand_key!r} ({cand_profile_id!r})"
+                f"Incompatible model_profile_digest between baseline ({base_profile_digest!r}) "
+                f"and candidate {cand_key!r} ({cand_profile_digest!r})"
             )
 
         comp = compare_reports(
@@ -644,7 +682,8 @@ def compare_results(
         baseline=base_key,
         report_refs=tuple(ordered_refs),
         comparisons=comparisons,
-        profile_id=base_profile_id,
+        model_profile_id=base_profile_id,
+        model_profile_digest=base_profile_digest,
     )
 
     comparisons_sec = repo.root.setdefault("comparisons", {})

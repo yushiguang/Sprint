@@ -55,7 +55,7 @@ extension.mkdir(parents=True)
 (extension / "probe.py").write_text("value = 42")
 sys.path.append(str(extension.parent))
 pkg = importlib.import_module(import_name)
-assert pkg.OptimizationEngine and pkg.TaskStorage
+assert pkg.SprintEngine and pkg.Task and pkg.ModelProfile and pkg.ClassificationSpec and pkg.TaskStorage
 assert importlib.import_module("sprint").__file__ is None
 assert importlib.import_module("sprint.probe").value == 42
 assert pkg.__file__ is not None, (

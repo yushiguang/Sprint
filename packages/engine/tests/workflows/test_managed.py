@@ -14,6 +14,12 @@ from typing import Any
 import dspy
 import pytest
 
+from sprint.engine import (
+    EndpointConfig,
+    GatewayConfig,
+    ModelProfile,
+    SprintEngine,
+)
 from sprint.engine._contracts import (
     ClassificationTarget,
     ClassificationTask,
@@ -35,8 +41,8 @@ from sprint.engine._managed import (
 from sprint.engine._persistence import Repository
 from sprint.engine.assets import (
     AssetCompatibilityError,
-    ProgramDefinition,
     ProgramFactoryRegistry,
+    SpecDefinition,
 )
 from sprint.engine.data import ContrastGroup, ContrastLibrary, DatasetValidationError
 from sprint.engine.diagnostics import DiagnosticPolicy
@@ -192,8 +198,15 @@ class FakeContext:
         return ExecutionFailed(self.run_id, exc)
 
 
+class _StubGateway:
+    """Minimal gateway test double for ManagedTasks workflow harness tests."""
+
+    def validate_profile(self, profile: ModelProfile) -> tuple[str, ...]:
+        return ()
+
+
 class HarnessEngine(ManagedTasks):
-    """Minimal OptimizationEngine harness inheriting ManagedTasks (no __init__ on ManagedTasks)."""
+    """Minimal ManagedTasks test harness exercising persisted workflows and CAS invariants."""
 
     def __init__(
         self,
@@ -202,14 +215,18 @@ class HarnessEngine(ManagedTasks):
         factories: ProgramFactoryRegistry | Mapping[str, Callable[..., dspy.Module]] | None = None,
         task_lm: Any = None,
         reflection_lm: Any = None,
+        gateway: Any = None,
         runtime: RuntimeConfig | None = None,
         execute_hook: Callable[..., Any] | None = None,
         predict_fn: Callable[[dspy.Module, dspy.Example], dspy.Prediction] | None = None,
     ) -> None:
         self.storage = storage
         self.factories = factories
-        self.task_lm = task_lm
-        self.reflection_lm = reflection_lm
+        self.gateway = (
+            gateway
+            if gateway is not None
+            else (_StubGateway() if (task_lm is not None or reflection_lm is not None) else None)
+        )
         self.runtime = runtime or RuntimeConfig(num_threads=1)
         self._execute_hook = execute_hook
         self._predict_fn = predict_fn
@@ -217,10 +234,207 @@ class HarnessEngine(ManagedTasks):
         self.execute_calls = 0
         self.evaluate_calls = 0
 
-    def _context(self, control: Any = None, *, replay: bool = False, mode="evaluate") -> FakeContext:
+    def _context(
+        self,
+        control: Any = None,
+        *,
+        replay: bool = False,
+        mode: str = "evaluate",
+        task_profile: ModelProfile | None = None,
+        reflection_profile: ModelProfile | None = None,
+    ) -> FakeContext:
         ctx = FakeContext(control=control, replay=replay, predict_fn=self._predict_fn)
         self.contexts.append(ctx)
         return ctx
+
+    def create_task(
+        self,
+        task_id: str,
+        task: ClassificationTask,
+        *,
+        definition: SpecDefinition | None = None,
+        profile: str | ModelProfile | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        if isinstance(profile, ModelProfile):
+            mp = profile
+        else:
+            pid = profile or "default-profile"
+            mp = ModelProfile(profile_id=pid, endpoint_id="ep-stub", model="stub-model")
+        return self._create_task_record(
+            task_id, task, model_profile=mp, definition=definition, commit_id=commit_id
+        )
+
+    def load_task(self, task_id: str, *, revision: int | None = None) -> Any:
+        return self._load_task_handle(task_id, revision=revision)
+
+    def optimize(
+        self,
+        task_id: str,
+        *,
+        mode: str = "search",
+        baseline_program_id: str | None = None,
+        expected_revision: int | None = None,
+        stop_condition: Any = None,
+        sample_plan: SampleSetPlan | None = None,
+        control: Any = None,
+        optimizer: GEPAConfig | None = None,
+        baseline_evaluation: str | None = "auto",
+    ) -> Any:
+        from sprint.engine.workflows.optimization import optimize as _wf_opt
+
+        return _wf_opt(
+            self,
+            task_id,
+            mode=mode,  # type: ignore[arg-type]
+            program_id=baseline_program_id,
+            expected_revision=expected_revision,
+            stop_condition=stop_condition,
+            sample_plan=sample_plan,
+            control=control,
+            optimizer=optimizer,
+            baseline_evaluation=baseline_evaluation,
+        )
+
+    def evaluate_program(
+        self,
+        task_id: str,
+        *,
+        program_id: str,
+        split: str,
+        dataset_version: str | None = None,
+        expected_revision: int | None = None,
+        family_id: str | None = None,
+        control: Any = None,
+    ) -> EvaluationReport:
+        from sprint.engine.workflows.evaluation import evaluate_program as _wf_eval
+
+        return _wf_eval(
+            self,
+            task_id,
+            program_id=program_id,
+            split=split,
+            dataset_version=dataset_version,
+            expected_revision=expected_revision,
+            family_id=family_id,
+            control=control,
+        )
+
+    def replay_predictions(
+        self,
+        task_id: str,
+        *,
+        predictions: Iterable[PredictionInput],
+        split: str,
+        dataset_version: str | None = None,
+        candidate_ref: tuple[str, str] | None = None,
+        expected_revision: int | None = None,
+        family_id: str | None = None,
+        control: Any = None,
+    ) -> EvaluationReport:
+        from sprint.engine.workflows.evaluation import replay_predictions as _wf_replay
+
+        return _wf_replay(
+            self,
+            task_id,
+            predictions=predictions,
+            split=split,
+            dataset_version=dataset_version,
+            candidate_ref=candidate_ref,
+            expected_revision=expected_revision,
+            family_id=family_id,
+            control=control,
+        )
+
+    def compare_results(
+        self,
+        task_id: str,
+        *,
+        report_refs: list[Any] | tuple[Any, ...],
+        baseline_ref: Any = None,
+        expected_revision: int | None = None,
+        comparison_ref: str | None = None,
+        commit_id: str | None = None,
+    ) -> ComparisonSummary:
+        from sprint.engine.workflows.evaluation import compare_results as _wf_cmp
+
+        return _wf_cmp(
+            self,
+            task_id,
+            report_refs=report_refs,
+            baseline_ref=baseline_ref,
+            expected_revision=expected_revision,
+            comparison_ref=comparison_ref,
+            commit_id=commit_id,
+        )
+
+    def diagnose(
+        self,
+        task_id: str,
+        *,
+        plan: SampleSetPlan,
+        dataset_version: str | None = None,
+        expected_revision: int | None = None,
+        ref: str | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        from sprint.engine.workflows.samples import diagnose as _wf_diag
+
+        return _wf_diag(
+            self,
+            task_id,
+            plan=plan,
+            dataset_version=dataset_version,
+            expected_revision=expected_revision,
+            ref=ref,
+            commit_id=commit_id,
+        )
+
+    def apply_reviews(
+        self,
+        task_id: str,
+        *,
+        sample_set_ref: str | None = None,
+        decisions: list[ReviewDecision] | tuple[ReviewDecision, ...],
+        expected_revision: int | None = None,
+        new_version: str | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        from sprint.engine.workflows.samples import apply_reviews as _wf_apply
+
+        return _wf_apply(
+            self,
+            task_id,
+            sample_set_ref=sample_set_ref,
+            decisions=decisions,
+            expected_revision=expected_revision,
+            new_version=new_version,
+            commit_id=commit_id,
+        )
+
+    def add_samples(
+        self,
+        task_id: str,
+        *,
+        examples: list[dspy.Example] | tuple[dspy.Example, ...],
+        split: str = "train",
+        expected_revision: int | None = None,
+        new_version: str | None = None,
+        label_versions: Mapping[str, str] | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        from sprint.engine.workflows.samples import add_samples as _wf_add
+
+        return _wf_add(
+            self,
+            task_id,
+            examples=examples,
+            split=split,
+            expected_revision=expected_revision,
+            new_version=new_version,
+            label_versions=label_versions,
+            commit_id=commit_id,
+        )
 
     def _evaluate(
         self,
@@ -257,6 +471,7 @@ class HarnessEngine(ManagedTasks):
         sample_sets: Any = None,
         seal_search: Callable[[SearchResult], SearchResult] | None = None,
         seal_report: Callable[[EvaluationReport], None] | None = None,
+        precomputed_seed_validation: Any = None,
     ) -> SearchResult | OptimizationResult:
         self.execute_calls += 1
         if self._execute_hook is not None:
@@ -476,7 +691,7 @@ def _make_standard_task(
     include_test: bool = True,
     trust: str | None = "TRUSTED",
     with_rich_policy: bool = True,
-) -> tuple[ClassificationTask, ProgramDefinition]:
+) -> tuple[ClassificationTask, SpecDefinition]:
     target = ClassificationTarget("completeness", ("A", "B", "C"))
     spec = ClassificationProgramSpec(
         instructions="Classify review completeness.",
@@ -485,7 +700,7 @@ def _make_standard_task(
         enable_rationale_output=True,
         rationale_instructions="Cite the decisive cue.",
     )
-    definition = ProgramDefinition(
+    definition = SpecDefinition(
         definition_id="review-single-v1",
         feature_version="feat-v1",
         label_versions={target.name: "meaning-v1"},
@@ -643,9 +858,10 @@ def test_create_load_task_and_feedback_roundtrip() -> None:
     assert view.definition.seed_program_id == "prog-seed"
     assert view.definition.feature_version == "feat-v1"
     assert view.definition.label_versions == {"completeness": "meaning-v1"}
-    assert view.definition.profile_id == "prod-v1"
+    assert view.models.get("prod-v1").profile_id == "prod-v1"
     assert view.definition.seed == 42
     assert view.programs.get("prog-seed").program_id == "prog-seed"
+    assert view.specs.get("spec-seed").spec_id == "spec-seed"
     assert view.datasets.get("v1").version == "v1"
 
     # Unserializable closures/lambdas are rejected at create_task time.
@@ -665,7 +881,7 @@ def test_custom_factory_create_and_restore_enforcement() -> None:
     base_task, _ = _make_standard_task(with_rich_policy=False)
     custom_mod = _TwoStepModule(prefix="v1")
     custom_task = dataclasses.replace(base_task, program=custom_mod)
-    factory_def = ProgramDefinition(
+    factory_def = SpecDefinition(
         definition_id="two-step-v1",
         feature_version="feat-v1",
         label_versions={"completeness": "meaning-v1"},
@@ -743,11 +959,6 @@ def test_optimize_search_and_run_sealing_and_baseline_chaining() -> None:
     )
     created = engine.create_task("opt-task", task, definition=definition, profile="p1")
 
-    # Profile mismatch rejected before reservation or model calls.
-    with pytest.raises(AssetCompatibilityError):
-        engine.optimize("opt-task", mode="search", profile="wrong-profile")
-    assert engine.execute_calls == 0
-
     # mode="search"
     search_res = engine.optimize("opt-task", mode="search", expected_revision=created.revision)
     assert isinstance(search_res, SearchResult)
@@ -767,9 +978,10 @@ def test_optimize_search_and_run_sealing_and_baseline_chaining() -> None:
     assert all(c.program is None and c.program_id is not None for c in stored_search.candidates)
     cand1_pid = search_res.candidates[1].program_id
     assert cand1_pid is not None
-    asset1 = view.programs.get(cand1_pid)
-    assert asset1.search_run_id == search_res.run_id
-    assert asset1.candidate_id == "1"
+    prog1 = view.programs.get(cand1_pid)
+    spec1 = view.specs.get(prog1.spec_id)
+    assert spec1.search_run_id == search_res.run_id
+    assert spec1.candidate_id == "1"
 
     # mode="run" starting from candidate 1 as baseline_program_id
     opt_res = engine.optimize(
@@ -1409,7 +1621,7 @@ def test_sqlite_reopen_full_lifecycle(tmp_path: Path) -> None:
             predict_fn=_predict_by_instruction,
         )
         view = reader.load_task("sqlite-book")
-        assert view.definition.profile_id == "sql-v1"
+        assert view.models.get("sql-v1").profile_id == "sql-v1"
         assert view.runs.get(run_id).status == "SUCCEEDED"
         assert view.results.get(run_id).records(candidate_id="1").total_count == 3
 
@@ -1641,17 +1853,14 @@ def test_plain_predict_historical_revision_storage_none_and_lm_preflight() -> No
     writer = HarnessEngine(storage=storage, task_lm=None, reflection_lm=None)
     v1 = writer.create_task("plain-task", plain_task)
     assert v1.revision == 1
-    assert v1.definition.program_definition is None
-    assert v1.programs.get("prog-seed").contract.program_kind == "plain_predict"
+    assert v1.definition.spec_definition is None
+    assert v1.specs.get("spec-seed").contract.program_kind == "plain_predict"
 
-    # Pre-flight LM checks reject optimize/evaluate BEFORE reserving a run.
-    with pytest.raises(ValueError, match="task_lm"):
+    # Pre-flight gateway checks reject optimize/evaluate BEFORE reserving a run.
+    with pytest.raises(ValueError, match="ModelGateway"):
         writer.optimize("plain-task", mode="search")
-    with pytest.raises(ValueError, match="task_lm"):
+    with pytest.raises(ValueError, match="ModelGateway"):
         writer.evaluate_program("plain-task", program_id="prog-seed", split="test")
-    writer_no_ref = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=None)
-    with pytest.raises(ValueError, match="reflection_lm"):
-        writer_no_ref.optimize("plain-task", mode="search")
     assert writer.load_task("plain-task").revision == 1
 
     # Run optimization then verify historical revision=1 read still reflects initial state.
@@ -1948,3 +2157,220 @@ def test_replay_candidate_ref_colon_collision_rejected_before_registration() -> 
         )
     first = engine.load_task("delim-task").results.get("meta")
     assert first.records().items == recs
+
+
+# ---------------------------------------------------------------------------
+# 11. v0.2 SprintEngine two-stage Plan -> execute() & baseline continuation
+# ---------------------------------------------------------------------------
+
+
+def _v02_mock_gateway(
+    task_labels: list[str],
+    reflection_instructions: list[str],
+) -> tuple[GatewayConfig, list[str]]:
+    from dspy._vendor.lm15.transports import TransportResponse
+
+    calls: list[str] = []
+    t_iter = iter(task_labels)
+    r_iter = iter(reflection_instructions)
+
+    class _Transport:
+        def stream(self, request: Any) -> TransportResponse:
+            if "/reflection/" in request.url:
+                calls.append("reflection")
+                content = {"new_instruction": next(r_iter)}
+                model = "refl-model"
+            else:
+                calls.append("task")
+                content = {"label": next(t_iter)}
+                model = "task-model"
+            payload = {
+                "id": "chatcmpl-v02",
+                "object": "chat.completion",
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(content, ensure_ascii=False),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
+            }
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            return TransportResponse(
+                status=200,
+                reason="OK",
+                headers=[("content-type", "application/json"), ("x-request-id", "req-v02")],
+                http_version="HTTP/1.1",
+                chunks=iter((raw,)),
+                release=lambda _done: None,
+            )
+
+    cfg = GatewayConfig(
+        endpoints={
+            "task-ep": EndpointConfig(
+                protocol="openai-chat",
+                base_url="https://task-gateway.example/v1",
+                api_key="ephemeral-not-stored",
+            ),
+            "refl-ep": EndpointConfig(
+                protocol="openai-chat",
+                base_url="https://reflection-gateway.example/reflection/v1",
+                api_key="ephemeral-not-stored",
+            ),
+        },
+        transport=_Transport(),
+    )
+    return cfg, calls
+
+
+def test_two_stage_plan_execute_sync_and_invalid_plan_rejection() -> None:
+    storage = MemoryTaskStorage()
+    gw_cfg, calls = _v02_mock_gateway(task_labels=["A", "C", "A"], reflection_instructions=[])
+    engine = SprintEngine(storage=storage, gateway=gw_cfg, runtime=RuntimeConfig(num_threads=1))
+    profile = ModelProfile(profile_id="v02-task", endpoint_id="task-ep", model="task-model")
+    missing_ep_profile = ModelProfile(
+        profile_id="v02-missing", endpoint_id="unknown-ep", model="task-model"
+    )
+    engine.models.register(profile)
+    engine.models.register(missing_ep_profile)
+
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    base_ds = Dataset(
+        train=[_row("tr-1", "Review one.", "C")],
+        validation=[_row("va-1", "Val one.", "A"), _row("va-2", "Val two.", "C")],
+        test=[_row("te-1", "Test one.", "A")],
+        version="v1",
+    )
+    classification = ClassificationTask(
+        program=dspy.Predict("review, synopsis -> label"),
+        targets=(target,),
+        dataset=base_ds,
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
+    )
+    task_a = engine.tasks.create("plan-task", classification, model_profile="v02-task")
+    task_b = engine.tasks.get("plan-task")
+
+    # No async .submit() API exists on any v0.2 Plan.
+    eval_plan = task_a.evaluate("prog-seed", split="validation")
+    assert eval_plan.ok is True
+    assert eval_plan.revision == 1
+    assert eval_plan.estimated_task_calls == 2
+    assert not hasattr(eval_plan, "submit")
+    assert calls == []
+    assert engine.tasks.get("plan-task").revision == 1
+
+    # Invalid plan (missing endpoint binding) rejects before touching storage or models.
+    task_a.programs.create("spec-seed", "v02-missing", program_id="prog-missing-ep")
+    task_rev2 = task_a.refresh()
+    bad_plan = task_rev2.evaluate("prog-missing-ep", split="validation")
+    assert bad_plan.ok is False
+    assert any("unknown-ep" in err for err in bad_plan.errors)
+    with pytest.raises(ValueError, match="unknown-ep"):
+        bad_plan.execute()
+    assert calls == []
+    assert engine.tasks.get("plan-task").revision == 2
+
+    # Stale plan built from revision 1 fails fast with RevisionConflictError before any LM call (INV-004).
+    stale_plan = task_b.evaluate("prog-seed", split="validation")
+    assert stale_plan.ok is True and stale_plan.revision == 1
+    with pytest.raises(RevisionConflictError):
+        stale_plan.execute()
+    assert calls == []
+
+    # Fresh plan from revision 2 executes synchronously and commits revision advanced.
+    fresh_plan = task_rev2.evaluate("prog-seed", split="validation")
+    report = fresh_plan.execute()
+    assert report.mean_score == 1.0
+    assert calls == ["task", "task"]
+    assert engine.tasks.get("plan-task").revision > 2
+
+
+def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
+    storage = MemoryTaskStorage()
+    gw_cfg, calls = _v02_mock_gateway(
+        task_labels=["A", "C", "A", "C", "A"] + ["A", "C", "A"],
+        reflection_instructions=["Inherited rule v1.", "Continued rule v2."],
+    )
+    engine = SprintEngine(
+        storage=storage,
+        gateway=gw_cfg,
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    task_profile = ModelProfile(profile_id="cont-task", endpoint_id="task-ep", model="task-model")
+    refl_profile = ModelProfile(profile_id="cont-refl", endpoint_id="refl-ep", model="refl-model")
+    engine.models.register(task_profile)
+    engine.models.register(refl_profile)
+
+    seed_pred = dspy.Predict("review, synopsis -> label")
+    seed_pred.signature = seed_pred.signature.with_instructions("Seed instruction.")
+    seed_pred.demos = [
+        dspy.Example(review="Demo review.", synopsis="", label="A").with_inputs("review", "synopsis")
+    ]
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    classification = ClassificationTask(
+        program=seed_pred,
+        targets=(target,),
+        dataset=Dataset(
+            train=[_row("tr-1", "Train review.", "C")],
+            validation=[_row("va-1", "Val review.", "A")],
+            version="v1",
+        ),
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(
+            max_metric_calls=4,
+            reflection_minibatch_size=1,
+            candidate_selection_strategy="pareto",
+            frontier_type="instance",
+            use_merge=False,
+            seed=0,
+        ),
+    )
+    task = engine.tasks.create("cont-task", classification, model_profile="cont-task")
+
+    # Initial optimization exports candidate 1 inheriting parent demos and mutating instructions.
+    first_plan = task.optimize(mode="search", reflection_profile="cont-refl")
+    first_res = first_plan.execute()
+    cand1 = first_res.candidates[1]
+    assert cand1.program_id is not None
+
+    task = task.refresh()
+    prog1 = task.programs.get(cand1.program_id)
+    spec1 = task.specs.get(prog1.spec_id)
+    assert "Inherited rule v1." in spec1.predictors[0].instructions
+    assert len(spec1.predictors[0].demos) == 1
+    assert spec1.predictors[0].demos[0]["review"] == "Demo review."
+    prior_run_before = task.runs.get(first_res.run_id)
+
+    # Continuation auto-reuses search:<first_run_id>:1 with 0 seed validation LM calls (INV-010, INV-012).
+    calls.clear()
+    cont_plan = task.optimize(
+        program_id=cand1.program_id,
+        mode="search",
+        optimizer=GEPAConfig(
+            max_metric_calls=3,
+            reflection_minibatch_size=1,
+            candidate_selection_strategy="pareto",
+            frontier_type="instance",
+            use_merge=False,
+            seed=0,
+        ),
+        reflection_profile="cont-refl",
+    )
+    assert cont_plan.ok is True
+    assert cont_plan.baseline_reuse.reused is True
+    assert cont_plan.baseline_reuse.source_kind == "search"
+    assert cont_plan.baseline_reuse.source_ref == f"search:{first_res.run_id}:{cand1.candidate_id}"
+    assert cont_plan.budget.seed_val_calls == 0
+
+    cont_res = cont_plan.execute()
+    assert cont_res.run_id != first_res.run_id
+    assert cont_res.runtime_statistics.task_requests == 3
+    assert calls.count("task") == 3
+    assert task.refresh().runs.get(first_res.run_id) == prior_run_before
+

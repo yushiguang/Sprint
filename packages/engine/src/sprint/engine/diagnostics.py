@@ -187,6 +187,8 @@ class EvidenceSource:
     records: Sequence[PredictionRecord] | None = None
     seen_sample_ids: frozenset[str] = field(default_factory=frozenset)
     source_ref: str | None = None
+    program_id: str | None = None
+    model_profile_digest: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.report, EvaluationReport):
@@ -196,6 +198,10 @@ class EvidenceSource:
         _require_nonblank(self.family_id, "family_id")
         if self.source_ref is not None:
             _require_nonblank(self.source_ref, "source_ref")
+        if self.program_id is not None:
+            _require_nonblank(self.program_id, "program_id")
+        if self.model_profile_digest is not None:
+            _require_nonblank(self.model_profile_digest, "model_profile_digest")
 
 
 @dataclass(frozen=True)
@@ -305,6 +311,9 @@ def diagnose_dataset(
     sources: Sequence[EvidenceSource | SearchEvidence] = (),
     contrast_library: ContrastLibrary | None = None,
     reference: tuple[str, str] | None = None,
+    *,
+    expected_program_id: str | None = None,
+    expected_model_profile_digest: str | None = None,
 ) -> DiagnosticReport:
     """Diagnose a versioned split; validation requires persisted search evidence."""
     if contrast_library is not None and not isinstance(contrast_library, ContrastLibrary):
@@ -350,7 +359,14 @@ def diagnose_dataset(
         examples_by_id[sid] = ex
         metadata_by_id[sid] = _extract_metadata(ex)
 
-    aligned_sources = align_sources(dataset, examples_by_id, ordered_targets, sources)
+    aligned_sources = align_sources(
+        dataset,
+        examples_by_id,
+        ordered_targets,
+        sources,
+        expected_program_id=expected_program_id,
+        expected_model_profile_digest=expected_model_profile_digest,
+    )
     ref_source = select_reference(aligned_sources, reference)
     effective_reference = ref_source.report_key if ref_source is not None else None
     source_refs = tuple(item.source_ref for item in aligned_sources)

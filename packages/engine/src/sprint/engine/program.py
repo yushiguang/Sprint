@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import re
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -32,23 +33,55 @@ DEFAULT_CONFIDENCE_INSTRUCTIONS = (
     "Confidence score between 0 and 1 for the selected label."
 )
 
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _FORBIDDEN_CONFIG_KEYS = frozenset(
     {
         "api_key",
         "apikey",
+        "api_key_env",
         "api_base",
+        "apibase",
         "base_url",
+        "baseurl",
+        "endpoint_url",
         "token",
         "access_token",
+        "auth_token",
         "refresh_token",
+        "oauth_token",
+        "bearer",
         "secret",
+        "client_secret",
         "password",
+        "passwd",
         "authorization",
+        "proxy_authorization",
         "headers",
+        "default_headers",
         "credentials",
+        "credential",
         "cookie",
+        "set_cookie",
+        "x_api_key",
+        "http_client",
+        "transport",
         "lm",
+        "engine",
     }
+)
+_FORBIDDEN_CONFIG_SUBSTRINGS = (
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "token",
+    "authorization",
+    "cookie",
+    "credential",
+    "base_url",
+    "api_base",
+    "endpoint_url",
+    "headers",
 )
 
 _BASE_TYPE_TO_ID: dict[Any, str] = {
@@ -163,9 +196,9 @@ def validate_safe_config(config: Mapping[str, Any], *, context: str = "config") 
     for key, value in config.items():
         if not isinstance(key, str) or not key.strip():
             raise ProgramContractError(f"{context} keys must be nonblank strings")
-        lowered = key.strip().lower()
+        lowered = key.strip().lower().replace("-", "_")
         if lowered in _FORBIDDEN_CONFIG_KEYS or any(
-            secret in lowered for secret in ("api_key", "secret", "password", "token", "credential")
+            secret in lowered for secret in _FORBIDDEN_CONFIG_SUBSTRINGS
         ):
             raise ProgramContractError(f"Credential or runtime key {key!r} is forbidden in {context}")
         cleaned[key] = _validate_json_value(value, context=f"{context}.{key}")
@@ -173,7 +206,11 @@ def validate_safe_config(config: Mapping[str, Any], *, context: str = "config") 
 
 
 def _validate_json_value(value: Any, *, context: str) -> Any:
-    if value is None or type(value) in (bool, int, str):
+    if value is None or type(value) in (bool, int):
+        return value
+    if type(value) is str:
+        if _URL_SCHEME_RE.match(value.strip()):
+            raise ProgramContractError(f"URL value is forbidden in {context}")
         return value
     if type(value) is float:
         if not math.isfinite(value):
