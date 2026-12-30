@@ -189,6 +189,40 @@ def _inherits_from(
     return False
 
 
+def _wire_admission(paths: HarnessPaths, package: str) -> dict[str, str]:
+    """Read the same literal (module, name, kind) rows used by Codec, without imports."""
+    path = paths.engine_pkg_dir / "_wire_types.py"
+    if not path.is_file():
+        raise ValueError(f"Missing wire admission table: {path}")
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tables = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "WIRE_TYPES" for t in node.targets)
+    ]
+    if len(tables) != 1 or not isinstance(tables[0], ast.Tuple) or not tables[0].elts:
+        raise ValueError("Expected a single non-empty WIRE_TYPES admission tuple")
+    admitted: dict[str, str] = {}
+    for row in tables[0].elts:
+        if not isinstance(row, ast.Tuple) or len(row.elts) != 3:
+            raise ValueError("Invalid wire admission row")
+        module, name, kind = _eval_literal(row)
+        if (
+            not isinstance(module, str)
+            or not module.startswith(f"{package}.")
+            or not isinstance(name, str)
+            or not _ALLOWED_NAME_RE.fullmatch(name)
+            or kind not in ("dataclass", "enum")
+        ):
+            raise ValueError(f"Invalid wire admission for {module}.{name}")
+        key = f"{module}.{name}"
+        if key in admitted:
+            raise ValueError(f"Duplicate wire admission for {key}")
+        admitted[key] = kind
+    return admitted
+
+
 def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
     """Extract the complete deterministic storage wire schema from source ASTs."""
     constants = extract_persistence_constants(paths.persistence_file)
@@ -215,9 +249,20 @@ def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
             bases_by_key[key] = bases
             short_to_keys.setdefault(stmt.name, []).append(key)
 
+    persistence = _module_name_from_path(paths.persistence_file, paths.engine_src_dir)
+    # A standalone schema without a Codec can declare its records directly in
+    # the persistence file. An engine codec always requires explicit admission.
+    admission = (
+        _wire_admission(paths, package)
+        if f"{persistence}.Codec" in class_nodes or (paths.engine_pkg_dir / "_wire_types.py").exists()
+        else None
+    )
     wire_types: dict[str, dict[str, Any]] = {}
     for key, (mod_name, class_node) in sorted(class_nodes.items()):
-        if not (mod_name == package or mod_name.startswith(f"{package}.")):
+        if admission is None:
+            if mod_name != persistence:
+                continue
+        elif key not in admission:
             continue
         if _inherits_from(key, _DSPY_MODULE_BASES, bases_by_key, short_to_keys):
             continue
@@ -226,6 +271,10 @@ def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
         is_enum = _inherits_from(key, _STR_ENUM_BASES, bases_by_key, short_to_keys)
         if not (is_dc or is_enum):
             continue
+        if admission is not None:
+            expected = admission.pop(key)
+            if is_dc != (expected == "dataclass") or is_enum != (expected == "enum"):
+                raise ValueError(f"Wire admission kind mismatch for {key}: expected {expected}")
 
         wire_module = wire_package + mod_name.removeprefix(package)
         wire_id = f"{wire_module}.{class_node.name}"
@@ -243,6 +292,9 @@ def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
                 "name": class_node.name,
                 "fields": _dataclass_fields(class_node),
             }
+
+    if admission:
+        raise ValueError(f"Missing or invalid wire admission definitions: {', '.join(sorted(admission))}")
 
     return {
         "allowed_builtin_types": constants["allowed_builtin_types"],

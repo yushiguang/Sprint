@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
@@ -13,6 +13,7 @@ import dspy
 import pytest
 from dspy.lm15 import Usage
 
+from sprint.engine import ObserverConfig, _contracts
 from sprint.engine._contracts import (
     ClassificationTarget,
     ClassificationTask,
@@ -23,6 +24,8 @@ from sprint.engine._contracts import (
     Program,
     RuntimeConfig,
 )
+from sprint.engine._integrations.callbacks import SearchSnapshot, SearchStatistics
+from sprint.engine._lm15_gateway import InterceptedExchange
 from sprint.engine._persistence import (
     OBJECT_REF_PREFIX,
     SCHEMA_VERSION,
@@ -35,6 +38,14 @@ from sprint.engine._persistence import (
     encode_cursor,
     encode_object_envelope,
     encode_root_envelope,
+)
+from sprint.engine._wire_types import WIRE_TYPES
+from sprint.engine.gateway import (
+    AttemptRecord,
+    EndpointConfig,
+    GatewayConfig,
+    ModelCallExchange,
+    summarize_attempts,
 )
 from sprint.engine.results import (
     EvaluationResult,
@@ -245,6 +256,171 @@ def _roundtrip(value: Any, *, extra_types: tuple[type, ...] = ()) -> Any:
     codec = Codec(extra_types=extra_types)
     ref, raw = encode_object_envelope("task-1", value, codec=codec)
     return decode_object_envelope("task-1", ref, raw, codec=codec)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        EndpointConfig("openai-chat", "https://example.invalid", api_key="private-marker"),
+        GatewayConfig(),
+        ObserverConfig(),
+        ModelCallExchange(
+            run_id="run",
+            phase="EVALUATING",
+            role="task",
+            endpoint_id="ep",
+            model="m",
+            request_id="request",
+            attempt_id="attempt",
+            attempt_no=1,
+            method="POST",
+            url="https://example.invalid",
+            request_headers={},
+            request_body="private-marker",
+            response_status=200,
+            response_headers={},
+            response_body="private-marker",
+            usage=Usage(),
+            elapsed_seconds=0.1,
+            outcome="ok",
+        ),
+        InterceptedExchange(
+            "POST", "https://example.invalid", {}, "private-marker", 200, {}, "private-marker", None
+        ),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_runtime_only_types_rejected_by_codec(value: Any) -> None:
+    codec = Codec()
+    cls = type(value)
+    # Recreate an otherwise valid pre-correction payload without encoding the forbidden type.
+    raw = {
+        TYPE_TAG: "dataclass",
+        "module": cls.__module__,
+        "name": cls.__qualname__,
+        "fields": {f.name: codec.encode(getattr(value, f.name)) for f in fields(value) if f.init},
+    }
+    for obj in (value, {"nested": [RuntimeStatistics(attempts=(value,))]}):
+        with pytest.raises(SerializationError) as write_error:
+            encode_object_envelope("task-1", obj)
+        assert "private-marker" not in str(write_error.value)
+    nested = codec.encode(RuntimeStatistics())
+    nested["fields"]["attempts"]["items"].append(raw)
+    for payload in (raw, {"nested": [nested]}):
+        with pytest.raises(StorageCorruptionError, match="allowlist") as read_error:
+            codec.decode(payload)
+        assert "private-marker" not in str(read_error.value)
+    with pytest.raises(TypeError):
+        Codec(extra_types=(cls,))
+    with pytest.raises(TypeError):
+        Codec(extra_types=(type("ExternalSubclass", (cls,), {}),))
+
+
+def test_wire_admission_requires_canonical_identity_and_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codec = Codec()
+    for module, name, kind in WIRE_TYPES:
+        cls = codec._resolve_type(module, name, expect=kind)
+        assert (cls.__module__, cls.__qualname__) == (module, name)
+
+    future = StrEnum("FutureStatus", {"OK": "ok"}, module=_contracts.__name__)
+    monkeypatch.setattr(_contracts, "FutureStatus", future, raising=False)
+    with pytest.raises(SerializationError):
+        codec.encode({future.OK: "not admitted"})
+    with pytest.raises(StorageCorruptionError):
+        codec.decode(
+            {TYPE_TAG: "enum", "module": future.__module__, "name": future.__name__, "value": "ok"}
+        )
+
+    for module, name in (
+        ("sprint.engine._contracts", "FutureRecord"),
+        ("sprint.engine._contracts", "RuntimeConfig"),
+        ("sprint.engine.gateway", "EndpointConfig"),
+        ("classification_engine.results", "LegacyRecord"),
+        ("dspy.lm15", "Usage"),
+    ):
+        impostor = type(name, (_UnlistedRecord,), {"__module__": module})
+        if name == "FutureRecord":
+            monkeypatch.setattr(_contracts, name, impostor, raising=False)
+            with pytest.raises(StorageCorruptionError):
+                codec.decode(
+                    {TYPE_TAG: "dataclass", "module": module, "name": name, "fields": {"value": 1}}
+                )
+        with pytest.raises(SerializationError):
+            codec.encode(impostor(1))
+        with pytest.raises(TypeError):
+            Codec(extra_types=(impostor,))
+
+    raw = codec.encode(RuntimeConfig())
+    with pytest.raises(StorageCorruptionError):
+        codec.decode({**raw, "module": "sprint.engine"})  # Re-export.
+    with pytest.raises(StorageCorruptionError):
+        codec.decode({TYPE_TAG: "enum", "module": raw["module"], "name": raw["name"], "value": "x"})
+    monkeypatch.setattr(_contracts, "RuntimeConfig", ObserverConfig)
+    with pytest.raises(SerializationError):
+        codec.encode(RuntimeConfig())
+    with pytest.raises(StorageCorruptionError):
+        codec.decode(raw)
+
+
+def test_unlisted_wire_id_rejected_before_module_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_import(name: str) -> None:
+        pytest.fail(f"Attempted import of unlisted module {name}")
+
+    monkeypatch.setattr("sprint.engine._persistence.importlib.import_module", unexpected_import)
+    with pytest.raises(StorageCorruptionError, match="allowlist"):
+        Codec().decode(
+            {
+                TYPE_TAG: "dataclass",
+                "module": "sprint.engine.future",
+                "name": "Unknown",
+                "fields": {},
+            }
+        )
+
+
+def test_wire_admission_keeps_metering_and_search_values() -> None:
+    attempt = AttemptRecord(
+        run_id="run",
+        phase="EVALUATING",
+        role="task",
+        model="m",
+        request_id="req",
+        attempt_id="a",
+        attempt_no=1,
+        outcome="ok",
+        usage=Usage(input_tokens=2, output_tokens=3),
+        elapsed_seconds=0.5,
+        http_status=200,
+        model_profile_id="p",
+    )
+    runtime = RuntimeStatistics(task_requests=1, attempts=(attempt,))
+    values = (
+        RuntimeConfig(num_threads=2),
+        ModelProfile("p", "ep", "m"),
+        runtime,
+        summarize_attempts(runtime.attempts),
+        SearchSnapshot(0, 1, 1, 0.5, runtime),
+        SearchStatistics(
+            budget_limit=3,
+            metric_calls=1,
+            num_full_val_evals=1,
+            stop_reason="BUDGET",
+            iterations=0,
+            candidates=1,
+            skipped_iterations=0,
+            accepted_proposals=0,
+            rejected_proposals=0,
+            merge_attempts=0,
+            merge_accepted=0,
+            merge_rejected=0,
+            failed_iterations=0,
+            unknown_iterations=0,
+        ),
+    )
+    assert _roundtrip(values) == values
+    assert _roundtrip(_UnlistedEnum.A, extra_types=(_UnlistedEnum,)) is _UnlistedEnum.A
 
 
 def test_primitives_and_containers_roundtrip() -> None:
