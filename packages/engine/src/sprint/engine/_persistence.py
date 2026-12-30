@@ -10,15 +10,17 @@ import importlib
 import json
 import math
 import re
+import sys
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
 from types import MappingProxyType, UnionType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import dspy
 from dspy.lm15 import Usage
 
+from sprint.engine._wire_types import WIRE_TYPES
 from sprint.engine.storage import (
     CommitConflictError,
     CommitUnconfirmed,
@@ -83,10 +85,20 @@ ROOT_MAP_KEYS = (
 )
 OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records", "validation_records", "run_metadata")
 
-_ALLOWED_MODULE_RE = re.compile(r"^sprint\.engine(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _WIRE_PACKAGE = "sprint.engine"
 _PACKAGE = "sprint.engine"
-_ALLOWED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ADMITTED_TYPES = frozenset(WIRE_TYPES)
+# Method-only interfaces for EvaluationPolicy values, never wire IDs themselves.
+_POLICY_PROTOCOLS = frozenset(
+    {
+        "sprint.engine.scoring.Scorer",
+        "sprint.engine.scoring.ScoreAggregator",
+        "sprint.engine.metrics.EvaluationMetric",
+        "sprint.engine.metrics.ObjectiveMetric",
+        "sprint.engine.feedback.FeedbackProvider",
+        "sprint.engine.feedback.ContrastRetriever",
+    }
+)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ALLOWED_BUILTIN_TYPES: dict[str, Any] = {
@@ -163,6 +175,31 @@ def _require_nonblank(name: str, value: Any) -> str:
     return value
 
 
+def _check_extension_lineage(cls: type) -> None:
+    """Allow policy interfaces as bases, never reserved IDs or inherited engine state."""
+    if cls.__module__ == "builtins":
+        raise TypeError("extra_types cannot claim a builtin type ID")
+    for base in cls.__mro__:
+        path = f"{base.__module__}.{base.__qualname__}"
+        if base is not Usage and not path.startswith(
+            (f"{_PACKAGE}.", "classification_engine.", "dspy.lm15.")
+        ):
+            continue
+        # Check the actual definition without importing upper layers. A protocol
+        # alongside an unsafe second base must not exempt the rest of the MRO.
+        module = sys.modules.get(base.__module__)
+        if (
+            base is not cls
+            and path in _POLICY_PROTOCOLS
+            and Protocol in base.__bases__
+            and not dataclasses.is_dataclass(base)
+            and module is not None
+            and vars(module).get(base.__qualname__) is base
+        ):
+            continue
+        raise TypeError("extra_types cannot extend or replace reserved wire types")
+
+
 class Codec:
     """Safe allowlisted JSON codec for classification engine persistence values.
 
@@ -175,9 +212,8 @@ class Codec:
     - ``dspy.Example`` (preserving ``_input_keys`` via ``.with_inputs(...)``)
     - ``dspy.Prediction``
     - ``dspy.lm15.Usage``
-    - Allowlisted ``StrEnum`` and ``dataclass`` types defined under
-      ``sprint.engine`` (plus any types explicitly passed via
-      ``extra_types``).
+    - Explicit v2 ``StrEnum`` and ``dataclass`` definitions, plus external
+      value types registered via ``extra_types``.
 
     Explicitly forbidden:
     - Live ``dspy.Module`` instances (must be stripped before persistence)
@@ -187,18 +223,19 @@ class Codec:
 
     def __init__(self, extra_types: Iterable[type] = ()) -> None:
         self._extra_by_key: dict[tuple[str, str], type] = {}
-        self._extra_set: set[type] = set()
         for cls in extra_types:
             if not isinstance(cls, type):
                 raise TypeError(f"extra_types entries must be types, got {type(cls).__name__}")
             if issubclass(cls, dspy.Module):
                 raise TypeError("dspy.Module subclasses cannot be allowlisted for serialization")
+            _check_extension_lineage(cls)
             if not (dataclasses.is_dataclass(cls) or issubclass(cls, StrEnum)):
                 raise TypeError(
                     f"extra_types entry {cls!r} must be a dataclass or StrEnum subclass"
                 )
-            self._extra_by_key[(cls.__module__, cls.__qualname__)] = cls
-            self._extra_set.add(cls)
+            key = (cls.__module__, cls.__qualname__)
+            if self._extra_by_key.setdefault(key, cls) is not cls:
+                raise TypeError("Conflicting extra_types definitions for the same wire ID")
 
     def encode(self, value: Any) -> Any:
         return self._encode(value, depth=0, path="$")
@@ -206,63 +243,46 @@ class Codec:
     def decode(self, raw: Any) -> Any:
         return self._decode(raw, depth=0, path="$")
 
-    def _is_allowlisted_dataclass(self, cls: type) -> tuple[str, str] | None:
+    def _wire_identity(self, cls: type) -> tuple[str, str] | None:
         if cls is Usage:
             return ("dspy.lm15", "Usage")
-        if issubclass(cls, dspy.Module):
+        module_name, name = cls.__module__, cls.__qualname__
+        if self._extra_by_key.get((module_name, name)) is cls:
+            return (module_name, name)
+        kind = "enum" if issubclass(cls, StrEnum) else "dataclass"
+        if (module_name, name, kind) not in _ADMITTED_TYPES:
             return None
-        if (
-            _ALLOWED_MODULE_RE.match(cls.__module__)
-            and _ALLOWED_NAME_RE.match(cls.__qualname__)
-        ):
-            return (_WIRE_PACKAGE + cls.__module__.removeprefix(_PACKAGE), cls.__qualname__)
-        if cls in self._extra_set:
-            return (cls.__module__, cls.__qualname__)
-        return None
-
-    def _is_allowlisted_enum(self, cls: type) -> tuple[str, str] | None:
-        if not issubclass(cls, StrEnum):
+        module = sys.modules.get(module_name)
+        if module is None or vars(module).get(name) is not cls or cls.__name__ != name:
             return None
-        if (
-            _ALLOWED_MODULE_RE.match(cls.__module__)
-            and _ALLOWED_NAME_RE.match(cls.__qualname__)
-        ):
-            return (_WIRE_PACKAGE + cls.__module__.removeprefix(_PACKAGE), cls.__qualname__)
-        if cls in self._extra_set:
-            return (cls.__module__, cls.__qualname__)
-        return None
+        return (module_name, name)
 
     def _resolve_type(self, module_name: str, type_name: str, *, expect: str) -> type:
         if type(module_name) is not str or type(type_name) is not str:
             raise StorageCorruptionError("Invalid encoded type metadata")
-        if (module_name, type_name) in self._extra_by_key:
-            cls = self._extra_by_key[(module_name, type_name)]
-        elif expect == "dataclass" and module_name == "dspy.lm15" and type_name == "Usage":
+        key = (module_name, type_name)
+        if key in self._extra_by_key:
+            cls = self._extra_by_key[key]
+        elif expect == "dataclass" and key == ("dspy.lm15", "Usage"):
             cls = Usage
-        elif _ALLOWED_MODULE_RE.match(module_name) and _ALLOWED_NAME_RE.match(type_name):
+        elif (module_name, type_name, expect) in _ADMITTED_TYPES:
             try:
                 module = importlib.import_module(module_name)
             except Exception as exc:
                 raise StorageCorruptionError(
                     f"Allowlisted module {module_name!r} could not be imported"
                 ) from exc
-            candidate = getattr(module, type_name, None)
-            if (
-                not isinstance(candidate, type)
-                or candidate.__module__ != module_name
-                or candidate.__qualname__ != type_name
-            ):
-                raise StorageCorruptionError(
-                    f"Type {module_name}.{type_name} is not a valid allowlisted definition"
-                )
+            candidate = vars(module).get(type_name)
+            if not isinstance(candidate, type):
+                raise StorageCorruptionError("Missing allowlisted type definition")
             cls = candidate
         else:
-            raise StorageCorruptionError(
-                f"Type {module_name}.{type_name} is not in the deserialization allowlist"
-            )
+            raise StorageCorruptionError("Type is not in the deserialization allowlist")
 
+        if self._wire_identity(cls) != key:
+            raise StorageCorruptionError("Non-canonical allowlisted type definition")
         if expect == "dataclass":
-            if not dataclasses.is_dataclass(cls) or issubclass(cls, dspy.Module):
+            if not dataclasses.is_dataclass(cls) or issubclass(cls, (dspy.Module, StrEnum)):
                 raise StorageCorruptionError(
                     f"Type {module_name}.{type_name} is not an allowlisted dataclass"
                 )
@@ -276,7 +296,7 @@ class Codec:
         if key is None or type(key) in (bool, int, str):
             return
         if isinstance(key, StrEnum):
-            if self._is_allowlisted_enum(type(key)) is None:
+            if self._wire_identity(type(key)) is None:
                 raise SerializationError(
                     f"Non-allowlisted StrEnum key {type(key)!r} at {path}"
                 )
@@ -306,7 +326,7 @@ class Codec:
                 raise SerializationError(f"Non-finite float {value!r} is not allowed at {path}")
             return value
         if isinstance(value, StrEnum):
-            ident = self._is_allowlisted_enum(val_type)
+            ident = self._wire_identity(val_type)
             if ident is None:
                 raise SerializationError(
                     f"StrEnum {val_type.__module__}.{val_type.__qualname__} is not allowlisted at {path}"
@@ -401,7 +421,7 @@ class Codec:
             return {TYPE_TAG: "mapping", "entries": [pair[1] for pair in entries]}
 
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            ident = self._is_allowlisted_dataclass(val_type)
+            ident = self._wire_identity(val_type)
             if ident is None:
                 raise SerializationError(
                     f"Dataclass {val_type.__module__}.{val_type.__qualname__} "

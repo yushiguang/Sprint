@@ -10,13 +10,16 @@ import dspy
 from .._contracts import Dataset
 from .._managed import (
     ManagedTasks,
+    TaskDefinition,
     _deterministic_ref,
     _next_dataset_version,
     _require_nonblank,
     _update_contrast_library_for_next_train,
 )
+from .._persistence import Repository
+from .._runtime import ExecutionContext
 from ..data import validate_dataset
-from ..diagnostics import DiagnosticReport, EvidenceSource, diagnose_dataset
+from ..diagnostics import DiagnosticPolicy, DiagnosticReport, EvidenceSource, diagnose_dataset
 from ..evidence import SearchEvidence
 from ..sample_sets import (
     ReviewDecision,
@@ -32,33 +35,27 @@ from ..storage import (
 )
 from ..tasks import Task
 from . import validation
+from ._preparation import validate_publication
+from ._publication import publish, stage
 
 
-def diagnose(
+def _prepare_diagnosis(
     engine: ManagedTasks,
-    task_id: str,
+    repo: Repository,
     *,
     plan: SampleSetPlan,
-    dataset_version: str | None = None,
-    expected_revision: int | None = None,
-    ref: str | None = None,
-    commit_id: str | None = None,
-) -> DiagnosticReport:
-    """Run offline diagnostics over persisted development reports and publish sample sets."""
-    _require_nonblank("task_id", task_id)
+    dataset_version: str | None,
+    ref: str | None,
+    commit_id: str | None,
+) -> tuple[DiagnosticReport, str, str]:
     if not isinstance(plan, SampleSetPlan):
         raise TypeError(f"plan must be a SampleSetPlan, got {type(plan).__name__}")
+    if not isinstance(plan.policy, DiagnosticPolicy):
+        raise TypeError("plan.policy must be a DiagnosticPolicy")
     if dataset_version is not None:
         _require_nonblank("dataset_version", dataset_version)
     if ref is not None:
         _require_nonblank("ref", ref)
-
-    repo, locked_revision = engine._open_repo_at(
-        task_id,
-        expected_revision=expected_revision,
-        require_idle=True,
-        commit_id=commit_id,
-    )
     task_def, dataset = engine._snapshot(repo, dataset_version)
     effective_ds_ver = dataset_version or task_def.current_dataset_version
     eval_ds = dataset.partition(plan.split)
@@ -67,9 +64,7 @@ def diagnose(
     if plan.split == "validation":
         sources = validation.search_evidence(repo, plan.source_refs, effective_ds_ver)
     else:
-        sources = engine._build_evidence_sources(
-            repo, plan, dataset_version=effective_ds_ver
-        )
+        sources = engine._build_evidence_sources(repo, plan, dataset_version=effective_ds_ver)
     raw_diag = diagnose_dataset(
         dataset=eval_ds,
         targets=task_def.targets,
@@ -89,62 +84,126 @@ def diagnose(
     )
     published_sample_set = dataclasses.replace(raw_diag.sample_sets, ref=pub_ref)
     published_diag = dataclasses.replace(raw_diag, sample_sets=published_sample_set)
-
-    ss_obj_ref = repo.put(published_sample_set)
-    diag_obj_ref = repo.put(published_diag)
-
-    existing_ss = repo.root["samples"].get(pub_ref)
-    existing_diag = repo.root["diagnostics"].get(pub_ref)
-    if existing_ss is not None or existing_diag is not None:
-        if existing_ss != ss_obj_ref or existing_diag != diag_obj_ref:
-            raise CommitConflictError(
-                task_id,
-                pub_ref,
-                f"Sample set ref {pub_ref!r} already exists with different content",
-            )
-        # Identical immutable publication already committed -> idempotent return.
-        return published_diag
-
-    repo.root["samples"][pub_ref] = ss_obj_ref
-    repo.root["diagnostics"][pub_ref] = diag_obj_ref
     effective_commit_id = (
         _require_nonblank("commit_id", commit_id)
         if commit_id is not None
-        else f"diagnose:{pub_ref}:{locked_revision}"
+        else f"diagnose:{pub_ref}:{repo.revision}"
     )
-    repo.commit(locked_revision, commit_id=effective_commit_id)
-    return published_diag
+    if (pub_ref in repo.root["samples"]) != (pub_ref in repo.root["diagnostics"]):
+        raise CommitConflictError(repo.task_id, pub_ref, "Incomplete sample set publication")
+    validate_publication(
+        engine._require_storage(),
+        repo,
+        effective_commit_id,
+        (("samples", pub_ref, published_sample_set), ("diagnostics", pub_ref, published_diag)),
+    )
+    return published_diag, pub_ref, effective_commit_id
 
 
-def apply_reviews(
+def diagnose(
     engine: ManagedTasks,
     task_id: str,
     *,
-    sample_set_ref: str | None = None,
-    decisions: Sequence[ReviewDecision],
+    plan: SampleSetPlan,
+    dataset_version: str | None = None,
     expected_revision: int | None = None,
-    new_version: str | None = None,
+    ref: str | None = None,
     commit_id: str | None = None,
-) -> Task:
-    """Apply human review decisions, isolate pending rows/groups, and commit a new snapshot."""
+    context: ExecutionContext | None = None,
+) -> DiagnosticReport:
+    """Run offline diagnostics over persisted development reports and publish sample sets."""
     _require_nonblank("task_id", task_id)
-    if sample_set_ref is not None:
-        _require_nonblank("sample_set_ref", sample_set_ref)
-    if new_version is not None:
-        _require_nonblank("new_version", new_version)
-
     repo, locked_revision = engine._open_repo_at(
         task_id,
         expected_revision=expected_revision,
         require_idle=True,
         commit_id=commit_id,
     )
-    task_def = engine._load_definition(repo)
+    published_diag, pub_ref, effective_commit_id = _prepare_diagnosis(
+        engine,
+        repo,
+        plan=plan,
+        dataset_version=dataset_version,
+        ref=ref,
+        commit_id=commit_id,
+    )
+    if pub_ref in repo.root["diagnostics"]:
+        return published_diag
+    repo.root["samples"][pub_ref] = stage(context, repo, published_diag.sample_sets)
+    repo.root["diagnostics"][pub_ref] = stage(context, repo, published_diag)
+    publish(context, repo, locked_revision, effective_commit_id)
+    return published_diag
+
+
+@dataclasses.dataclass(frozen=True)
+class _DatasetUpdate:
+    definition: TaskDefinition
+    dataset: Dataset
+    commit_id: str
+
+    def publish(
+        self, engine: ManagedTasks, repo: Repository, context: ExecutionContext | None
+    ) -> Task:
+        version = self.definition.current_dataset_version
+        repo.root["datasets"][version] = stage(context, repo, self.dataset)
+        repo.root["definition"] = stage(context, repo, self.definition)
+        publish(context, repo, repo.revision, self.commit_id)
+        return repo.view()._bind_engine(engine)
+
+
+def _prepare_update(
+    engine: ManagedTasks,
+    repo: Repository,
+    definition: TaskDefinition,
+    dataset: Dataset,
+    commit_id: str,
+) -> _DatasetUpdate:
+    version = definition.current_dataset_version
+    if version in repo.root["datasets"]:
+        raise CommitConflictError(
+            repo.task_id,
+            version,
+            f"Dataset version {version!r} already exists in task {repo.task_id!r}",
+        )
+    spec = definition.spec_definition
+    validate_dataset(
+        dataset,
+        definition.targets,
+        require_test=False,
+        input_specs=spec.spec.inputs if spec and spec.spec else None,
+        contrast_library=definition.contrast_library,
+        objectives=definition.evaluation.objectives,
+        feature_version=definition.feature_version,
+    )
+    validate_publication(
+        engine._require_storage(),
+        repo,
+        commit_id,
+        (("datasets", version, dataset),),
+        definition=definition,
+    )
+    return _DatasetUpdate(definition, dataset, commit_id)
+
+
+def _prepare_reviews(
+    engine: ManagedTasks,
+    repo: Repository,
+    *,
+    sample_set_ref: str | None = None,
+    decisions: Sequence[ReviewDecision],
+    new_version: str | None = None,
+    commit_id: str | None = None,
+) -> _DatasetUpdate | None:
+    task_id = repo.task_id
+    if sample_set_ref is not None:
+        _require_nonblank("sample_set_ref", sample_set_ref)
+    if new_version is not None:
+        _require_nonblank("new_version", new_version)
+
+    if commit_id is not None:
+        _require_nonblank("commit_id", commit_id)
+    task_def, current_dataset = engine._snapshot(repo, None)
     current_ver = task_def.current_dataset_version
-    ds_ref = repo.root["datasets"].get(current_ver)
-    if ds_ref is None:
-        raise ObjectNotFoundError(task_id, f"datasets:{current_ver}")
-    current_dataset: Dataset = repo.get(ds_ref)
 
     sample_set: SampleSetResult | None = None
     if sample_set_ref is not None:
@@ -156,6 +215,8 @@ def apply_reviews(
             raise StorageCorruptionError(
                 f"Sample set {sample_set_ref!r} decoded to {type(sample_set).__name__}"
             )
+        if sample_set.ref != sample_set_ref:
+            raise StorageCorruptionError(f"Sample set identity mismatch for {sample_set_ref!r}")
         if sample_set.split == "validation":
             raise ValueError("Search validation samples cannot be used for train reviews")
         if sample_set.snapshot_ref != current_ver:
@@ -191,56 +252,69 @@ def apply_reviews(
         and next_dataset.validation == current_dataset.validation
         and next_dataset.test == current_dataset.test
     ):
-        return repo.view()._bind_engine(engine)
+        if commit_id is not None and engine._require_storage().find_commit(task_id, commit_id):
+            raise CommitConflictError(task_id, commit_id, "Commit ID already used for a mutation")
+        return None
 
     next_library = _update_contrast_library_for_next_train(
         task_def.contrast_library, next_dataset.train, candidate_version
     )
-    input_specs = (
-        task_def.spec_definition.spec.inputs
-        if task_def.spec_definition is not None
-        and task_def.spec_definition.spec is not None
-        else None
-    )
-    validate_dataset(
-        next_dataset,
-        task_def.targets,
-        require_test=False,
-        input_specs=input_specs,
-        contrast_library=next_library,
-        objectives=task_def.evaluation.objectives,
-        feature_version=task_def.feature_version,
-    )
-
     updated_def = dataclasses.replace(
         task_def,
         current_dataset_version=candidate_version,
         contrast_library=next_library,
     )
-    repo.root["datasets"][candidate_version] = repo.put(next_dataset)
-    repo.root["definition"] = repo.put(updated_def)
-    effective_commit_id = (
-        _require_nonblank("commit_id", commit_id)
-        if commit_id is not None
-        else f"apply-reviews:{candidate_version}:{locked_revision}"
+    return _prepare_update(
+        engine,
+        repo,
+        updated_def,
+        next_dataset,
+        commit_id or f"apply-reviews:{candidate_version}:{repo.revision}",
     )
-    repo.commit(locked_revision, commit_id=effective_commit_id)
-    return repo.view()._bind_engine(engine)
 
 
-def add_samples(
+def apply_reviews(
     engine: ManagedTasks,
     task_id: str,
     *,
+    sample_set_ref: str | None = None,
+    decisions: Sequence[ReviewDecision],
+    expected_revision: int | None = None,
+    new_version: str | None = None,
+    commit_id: str | None = None,
+    context: ExecutionContext | None = None,
+) -> Task:
+    """Apply human review decisions, isolate pending rows/groups, and commit a new snapshot."""
+    _require_nonblank("task_id", task_id)
+    repo, _ = engine._open_repo_at(
+        task_id,
+        expected_revision=expected_revision,
+        require_idle=True,
+        commit_id=commit_id,
+    )
+    update = _prepare_reviews(
+        engine,
+        repo,
+        sample_set_ref=sample_set_ref,
+        decisions=decisions,
+        new_version=new_version,
+        commit_id=commit_id,
+    )
+    if update is None:
+        return repo.view()._bind_engine(engine)
+    return update.publish(engine, repo, context)
+
+
+def _prepare_additions(
+    engine: ManagedTasks,
+    repo: Repository,
+    *,
     examples: Sequence[dspy.Example],
     split: str = "train",
-    expected_revision: int | None = None,
     new_version: str | None = None,
     label_versions: Mapping[str, str] | None = None,
     commit_id: str | None = None,
-) -> Task:
-    """Append new development samples, validate isolation & label versions, and commit a new snapshot."""
-    _require_nonblank("task_id", task_id)
+) -> _DatasetUpdate:
     if split not in ("train", "validation"):
         raise ValueError(
             f"add_samples only accepts development splits ('train', 'validation'), got {split!r}"
@@ -250,13 +324,9 @@ def add_samples(
     if new_version is not None:
         _require_nonblank("new_version", new_version)
 
-    repo, locked_revision = engine._open_repo_at(
-        task_id,
-        expected_revision=expected_revision,
-        require_idle=True,
-        commit_id=commit_id,
-    )
-    task_def = engine._load_definition(repo)
+    if commit_id is not None:
+        _require_nonblank("commit_id", commit_id)
+    task_def, current_dataset = engine._snapshot(repo, None)
 
     expected_label_versions = task_def.label_versions
     if (
@@ -282,68 +352,58 @@ def add_samples(
         cloned_new.append(_clone_example(ex))
 
     current_ver = task_def.current_dataset_version
-    ds_ref = repo.root["datasets"].get(current_ver)
-    if ds_ref is None:
-        raise ObjectNotFoundError(task_id, f"datasets:{current_ver}")
-    current_dataset: Dataset = repo.get(ds_ref)
-
     candidate_version = (
         new_version
         if new_version is not None
         else _next_dataset_version(current_ver, repo.root["datasets"].keys())
     )
-    if candidate_version in repo.root["datasets"]:
-        raise CommitConflictError(
-            task_id,
-            candidate_version,
-            f"Dataset version {candidate_version!r} already exists in task {task_id!r}",
-        )
-
-    next_train = [_clone_example(ex) for ex in current_dataset.train]
-    next_val = [_clone_example(ex) for ex in current_dataset.validation]
-    next_test = (
-        [_clone_example(ex) for ex in current_dataset.test]
-        if current_dataset.test is not None
-        else None
-    )
-    if split == "train":
-        next_train.extend(cloned_new)
-    else:
-        next_val.extend(cloned_new)
-
-    next_dataset = Dataset(
-        train=next_train,
-        validation=next_val,
-        test=next_test,
+    next_dataset = dataclasses.replace(
+        current_dataset,
+        train=current_dataset.train + cloned_new if split == "train" else current_dataset.train,
+        validation=(
+            current_dataset.validation + cloned_new
+            if split == "validation"
+            else current_dataset.validation
+        ),
         version=candidate_version,
-        group_by=current_dataset.group_by,
     )
-
-    input_specs = (
-        task_def.spec_definition.spec.inputs
-        if task_def.spec_definition is not None
-        and task_def.spec_definition.spec is not None
-        else None
-    )
-    validate_dataset(
+    updated_def = dataclasses.replace(task_def, current_dataset_version=candidate_version)
+    return _prepare_update(
+        engine,
+        repo,
+        updated_def,
         next_dataset,
-        task_def.targets,
-        require_test=False,
-        input_specs=input_specs,
-        contrast_library=task_def.contrast_library,
-        objectives=task_def.evaluation.objectives,
-        feature_version=task_def.feature_version,
+        commit_id or f"add-samples:{candidate_version}:{repo.revision}",
     )
 
-    updated_def = dataclasses.replace(
-        task_def, current_dataset_version=candidate_version
+
+def add_samples(
+    engine: ManagedTasks,
+    task_id: str,
+    *,
+    examples: Sequence[dspy.Example],
+    split: str = "train",
+    expected_revision: int | None = None,
+    new_version: str | None = None,
+    label_versions: Mapping[str, str] | None = None,
+    commit_id: str | None = None,
+    context: ExecutionContext | None = None,
+) -> Task:
+    """Append new development samples, validate isolation & label versions, and commit a new snapshot."""
+    _require_nonblank("task_id", task_id)
+    repo, _ = engine._open_repo_at(
+        task_id,
+        expected_revision=expected_revision,
+        require_idle=True,
+        commit_id=commit_id,
     )
-    repo.root["datasets"][candidate_version] = repo.put(next_dataset)
-    repo.root["definition"] = repo.put(updated_def)
-    effective_commit_id = (
-        _require_nonblank("commit_id", commit_id)
-        if commit_id is not None
-        else f"add-samples:{candidate_version}:{locked_revision}"
+    update = _prepare_additions(
+        engine,
+        repo,
+        examples=examples,
+        split=split,
+        new_version=new_version,
+        label_versions=label_versions,
+        commit_id=commit_id,
     )
-    repo.commit(locked_revision, commit_id=effective_commit_id)
-    return repo.view()._bind_engine(engine)
+    return update.publish(engine, repo, context)

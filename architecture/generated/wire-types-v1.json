@@ -175,15 +175,6 @@
       "module": "sprint.engine._contracts",
       "name": "RuntimeConfig"
     },
-    "sprint.engine._engine.ObserverConfig": {
-      "fields": [
-        "event_handler",
-        "trace_sink"
-      ],
-      "kind": "dataclass",
-      "module": "sprint.engine._engine",
-      "name": "ObserverConfig"
-    },
     "sprint.engine._integrations.callbacks.SearchSnapshot": {
       "fields": [
         "candidate_count",
@@ -268,21 +259,6 @@
       "module": "sprint.engine._integrations.reflection",
       "name": "ReflectionConfig"
     },
-    "sprint.engine._lm15_gateway.InterceptedExchange": {
-      "fields": [
-        "method",
-        "provider_request_id",
-        "request_body",
-        "request_headers",
-        "response_body",
-        "response_headers",
-        "response_status",
-        "url"
-      ],
-      "kind": "dataclass",
-      "module": "sprint.engine._lm15_gateway",
-      "name": "InterceptedExchange"
-    },
     "sprint.engine._managed.ComparisonSummary": {
       "fields": [
         "baseline",
@@ -339,16 +315,23 @@
     "sprint.engine._managed._RunMetadata": {
       "fields": [
         "baseline_evaluation_ref",
+        "baseline_records_digest",
+        "baseline_score",
+        "baseline_source_kind",
         "dataset_version",
         "family_id",
         "model_profile_digest",
         "model_profile_id",
         "program_id",
         "records_digest",
+        "reflection_profile_digest",
+        "reflection_profile_id",
         "run_id",
         "seen_sample_ids",
+        "spec_digest",
         "spec_id",
-        "split"
+        "split",
+        "validation_records_digests"
       ],
       "kind": "dataclass",
       "module": "sprint.engine._managed",
@@ -839,6 +822,7 @@
         "phase",
         "provider_request_id",
         "request_id",
+        "response_model",
         "role",
         "run_id",
         "sample_id",
@@ -847,62 +831,6 @@
       "kind": "dataclass",
       "module": "sprint.engine.gateway",
       "name": "AttemptRecord"
-    },
-    "sprint.engine.gateway.EndpointConfig": {
-      "fields": [
-        "api_key",
-        "api_version",
-        "auth_header",
-        "base_url",
-        "default_headers",
-        "max_retries",
-        "path_mode",
-        "protocol",
-        "timeout"
-      ],
-      "kind": "dataclass",
-      "module": "sprint.engine.gateway",
-      "name": "EndpointConfig"
-    },
-    "sprint.engine.gateway.GatewayConfig": {
-      "fields": [
-        "endpoint_resolver",
-        "endpoints",
-        "transport"
-      ],
-      "kind": "dataclass",
-      "module": "sprint.engine.gateway",
-      "name": "GatewayConfig"
-    },
-    "sprint.engine.gateway.ModelCallExchange": {
-      "fields": [
-        "attempt_id",
-        "attempt_no",
-        "candidate_id",
-        "elapsed_seconds",
-        "endpoint_id",
-        "error_code",
-        "method",
-        "model",
-        "model_profile_id",
-        "outcome",
-        "phase",
-        "provider_request_id",
-        "request_body",
-        "request_headers",
-        "request_id",
-        "response_body",
-        "response_headers",
-        "response_status",
-        "role",
-        "run_id",
-        "sample_id",
-        "url",
-        "usage"
-      ],
-      "kind": "dataclass",
-      "module": "sprint.engine.gateway",
-      "name": "ModelCallExchange"
     },
     "sprint.engine.gateway.ModelStatistics": {
       "fields": [

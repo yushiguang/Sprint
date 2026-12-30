@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -12,59 +11,9 @@ from typing import Any
 import dspy
 from dspy.clients.base_lm import BaseLM
 
-_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-_FORBIDDEN_MODEL_OPTION_KEYS = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "api_key_env",
-        "base_url",
-        "baseurl",
-        "api_base",
-        "apibase",
-        "url",
-        "endpoint",
-        "endpoint_url",
-        "host",
-        "headers",
-        "default_headers",
-        "token",
-        "access_token",
-        "auth_token",
-        "oauth_token",
-        "bearer",
-        "secret",
-        "client_secret",
-        "password",
-        "passwd",
-        "authorization",
-        "proxy_authorization",
-        "cookie",
-        "set_cookie",
-        "credential",
-        "credentials",
-        "x_api_key",
-        "http_client",
-        "client",
-        "transport",
-        "lm",
-        "engine",
-    }
-)
-_FORBIDDEN_MODEL_OPTION_SUBSTRINGS = (
-    "api_key",
-    "apikey",
-    "secret",
-    "password",
-    "token",
-    "authorization",
-    "cookie",
-    "credential",
-    "base_url",
-    "api_base",
-    "endpoint_url",
-    "headers",
-)
+_MODEL_FIELDS = ("temperature", "top_p", "max_tokens", "reasoning_effort", "seed")
+_EXTRA_OPTIONS = frozenset({"frequency_penalty", "presence_penalty", "stop"})
+_REASONING_EFFORTS = frozenset({"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
 
 
 def _require_nonblank_str(name: str, value: Any) -> str:
@@ -73,51 +22,39 @@ def _require_nonblank_str(name: str, value: Any) -> str:
     return value
 
 
-def _is_forbidden_model_option_key(key: str) -> bool:
-    normalized = key.strip().lower().replace("-", "_")
-    if normalized in _FORBIDDEN_MODEL_OPTION_KEYS:
-        return True
-    return any(sub in normalized for sub in _FORBIDDEN_MODEL_OPTION_SUBSTRINGS)
+def _validate_predictor_options(config: Mapping[str, Any]) -> None:
+    """DSPy merges predictor kwargs over LM defaults, even for cache and fan-out."""
+    if not isinstance(config, Mapping) or config:
+        raise ValueError("Predictor config cannot override ModelProfile settings")
 
 
-def _freeze_model_option_value(value: Any, *, path: str) -> Any:
-    if value is None or type(value) in (bool, int, str):
-        if type(value) is str and _URL_SCHEME_RE.match(value.strip()):
-            raise ValueError(f"URL values are forbidden in ModelProfile at {path}")
-        return value
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite float is forbidden in ModelProfile at {path}")
-        return value
-    if isinstance(value, (dspy.Module, BaseLM)):
-        raise TypeError(f"Live model or module is forbidden in ModelProfile at {path}")
-    if isinstance(value, (list, tuple)):
-        return tuple(
-            _freeze_model_option_value(item, path=f"{path}[{idx}]")
-            for idx, item in enumerate(value)
-        )
-    if isinstance(value, Mapping):
-        frozen: dict[str, Any] = {}
-        for k, v in value.items():
-            if type(k) is not str or not k.strip():
-                raise ValueError(f"ModelProfile option keys must be nonblank strings at {path}")
-            if _is_forbidden_model_option_key(k):
-                raise ValueError(f"Forbidden key {k!r} in ModelProfile at {path}")
-            frozen[k] = _freeze_model_option_value(v, path=f"{path}.{k}")
-        return MappingProxyType(frozen)
-    raise ValueError(
-        f"Unsupported non-JSON value of type {type(value).__name__!r} in ModelProfile at {path}"
-    )
+def _model_setting(name: str, value: Any, minimum: int, maximum: int) -> float:
+    if type(value) not in (int, float) or not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be a finite number in [{minimum}, {maximum}]")
+    return float(value)
 
 
-def _to_plain_json(value: Any) -> Any:
-    if value is None or type(value) in (bool, int, float, str):
-        return value
-    if isinstance(value, (list, tuple)):
-        return [_to_plain_json(item) for item in value]
-    if isinstance(value, Mapping):
-        return {k: _to_plain_json(v) for k, v in sorted(value.items())}
-    raise ValueError(f"Unsupported value type {type(value).__name__!r} for fingerprinting")
+def _freeze_extra_options(options: Mapping[str, Any]) -> Mapping[str, Any]:
+    if not isinstance(options, Mapping):
+        raise TypeError("extra_options must be a mapping")
+    frozen: dict[str, Any] = {}
+    for name, value in options.items():
+        if isinstance(value, (dspy.Module, BaseLM)):
+            raise TypeError("Live model or module is forbidden in ModelProfile")
+        if type(name) is not str or name not in _EXTRA_OPTIONS:
+            raise ValueError("Forbidden key in ModelProfile.extra_options (unknown or reserved)")
+        if name == "stop":
+            stops = (value,) if type(value) is str else value
+            if not isinstance(stops, (tuple, list)) or not stops or any(
+                type(item) is not str or not item or "://" in item or item.startswith("//")
+                for item in stops
+            ):
+                raise ValueError("stop must contain non-empty, non-URL strings")
+            frozen[name] = value if type(value) is str else tuple(stops)
+        else:
+            _model_setting(name, value, -2, 2)
+            frozen[name] = value
+    return MappingProxyType(frozen)
 
 
 @dataclass(frozen=True)
@@ -136,68 +73,74 @@ class ModelProfile:
     extra_options: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
-        _require_nonblank_str("profile_id", self.profile_id)
-        _require_nonblank_str("endpoint_id", self.endpoint_id)
-        _require_nonblank_str("model", self.model)
-        if _URL_SCHEME_RE.match(self.endpoint_id.strip()) or "://" in self.endpoint_id:
-            raise ValueError("endpoint_id must be a logical identifier, not a URL")
-        if _URL_SCHEME_RE.match(self.model.strip()) or "://" in self.model:
-            raise ValueError("model must be a model or deployment identifier, not a URL")
+        for name in ("profile_id", "endpoint_id", "model"):
+            value = _require_nonblank_str(name, getattr(self, name))
+            if re.search(r"//|[\\?#@\s]|^[a-zA-Z][a-zA-Z0-9+.-]*:/", value):
+                raise ValueError(f"{name} must be a logical identifier, not a URL")
 
         if self.temperature is not None:
-            if (
-                isinstance(self.temperature, bool)
-                or not isinstance(self.temperature, (int, float))
-                or not math.isfinite(float(self.temperature))
-                or float(self.temperature) < 0.0
-            ):
-                raise ValueError("temperature must be a finite non-negative float or None")
-            object.__setattr__(self, "temperature", float(self.temperature))
+            object.__setattr__(
+                self, "temperature", _model_setting("temperature", self.temperature, 0, 2)
+            )
 
         if self.top_p is not None:
-            if (
-                isinstance(self.top_p, bool)
-                or not isinstance(self.top_p, (int, float))
-                or not math.isfinite(float(self.top_p))
-                or not (0.0 <= float(self.top_p) <= 1.0)
-            ):
-                raise ValueError("top_p must be a finite float in [0.0, 1.0] or None")
-            object.__setattr__(self, "top_p", float(self.top_p))
+            object.__setattr__(self, "top_p", _model_setting("top_p", self.top_p, 0, 1))
 
         if self.max_tokens is not None and (type(self.max_tokens) is not int or self.max_tokens < 1):
             raise ValueError("max_tokens must be a positive integer or None")
 
         if self.reasoning_effort is not None:
             _require_nonblank_str("reasoning_effort", self.reasoning_effort)
-            if _URL_SCHEME_RE.match(self.reasoning_effort.strip()):
-                raise ValueError("reasoning_effort must not be a URL")
+            if self.reasoning_effort not in _REASONING_EFFORTS:
+                raise ValueError("Unsupported reasoning_effort")
 
         if self.seed is not None and type(self.seed) is not int:
             raise ValueError("seed must be an integer or None")
 
         if self.adapter_strategy is not None:
             _require_nonblank_str("adapter_strategy", self.adapter_strategy)
-            if _URL_SCHEME_RE.match(self.adapter_strategy.strip()):
-                raise ValueError("adapter_strategy must not be a URL")
+            if self.adapter_strategy != "json":
+                raise ValueError("Only the json adapter_strategy is supported")
 
-        if not isinstance(self.extra_options, Mapping):
-            raise TypeError("extra_options must be a mapping")
-        frozen_options = _freeze_model_option_value(self.extra_options, path="extra_options")
-        object.__setattr__(self, "extra_options", frozen_options)
+        object.__setattr__(self, "extra_options", _freeze_extra_options(self.extra_options))
+
+    def _generation_options(self) -> dict[str, Any]:
+        """Normalize behavior without losing the exact declaration stored in v2."""
+        options = {k: getattr(self, k) for k in _MODEL_FIELDS if getattr(self, k) is not None}
+        if self.reasoning_effort == "none":
+            options["reasoning_effort"] = "off"
+        for name in ("temperature", "top_p"):
+            if options.get(name) == 0:
+                options[name] = 0.0  # -0.0 has identical sampling behavior.
+        for name, value in self.extra_options.items():
+            if name == "stop":
+                options[name] = (value,) if type(value) is str else value
+            else:
+                options[name] = float(value) or 0.0
+        return options
 
     @property
     def model_fingerprint(self) -> str:
         """Deterministic SHA-256 digest of behavioral model fields (excludes profile_id)."""
+        return self._fingerprint(declared=False)
+
+    def _matches_program_digest(self, digest: str) -> bool:
+        # Original v2 Programs hashed the exact declaration, including numeric spelling
+        # and scalar stop. Never infer alternative declarations or reuse this for evidence.
+        return digest == self.model_fingerprint or digest == self._fingerprint(declared=True)
+
+    def _fingerprint(self, *, declared: bool) -> str:
+        if declared:
+            options = {k: getattr(self, k) for k in _MODEL_FIELDS} | dict(self.extra_options)
+        else:
+            options = self._generation_options()
         payload = {
             "endpoint_id": self.endpoint_id,
             "model": self.model,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "max_tokens": self.max_tokens,
-            "reasoning_effort": self.reasoning_effort,
-            "seed": self.seed,
-            "adapter_strategy": self.adapter_strategy,
-            "extra_options": _to_plain_json(self.extra_options),
+            **{k: options.get(k) for k in _MODEL_FIELDS},
+            # Explicit json and the v2 default denote the same controlled adapter.
+            "adapter_strategy": self.adapter_strategy if declared else None,
+            "extra_options": {k: options[k] for k in self.extra_options},
         }
         canonical = json.dumps(
             payload,

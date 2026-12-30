@@ -461,8 +461,8 @@ def test_search_three_iteration_branches(
         assert result.statistics.skipped_iterations == 1
 
 
-def test_search_budget_overshoot_preserves_limit_and_actual_calls() -> None:
-    """Budget=3 with valset=2 consumes 6 metric calls; limit=3 must NOT be rewritten to 6."""
+def test_search_budget_stops_before_unfunded_child_minibatch() -> None:
+    """Fresh seed and non-perfect parent fit, but the child does not."""
     targets = _single_target(("A", "B"))
     train = [_make_example("tr-1", "这本译得好。", "B")]
     val = [
@@ -485,7 +485,7 @@ def test_search_budget_overshoot_preserves_limit_and_actual_calls() -> None:
         ),
     )
     ctx = FakeContext(
-        run_id="run-budget-overshoot",
+        run_id="run-budget-stop",
         task_lm=task_lm,
         reflection_lm=refl_lm,
         sample_evaluator=FakeSampleEvaluator(targets, task.evaluation),
@@ -493,13 +493,59 @@ def test_search_budget_overshoot_preserves_limit_and_actual_calls() -> None:
 
     result = search(task, ctx)
 
-    assert len(result.candidates) == 2
+    assert len(task_lm.recorded_messages) == 3
+    assert not refl_lm.recorded_messages
+    assert len(result.candidates) == 1
     assert result.statistics.budget_limit == 3
-    assert result.statistics.metric_calls == 6
+    assert result.statistics.metric_calls == 3
     assert result.statistics.stop_reason == "BUDGET"
+    assert result.statistics.num_full_val_evals == 1
+    assert result.statistics.skipped_iterations == 1
+    assert result.statistics.failed_iterations == result.statistics.unknown_iterations == 0
     assert result.candidates[0].discovery_metric_calls == 0
-    assert result.candidates[1].discovery_metric_calls == 4
     assert result.candidates[0].validation_sample_scores == {"val-1": 0.0, "val-2": 1.0}
+    assert [d["metric_calls"] for s, d in ctx.events if s == "budget_updated"] == [2, 3]
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("remaining", [1, 3, 5, 6])
+def test_parallel_budget_never_splits_a_batch(reuse, remaining):
+    from dspy.utils.callback import BaseCallback
+
+    targets = _single_target()
+    train = [_make_example(f"t{i}", f"train {i}", "C") for i in range(2)]
+    val = [_make_example(f"v{i}", f"validation {i}", "B") for i in range(2)]
+    records = _make_seed_records(targets, val, ["A", "A"]) if reuse else None
+    seed_cost = 0 if reuse else 2
+    task = ClassificationTask(
+        program=_SinglePredictModule(),
+        targets=targets,
+        dataset=Dataset(train=train, validation=val),
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(max_metric_calls=seed_cost + remaining, reflection_minibatch_size=2),
+    )
+    batches = []
+
+    class Dispatch(BaseCallback):
+        def on_evaluate_start(self, call_id, instance, inputs):
+            batches.append(sorted(row.sample_id for row in instance.devset))
+
+    ctx = FakeContext(
+        run_id="whole-batches",
+        task_lm=RecordingDummyLM([{"label": x} for x in ("A" * seed_cost + "AACCBB")]),
+        reflection_lm=RecordingDummyLM([{"new_instruction": "Improved."}]),
+        runtime=RuntimeConfig(num_threads=2, capture_search_predictions=True),
+    )
+    ctx.dspy_callbacks = [Dispatch()]
+    result = search(task, ctx, precomputed_seed_validation=records)
+    expected = [] if reuse else [["v0", "v1"]]
+    expected += [["t0", "t1"], ["t0", "t1"], ["v0", "v1"]][:remaining // 2]
+    assert batches == expected
+    assert len(ctx.task_lm.recorded_messages) == result.statistics.metric_calls == 2 * len(expected)
+    assert len(ctx.reflection_lm.recorded_messages) == int(remaining >= 4)
+    assert result.statistics.stop_reason == "BUDGET"
+    assert set(result.validation_records) == ({"0", "1"} if remaining == 6 else {"0"})
+    assert result.statistics.num_full_val_evals == int(not reuse) + int(remaining == 6)
 
 
 # ---------------------------------------------------------------------------
@@ -546,7 +592,7 @@ def test_search_stop_requested_after_seed_and_mid_iteration() -> None:
     )
     ctx2.on_emit_hook = lambda stage, d: (
         setattr(ctx2.control, "stop_requested", True)
-        if stage == "budget_updated"
+        if stage == "budget_updated" and d["iteration"] == 1
         else None
     )
     res2 = search(task1, ctx2)
@@ -722,7 +768,7 @@ def test_search_proposal_failure_blocks_gepa_retry_and_fails_run() -> None:
         targets=targets,
         dataset=Dataset(train=train, validation=val),
         evaluation=EvaluationPolicy(),
-        optimizer=GEPAConfig(max_metric_calls=3, reflection_minibatch_size=1),
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
     )
     ctx = FakeContext(
         run_id="run-empty-proposal",
@@ -1443,8 +1489,7 @@ def test_reused_seed_releases_full_max_metric_calls_budget() -> None:
     # Exploration spends BOTH metric calls on iteration 1:
     #   1) parent train minibatch (A -> 0.0)
     #   2) child train minibatch (C -> 1.0)
-    # Then child val runs (4 calls -> overshoot after iteration budget hit):
-    #   A, A, B, B -> avg 1.0
+    # No room remains for child validation; an improving minibatch is not a candidate.
     task_lm = RecordingDummyLM([{"label": p} for p in ("A", "C", "A", "A", "B", "B")])
     refl_lm = RecordingDummyLM([{"new_instruction": "Distinguish A and B precisely."}])
 
@@ -1486,36 +1531,87 @@ def test_reused_seed_releases_full_max_metric_calls_budget() -> None:
         precomputed_seed_validation=seed_records,
     )
 
-    # Seed consumed 0 task-LM calls; only exploration calls (2 train + 4 child val = 6) ran.
-    assert len(task_lm.recorded_messages) == 6
+    assert len(task_lm.recorded_messages) == 2
     assert len(refl_lm.recorded_messages) == 1
-    assert len(result.candidates) == 2
-
-    c0, c1 = result.candidates
+    (c0,) = result.candidates
     assert c0.validation_score == pytest.approx(0.75)
     assert c0.validation_sample_scores == {"v1": 1.0, "v2": 0.0, "v3": 1.0, "v4": 1.0}
     assert c0.discovery_metric_calls == 0
 
-    assert c1.parent_ids == ("0",)
-    assert c1.validation_score == pytest.approx(1.0)
-    assert c1.validation_sample_scores == {"v1": 1.0, "v2": 1.0, "v3": 1.0, "v4": 1.0}
-    # Parent train (1) + child train (1) = 2 new metric calls (seed offset 4 subtracted!).
-    assert c1.discovery_metric_calls == 2
-
     stats = result.statistics
     assert stats.budget_limit == 2
-    assert stats.metric_calls == 6
-    assert stats.num_full_val_evals == 1  # Only child full val eval performed; seed reused.
+    assert stats.metric_calls == 2
+    assert stats.num_full_val_evals == 0
     assert stats.stop_reason == "BUDGET"
-
-    # Snapshot after seed validation reports 0 new metric calls, then 6 after iteration 1.
-    assert [s.metric_calls for s in seen_snapshots] == [0, 6]
-
-    # All budget_updated events must exclude the seed offset and remain >= 0.
+    assert stats.skipped_iterations == 1
+    assert stats.rejected_proposals == stats.accepted_proposals == 0
+    assert [s.metric_calls for s in seen_snapshots] == [0, 2]
     budget_events = [d["metric_calls"] for stage, d in ctx.events if stage == "budget_updated"]
-    assert budget_events
-    assert all(m >= 0 for m in budget_events)
-    assert budget_events[-1] == 6
+    assert budget_events == [1, 2]
+
+
+@pytest.mark.parametrize("budget", [6, 11, 12])
+def test_ten_reused_rows_require_full_validation_before_publication(budget, monkeypatch):
+    from sprint.engine._evaluation import SampleEvaluator
+
+    val = [_make_example(f"v{i}", f"validation {i}", "B") for i in range(10)]
+    task = ClassificationTask(
+        program=_SinglePredictModule(),
+        targets=_single_target(),
+        dataset=Dataset(
+            train=[_make_example("train", "train", "C")],
+            validation=val,
+            test=[_make_example("test", "NEVER_SEARCH", "A")],
+        ),
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(max_metric_calls=budget, reflection_minibatch_size=1),
+    )
+    records = _make_seed_records(task.targets, val, ["A"] * 10)
+    ctx = FakeContext(
+        run_id="reused-ten",
+        task_lm=RecordingDummyLM([{"label": x} for x in "AC" + "B" * 10]),
+        reflection_lm=RecordingDummyLM([{"new_instruction": "Better."}]),
+        runtime=RuntimeConfig(capture_search_predictions=True),
+    )
+    scores = []
+    evaluate = SampleEvaluator.evaluate
+
+    def counted(self, gold, pred, **kwargs):
+        scores.append(gold.sample_id)
+        return evaluate(self, gold, pred, **kwargs)
+
+    monkeypatch.setattr(SampleEvaluator, "evaluate", counted)
+    snapshots = []
+
+    def observe(snapshot):
+        snapshots.append(snapshot)
+        return False
+
+    result = search(
+        task, ctx, precomputed_seed_validation=records,
+        stop_condition=observe,
+    )
+    accepted = budget == 12
+    total = 12 if accepted else 2
+    assert len(ctx.task_lm.recorded_messages) == total
+    assert scores == ["train", "train"] + ([v.sample_id for v in val] if accepted else [])
+    assert "NEVER_SEARCH" not in str(ctx.task_lm.recorded_messages + ctx.reflection_lm.recorded_messages)
+    assert result.statistics.metric_calls == total
+    assert result.statistics.stop_reason == "BUDGET"
+    assert result.statistics.num_full_val_evals == int(accepted)
+    assert result.statistics.iterations == 1
+    assert [s.metric_calls for s in snapshots] == [0, total]
+    assert [c.discovery_metric_calls for c in result.candidates] == ([0, 2] if accepted else [0])
+    assert [d["metric_calls"] for s, d in ctx.events if s == "budget_updated"] == (
+        [1, 2, 12] if accepted else [1, 2]
+    )
+    ids = ["0", "1"] if accepted else ["0"]
+    assert [d["candidate_id"] for s, d in ctx.events if s == "candidate_validated"] == ids
+    assert set(result.validation_records) == set(ids)
+    assert all(len(rows) == 10 for rows in result.validation_records.values())
+    assert ctx.events[-1] == (
+        "search_stopped", {"reason": "BUDGET", "metric_calls": total, "candidate_count": len(ids)}
+    )
 
 
 def test_reused_seed_with_capture_objectives_and_demo_inheritance() -> None:
@@ -1556,7 +1652,7 @@ def test_reused_seed_with_capture_objectives_and_demo_inheritance() -> None:
         dataset=Dataset(train=train, validation=val, version="v1"),
         evaluation=eval_policy,
         optimizer=GEPAConfig(
-            max_metric_calls=2,
+            max_metric_calls=4,
             reflection_minibatch_size=1,
             frontier_type="hybrid",
             seed=7,

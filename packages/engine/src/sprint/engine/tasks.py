@@ -1245,6 +1245,13 @@ class Task:
             raise ValueError(
                 "Task handle is read-only (no SprintEngine attached); open via engine.tasks.get()"
             )
+        # The same task_id and revision can exist in independent storage namespaces.
+        # Bind the entire operation, including catalog reads, to this handle's storage.
+        bind = getattr(self._engine, "_for_storage", None)
+        if bind is not None:
+            return bind(self._storage)
+        if self._engine.storage is not self._storage:
+            raise ValueError("Task storage no longer matches the attached engine")
         return self._engine
 
     def _bind_engine(self, engine: Any) -> Task:
@@ -1254,7 +1261,8 @@ class Task:
             revision=self._revision,
             root=self._root,
             codec=self._codec,
-            engine=engine,
+            # Never retain an operation's temporary gateway or runtime bindings.
+            engine=getattr(engine, "_storage_owner", engine),
         )
 
     @property

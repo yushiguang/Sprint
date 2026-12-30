@@ -1,16 +1,16 @@
 model {
   extend sprint_engine {
     // ------------------------------------------------------------------
-    // 1. storage (foundation) — 5 files
+    // 1. storage (foundation) — 6 files
     // ------------------------------------------------------------------
     storage = domain '契约与持久化存储' {
       #foundation #shipped
       description '共享不可变契约（含 ModelProfile / Program）、预测与搜索结果类型、TaskStorage / ListableTaskStorage 协议、支持 CAS 提交的 Schema v2 白名单 JSON 编解码持久化，以及按修订版本固定的惰性 OO Task 句柄门面。'
-      link https://github.com/yushiguang/Sprint/blob/main/architecture/registry/modules.yaml#L4-L25 'modules.yaml: storage'
+      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L4-L27 'modules.yaml: storage'
       metadata {
         module_id 'storage'
         layer 'foundation'
-        files '5'
+        files '6'
         invariants 'INV-003, INV-004, INV-007, INV-008, INV-010, INV-011, INV-015'
       }
 
@@ -54,6 +54,16 @@ model {
         }
       }
 
+      wire_types = component '显式持久化准入表 (_wire_types.py)' {
+        #foundation #shipped
+        description '编解码器和 Harness 共用类型定义模块、名称与种类清单，排除运行时配置、观察器和完整模型交换（ADR-0003）。'
+        link https://github.com/yushiguang/Sprint/blob/master/packages/engine/src/sprint/engine/_wire_types.py '_wire_types.py'
+        metadata {
+          source 'packages/engine/src/sprint/engine/_wire_types.py'
+          invariants 'INV-003, INV-015'
+        }
+      }
+
       tasks_view = component '惰性 OO Task 句柄 (tasks.py)' {
         #foundation #shipped
         description '按 revision 固定快照（零预读），统一 specs / models / programs / datasets / runs / results / samples / diagnostics 与两阶段计划操作入口。'
@@ -67,6 +77,7 @@ model {
       persistence -[depends]-> storage_port '调用 5 操作存储协议'
       persistence -[depends]-> contracts '序列化白名单契约对象'
       persistence -[depends]-> results '编解码预测与搜索记录'
+      persistence -[depends]-> wire_types '按显式类型清单准入'
       tasks_view -[depends]-> persistence '读取固定修订对象'
       tasks_view -[depends]-> results '暴露 ResultView 分页明细'
     }
@@ -77,7 +88,7 @@ model {
     runtime = domain '执行运行时与网关' {
       #runtime #shipped
       description '单次执行的 ExecutionControl 生命周期、协作式取消、每线程隔离的 DSPy 上下文、基于 dspy.lm15 的内置 ModelGateway（OpenAI / Azure OpenAI 路由、去敏 trace_sink 与按 attempt 去重记账）及版本化执行事件。'
-      link https://github.com/yushiguang/Sprint/blob/main/architecture/registry/modules.yaml#L27-L46 'modules.yaml: runtime'
+      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L29-L50 'modules.yaml: runtime'
       metadata {
         module_id 'runtime'
         layer 'runtime'
@@ -97,7 +108,7 @@ model {
 
       gateway = component '内置 ModelGateway (gateway.py)' {
         #runtime #shipped
-        description 'GatewayConfig / EndpointConfig 路由、ModelProfile 到运行时 LM 解析、致命异常透传、去敏 trace_sink 与按 attempt 去重的用量账本。'
+        description 'GatewayConfig / EndpointConfig 路由、ModelProfile 解析、致命异常透传、去敏 trace_sink 与按候选和样本隔离的用量账本；按 attempt 去重、按逻辑请求汇总重试。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/gateway.py 'gateway.py'
         metadata {
           source 'packages/engine/src/sprint/engine/gateway.py'
@@ -107,7 +118,7 @@ model {
 
       lm15_gateway = component 'dspy.lm15 传输与去敏 (_lm15_gateway.py)' {
         #runtime #shipped
-        description '零新增依赖的 dspy.lm15 HTTP 传输封装：OpenAI / 内部 Azure OpenAI URL 重写、重试退避、请求头与凭据去敏拦截。'
+        description 'dspy.lm15 HTTP 传输封装：OpenAI / 内部 Azure OpenAI 路由、重试退避与 Trace 双向头及 URL 白名单过滤。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/_lm15_gateway.py '_lm15_gateway.py'
         metadata {
           source 'packages/engine/src/sprint/engine/_lm15_gateway.py'
@@ -136,7 +147,7 @@ model {
     core = domain '程序、资产与数据治理' {
       #domain #shipped
       description '三层正交领域模型中的分类规则规范（ClassificationSpec / SpecContract / SpecDefinition）与严格受控 JSON Adapter、安全资产序列化与跨进程恢复、分组/指纹隔离的数据集校验及零推理预检。'
-      link https://github.com/yushiguang/Sprint/blob/main/architecture/registry/modules.yaml#L48-L72 'modules.yaml: core'
+      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L52-L77 'modules.yaml: core'
       metadata {
         module_id 'core'
         layer 'domain'
@@ -194,7 +205,7 @@ model {
     evaluation = domain '评分与独立评价' {
       #domain #shipped
       description '单目标与多目标评分聚合、评价指标报告、顺序无关摘要对比、复用验证记录的零 LM 离线核验及有界批并发 DatasetEvaluator。'
-      link https://github.com/yushiguang/Sprint/blob/main/architecture/registry/modules.yaml#L74-L97 'modules.yaml: evaluation'
+      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L79-L102 'modules.yaml: evaluation'
       metadata {
         module_id 'evaluation'
         layer 'domain'
@@ -224,11 +235,11 @@ model {
 
       evaluator = component 'DatasetEvaluator (_evaluation.py)' {
         #domain #shipped
-        description '单样本与有界多线程批评价、零 LM 离线历史回放及复用验证记录核验（verify_reused_validation_records）。'
+        description '受控分类适配与有界多线程评价、零 LM 离线历史回放及验证记录重算。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/_evaluation.py '_evaluation.py'
         metadata {
           source 'packages/engine/src/sprint/engine/_evaluation.py'
-          invariants 'INV-002, INV-005, INV-008, INV-014'
+          invariants 'INV-002, INV-005, INV-007, INV-008, INV-014'
         }
       }
 
@@ -242,7 +253,7 @@ model {
     diagnostics = domain '离线诊断与样本集' {
       #domain #shipped
       description '纯函数样本集与下一版快照准备、搜索验证证据对齐（不升格为独立报告），以及离线数据集诊断（疑似错标、低间隔/低置信召回与对照缺口）。'
-      link https://github.com/yushiguang/Sprint/blob/main/architecture/registry/modules.yaml#L99-L122 'modules.yaml: diagnostics'
+      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L104-L127 'modules.yaml: diagnostics'
       metadata {
         module_id 'diagnostics'
         layer 'domain'
@@ -285,18 +296,18 @@ model {
     }
 
     // ------------------------------------------------------------------
-    // 6. optimization (integration) — 6 files
+    // 6. optimization (integration) — 7 files
     //    NOTE: GEPA is modeled as ONE built-in optimizer backend component.
     // ------------------------------------------------------------------
     optimization = domain '优化器与搜索集成' {
       #integration #shipped
-      description '反馈提供者、对照检索与优化器集成层（提案隔离、回调停止、并发失败快速取消与按需验证捕获）。领域本身不与 GEPA 强绑定，dspy.GEPA 为当前内置实现之一。'
-      link https://github.com/yushiguang/Sprint/blob/main/architecture/registry/modules.yaml#L124-L148 'modules.yaml: optimization'
+      description '反馈提供者、对照检索与优化器集成层（提案隔离、整批评分预算、回调停止、并发失败快速取消与按需验证捕获）。GEPA 为当前内置实现之一。'
+      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L129-L155 'modules.yaml: optimization'
       metadata {
         module_id 'optimization'
         layer 'integration'
-        files '6'
-        optimizer_model 'pluggable; dspy.GEPA is current built-in backend'
+        files '7'
+        optimizer_model 'pluggable; GEPAEngine.run is the current built-in search loop'
         invariants 'INV-001, INV-005, INV-006, INV-007, INV-011, INV-013, INV-014'
       }
 
@@ -317,6 +328,16 @@ model {
         metadata {
           source 'packages/engine/src/sprint/engine/_integrations/reflection.py'
           invariants 'INV-006, INV-007'
+        }
+      }
+
+      budget = component '整批评分预算 (_integrations/budget.py)' {
+        #integration #shipped
+        description '用运行级 SearchBudget 在分派前检查新增评分。整批容量不足即停止，禁止合并回落；复用种子不占额度。组装并调用官方 GEPAEngine.run。'
+        link https://github.com/yushiguang/Sprint/blob/master/packages/engine/src/sprint/engine/_integrations/budget.py 'budget.py'
+        metadata {
+          source 'packages/engine/src/sprint/engine/_integrations/budget.py'
+          invariants 'INV-005, INV-013, INV-014'
         }
       }
 
@@ -342,7 +363,7 @@ model {
 
       gepa_backend = component '内置 GEPA 适配器 (_integrations/gepa.py)' {
         #integration #shipped
-        description '当前内置的 dspy.GEPA 优化器集成（含 _integrations/__init__.py）：并发批次锁定、慢任务不重投、在途请求隔离及预计算种子验证复用与 max_metric_calls 预算释放。'
+        description '内置 GEPA 适配器（含 _integrations/__init__.py）：并发批次锁定、慢任务不重投、在途请求隔离及预计算种子验证复用。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/_integrations/gepa.py 'gepa.py'
         metadata {
           source 'packages/engine/src/sprint/engine/_integrations/gepa.py, packages/engine/src/sprint/engine/_integrations/__init__.py'
@@ -354,21 +375,23 @@ model {
       gepa_backend -[depends]-> feedback '构造对照与复合反馈'
       gepa_backend -[depends]-> reflection '调用隔离反思提案器'
       gepa_backend -[depends]-> callbacks '挂载停止与失败快速取消'
+      gepa_backend -[depends]-> budget '按 max_metric_calls 整批准入'
+      callbacks -[depends]-> budget '核对新增评分与停止条件'
       gepa_backend -[observes]-> capture '按需采集合并 validation 预测'
     }
 
     // ------------------------------------------------------------------
-    // 7. engine (workflow) — 10 files
+    // 7. engine (workflow) — 13 files
     // ------------------------------------------------------------------
     engine = domain '引擎入口与工作流编排' {
       #workflow #shipped
       description 'sprint.engine 顶层公共门面与 SprintEngine 编排器（含 ModelRegistry / TaskRegistry）、两阶段同步 Plan -> execute()、Scope I 基线验证复用解析、Schema v2 幂等持久化执行及封存验证预测存储。'
-      link https://github.com/yushiguang/Sprint/blob/main/architecture/registry/modules.yaml#L150-L179 'modules.yaml: engine'
+      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L157-L200 'modules.yaml: engine'
       metadata {
         module_id 'engine'
         layer 'workflow'
-        files '10'
-        invariants 'INV-001, INV-004, INV-005, INV-010, INV-011, INV-012, INV-013'
+        files '13'
+        invariants 'INV-001, INV-002, INV-004, INV-005, INV-008, INV-009, INV-010, INV-011, INV-012, INV-013, INV-015'
       }
 
       entrypoint = component '公共门面与 SprintEngine (__init__.py / _engine.py)' {
@@ -397,13 +420,43 @@ model {
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/_managed.py '_managed.py'
         metadata {
           source 'packages/engine/src/sprint/engine/_managed.py'
+          invariants 'INV-004, INV-010, INV-012, INV-015'
+        }
+      }
+
+      wf_bindings = component '模型与修订绑定 (workflows/_bindings.py)' {
+        #workflow #shipped
+        description '校验任务与模型目录的 ID 绑定；重送时定位原修订，仅为请求键一致的成功运行返回原结果。'
+        link https://github.com/yushiguang/Sprint/blob/master/packages/engine/src/sprint/engine/workflows/_bindings.py 'workflows/_bindings.py'
+        metadata {
+          source 'packages/engine/src/sprint/engine/workflows/_bindings.py'
           invariants 'INV-004, INV-010, INV-012'
+        }
+      }
+
+      wf_preparation = component '只读准备 (workflows/_preparation.py)' {
+        #workflow #shipped
+        description '隔离调用方可变输入，预检预测器选项、回放覆盖、对象引用与提交标识，不暂存对象。'
+        link https://github.com/yushiguang/Sprint/blob/master/packages/engine/src/sprint/engine/workflows/_preparation.py 'workflows/_preparation.py'
+        metadata {
+          source 'packages/engine/src/sprint/engine/workflows/_preparation.py'
+          invariants 'INV-004, INV-008, INV-012'
+        }
+      }
+
+      wf_publication = component '离线提交裁决 (workflows/_publication.py)' {
+        #workflow #shipped
+        description '比较、诊断、复核与补样共用单次控制绑定、入口和暂存检查、CAS 前 prepare_success 与终态清理，保留 CommitUnconfirmed。'
+        link https://github.com/yushiguang/Sprint/blob/master/packages/engine/src/sprint/engine/workflows/_publication.py 'workflows/_publication.py'
+        metadata {
+          source 'packages/engine/src/sprint/engine/workflows/_publication.py'
+          invariants 'INV-004, INV-005'
         }
       }
 
       wf_baseline_reuse = component 'Scope I 基线验证复用 (workflows/baseline_reuse.py)' {
         #workflow #shipped
-        description '解析 auto / explicit / disabled 复用模式，按 (program_id, model_profile_digest, dataset_version) 匹配独立 evaluate 与 search:<run>:<cid> 并离线核验。'
+        description '解析 auto / explicit / disabled 复用模式，仅接受历史程序、规则、模型与数据版本匹配的成功 evaluate 或 search:<run>:<cid> 验证证据。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/workflows/baseline_reuse.py 'workflows/baseline_reuse.py'
         metadata {
           source 'packages/engine/src/sprint/engine/workflows/baseline_reuse.py'
@@ -413,7 +466,7 @@ model {
 
       wf_optimization = component '优化工作流 (workflows/optimization.py)' {
         #workflow #shipped
-        description '编排 optimize(mode="search"|"run")（含 workflows/__init__.py）：预检门禁、缺失 test 提前拦截、基线复用预算释放、候选导出继承与对照评价。'
+        description '编排 optimize(mode="search"|"run")（含 workflows/__init__.py）：预检门禁、基线复用、候选资产防覆盖与独立后测。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/workflows/optimization.py 'workflows/optimization.py'
         metadata {
           source 'packages/engine/src/sprint/engine/workflows/optimization.py, packages/engine/src/sprint/engine/workflows/__init__.py'
@@ -441,25 +494,36 @@ model {
         }
       }
 
-      wf_validation = component '验证证据暂存 (workflows/validation.py)' {
+      wf_validation = component '证据封存与核验 (workflows/validation.py)' {
         #workflow #shipped
-        description 'stage_validation / load_validation / search_evidence，取消暂存期间不发布残缺验证预测明细。'
+        description '暂存每个候选的验证记录与摘要；为复用和诊断逐来源核对历史绑定、真实分区、明细与离线重算得分。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/workflows/validation.py 'workflows/validation.py'
         metadata {
           source 'packages/engine/src/sprint/engine/workflows/validation.py'
-          invariants 'INV-005, INV-013'
+          invariants 'INV-004, INV-005, INV-008, INV-009, INV-013'
         }
       }
 
       entrypoint -[depends]-> plans '构造只读预检 Plan 并绑定同步执行器'
+      entrypoint -[depends]-> wf_preparation '预检并冻结输入'
+      entrypoint -[depends]-> wf_bindings '检查模型绑定'
+      entrypoint -[depends]-> wf_publication '绑定离线执行控制'
+      entrypoint -[depends]-> wf_baseline_reuse '规划 Scope I 复用来源'
       entrypoint -[invokes]-> managed '委派持久化任务与幂等执行'
       managed -[invokes]-> wf_optimization '调度 optimize 搜索/运行流'
       managed -[invokes]-> wf_evaluation '调度评价与离线回放流'
       managed -[invokes]-> wf_samples '调度诊断与复核流'
+      wf_optimization -[depends]-> wf_bindings '核对原修订、角色模型与请求键'
+      wf_optimization -[depends]-> wf_preparation '检查预测器选项'
       wf_optimization -[depends]-> wf_baseline_reuse '解析并核验 Scope I 基线验证记录'
       wf_baseline_reuse -[depends]-> wf_validation '读取历史 search:<run>:<cid> 封存证据'
       wf_optimization -[depends]-> wf_validation '封存按需采集的验证证据'
       wf_optimization -[depends]-> wf_evaluation 'mode="run" 阶段执行独立 test 评价'
+      wf_evaluation -[depends]-> wf_bindings '核对原修订与请求键'
+      wf_evaluation -[depends]-> wf_preparation '校验回放输入与比较提交'
+      wf_evaluation -[depends]-> wf_publication '比较结果提交裁决'
+      wf_samples -[depends]-> wf_preparation '校验拟发布快照'
+      wf_samples -[depends]-> wf_publication '诊断与数据更新提交裁决'
       wf_samples -[depends]-> wf_validation '读取 search:<run>:<cand> 只读证据'
     }
   }
@@ -497,5 +561,5 @@ model {
   sprint_engine.storage.storage_port -[persists]-> task_storage '执行 5 操作 CAS 持久化读写'
   sprint_engine.runtime.lm15_gateway -[invokes]-> model_gateway 'dspy.lm15 路由、去敏与原生取消'
   sprint_engine.core.program -[depends]-> dspy_framework '动态 Signature 与严格 JSON Adapter'
-  sprint_engine.optimization.gepa_backend -[invokes]-> gepa_optimizer '调用官方 GEPA 0.1.4 搜索（仅 train/val）'
+  sprint_engine.optimization.budget -[invokes]-> gepa_optimizer '调用官方 GEPA 0.1.4 搜索（仅 train/val）'
 }

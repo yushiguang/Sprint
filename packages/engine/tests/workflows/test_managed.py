@@ -2323,7 +2323,8 @@ def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
         ),
         evaluation=EvaluationPolicy(),
         optimizer=GEPAConfig(
-            max_metric_calls=4,
+            # Seed A, perfect parent C (skip), parent A, child C, full validation A.
+            max_metric_calls=5,
             reflection_minibatch_size=1,
             candidate_selection_strategy="pareto",
             frontier_type="instance",
@@ -2336,6 +2337,7 @@ def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
     # Initial optimization exports candidate 1 inheriting parent demos and mutating instructions.
     first_plan = task.optimize(mode="search", reflection_profile="cont-refl")
     first_res = first_plan.execute()
+    assert first_res.statistics.metric_calls == calls.count("task") == 5
     cand1 = first_res.candidates[1]
     assert cand1.program_id is not None
 

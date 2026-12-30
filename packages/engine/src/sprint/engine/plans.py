@@ -51,7 +51,11 @@ class BaselineReusePlan:
 
 @dataclass(frozen=True)
 class BudgetPlan:
-    """Estimated call budget breakdown surfaced on OptimizationPlan."""
+    """Task sample evaluations, excluding retries and reflection.
+
+    ``max_metric_calls`` covers seed validation plus exploration. Post-search
+    tests are outside this cap and run once per fully validated candidate.
+    """
 
     validation_size: int
     seed_val_calls: int
@@ -59,6 +63,23 @@ class BudgetPlan:
     max_metric_calls: int
     estimated_min_task_calls: int
     estimated_max_task_calls: int
+
+    @classmethod
+    def _estimate(
+        cls, validation_size: int, max_calls: int, test_size: int, *, reuse_seed: bool
+    ) -> BudgetPlan:
+        seed = 0 if reuse_seed else validation_size
+        exploration = max(0, max_calls - seed)
+        # Each non-seed candidate must have paid for at least one full validation.
+        candidates = 1 + exploration // validation_size if validation_size else 0
+        return cls(
+            validation_size=validation_size,
+            seed_val_calls=seed,
+            search_budget_calls=exploration,
+            max_metric_calls=max_calls,
+            estimated_min_task_calls=seed + test_size,
+            estimated_max_task_calls=max_calls + candidates * test_size,
+        )
 
 
 @dataclass(frozen=True)

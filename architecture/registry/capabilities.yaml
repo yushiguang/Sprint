@@ -41,13 +41,15 @@ capabilities:
     verification_tests:
       - tests/unit/test_storage.py::test_sqlite_reopen_in_separate_connection_by_task_id_only
       - tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]
+      - tests/unit/test_storage_codec.py::test_wire_admission_requires_canonical_identity_and_kind
       - tests/unit/test_storage_queries.py::test_cursor_binding_rejects_mismatched_task_revision_scope_and_filters[sqlite]
       - tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[sqlite]
       - tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow
     notes: >-
       基于 5 操作 TaskStorage 协议并新增可选 ListableTaskStorage（list_tasks）；
       SQLite 适配器位于 examples/sqlite_storage.py。v0.2 升级至干净 Schema v2 线协议
-      （ADR-0002）并提供修订固定的惰性 OO Task 句柄。
+      （ADR-0002）并提供修订固定的惰性 OO Task 句柄。编解码与线协议检查共用显式
+      准入表，排除宿主配置与完整模型交换（ADR-0003）。
 
   - id: CAP-004
     name: 独立评价评分、核心/自定义指标、报告对比与零 LM 离线回放
@@ -64,7 +66,7 @@ capabilities:
       支持精确匹配、评分矩阵、自定义评分器与聚合器、顺序无关摘要及多线程独立评价。
 
   - id: CAP-005
-    name: 官方 dspy.GEPA 优化搜索（含并发批次、反思隔离、多目标与合并）
+    name: 官方 GEPA 优化搜索（含整批评分预算、反思隔离、多目标与合并）
     status: shipped
     module_ids:
       - optimization
@@ -77,12 +79,14 @@ capabilities:
       - tests/contracts/test_gepa_reflection_feedback.py::test_contrast_feedback_retrieval_and_composite_end_to_end_in_search
       - tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[BudgetExceededError]
       - tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget
+      - tests/contracts/test_gepa_search.py::test_parallel_budget_never_splits_a_batch[5-False]
+      - tests/contracts/test_gepa_search.py::test_ten_reused_rows_require_full_validation_before_publication[6]
+      - tests/contracts/test_search_capture.py::test_merge_budget_stops_before_probe_or_full_validation[9-8-2]
       - tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage
     notes: >-
       封装官方 GEPA 0.1.4，提供契约注入、内部诊断与定向修改分离、停止/错误回调、
-      多目标支持、候选谱系及并发批次锁定/失败快速取消。v0.2 支持预计算种子验证复用
-      并全额释放 max_metric_calls 搜索预算。GEPA 仅作为 optimization 领域当前的内置
-      优化器实现之一。
+      多目标支持、候选谱系及并发失败快速取消。新算与复用种子均走 GEPAEngine.run；
+      max_metric_calls 只限制新增搜索评分，分派前检查整批容量，不含独立后测或 HTTP 重试。
 
   - id: CAP-006
     name: 按需封存 GEPA 搜索验证预测（含并发采集合并）
@@ -98,9 +102,10 @@ capabilities:
       - tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[eval-run-reference0]
       - tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only
       - tests/workflows/test_persisted.py::test_capture_recovers_unconfirmed_commit_and_missing_history
+      - tests/workflows/test_baseline_reuse.py::test_seal_publishes_candidate_digests_and_independent_sources
     notes: >-
-      通过 RuntimeConfig(capture_search_predictions=True) 显式开启；PR #8 支持并发验证
-      批次下种子与子代预测的独立采集合并，并在计划引用错误时同时提示两种合法引用格式。
+      通过 RuntimeConfig(capture_search_predictions=True) 显式开启；按候选采集完整验证记录，
+      将引用、摘要与搜索结果同次 CAS 封存。复用和诊断逐来源核验历史绑定与离线评分。
 
   - id: CAP-007
     name: 离线诊断、多样本集、按标签召回与人工裁决快照更新
@@ -128,12 +133,16 @@ capabilities:
       - tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel
       - tests/unit/test_model_gateway.py::test_openai_and_azure_internal_endpoint_routing
       - tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls
+      - tests/unit/test_model_gateway.py::test_canonical_profile_behavior_and_protocol_capabilities
+      - tests/unit/test_model_gateway.py::test_trace_allows_only_routing_and_known_metadata
+      - tests/workflows/test_classification_parity.py::test_concurrent_candidate_reports_and_both_trace_sinks_match_worker_attempts
       - tests/unit/test_runtime.py::test_events_sequence_canonical_payloads_and_nonfatal_handler
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]
     notes: >-
       基于 dspy.lm15 内置 ModelGateway（零新增运行时依赖），支持静态 endpoints 与动态
       endpoint_resolver、OpenAI 与内部 Azure OpenAI 路由、ModelProfile 持久化注册表
-      （拒绝 URL 与凭据）、内存去敏 trace_sink、协作式取消与 attempt 级用量去重。
+      （拒绝 URL 与凭据）、内存去敏 trace_sink、协作式取消与按候选和样本隔离的
+      attempt 级用量去重。重试按同一逻辑请求汇总。
 
   - id: CAP-009
     name: V0.1 真实业务试验与上线前验收（Pilot）
@@ -182,7 +191,7 @@ capabilities:
       GitHub Issue #18。
 
   - id: CAP-013
-    name: 两阶段同步 Plan -> execute() 与 Scope I 基线验证复用（含预算全额释放）
+    name: 两阶段同步 Plan -> execute() 与 Scope I 基线验证复用
     status: shipped
     module_ids:
       - engine
@@ -193,8 +202,12 @@ capabilities:
       - tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1
       - tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity
       - tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation
+      - tests/workflows/test_plan_preparation.py::test_budget_separates_seed_exploration_and_all_post_tests[run-reuse]
+      - tests/workflows/test_offline_cancellation.py::test_cancel_during_staging_never_publishes[apply_reviews]
+      - tests/workflows/test_execution_bindings.py::test_runtime_pinned_for_execution_and_redelivery[replay]
     notes: >-
       v0.2 强制执行零 LM 预检计划（EvaluationPlan / OptimizationPlan / ReplayPlan /
       DiagnosticPlan / ComparisonPlan / DatasetMutationPlan）与同步 .execute()；
-      支持 auto / explicit / disabled 三种 Scope I 基线验证复用模式，经 records_digest
-      与离线重算校验后跳过种子重评并释放全部 max_metric_calls 预算（ADR-0002）。
+      预检固定输入与修订，支持 auto / explicit / disabled 三种 Scope I 基线验证复用模式。
+      经摘要与离线重算核验的复用种子不消耗新增评分预算；计划单列种子、探索与全部
+      候选的独立后测估算（ADR-0002、ADR-0003）。

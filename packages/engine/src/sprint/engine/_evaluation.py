@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import AbstractContextManager, nullcontext
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ from ._contracts import (
     EvaluationPolicy,
     ModelProfile,
     RuntimeConfig,
+    _validate_predictor_options,
 )
 from .metrics import (
     EvaluationAccumulator,
@@ -991,7 +993,7 @@ class DatasetEvaluator:
             if item.sample_id in by_id:
                 raise ValueError(f"duplicate prediction sample_id: {item.sample_id!r}")
             status = _coerce_status(item.status)
-            self.sample_evaluator._validate_normalized_prediction(item.prediction, status)
+            self.sample_evaluator._resolve_status_and_predictions(item.prediction, status)
             _validate_signals(item.signals, self.sample_evaluator._targets_by_name)
             by_id[item.sample_id] = item
 
@@ -1009,6 +1011,8 @@ class DatasetEvaluator:
         self,
         program: dspy.Module,
         examples: tuple[dspy.Example, ...],
+        *,
+        profiled: bool = False,
     ) -> None:
         if not isinstance(program, dspy.Module):
             return
@@ -1019,6 +1023,8 @@ class DatasetEvaluator:
                 raise ValueError(
                     f"predictor {name!r} must not have an explicitly bound LM"
                 )
+            if profiled:
+                _validate_predictor_options(predictor.config)
         for example in examples:
             if getattr(example, "_input_keys", None) is None:
                 raise ValueError(
@@ -1034,12 +1040,13 @@ class DatasetEvaluator:
         program: dspy.Module,
         candidate_id: str,
         context: Any,
+        predict: Callable[..., dspy.Prediction],
         max_workers: int,
         profile_id: str | None,
     ) -> list[PredictionRecord]:
         def eval_one(row: dspy.Example) -> PredictionRecord:
             context.check()
-            pred = context.predict(program, row)
+            pred = predict(program, row)
             return self.sample_evaluator.evaluate(
                 row, pred, candidate_id=candidate_id, profile_id=profile_id
             )
@@ -1106,27 +1113,38 @@ class DatasetEvaluator:
         )
         search_run_id, candidate_id = self._resolve_candidate_ref(candidate_ref)
         examples, by_id = self._validate_dataset(dataset)
+        ctx_task_profile = getattr(context, "task_profile", None)
+        binding: AbstractContextManager[
+            tuple[Callable[..., dspy.Prediction] | None, Callable[[], RuntimeStatistics]]
+        ]
         if program is not None:
-            self._validate_program(program, examples)
+            profiled = isinstance(ctx_task_profile, ModelProfile)
+            self._validate_program(program, examples, profiled=profiled)
+            adapter = getattr(context, "task_adapter", None)
+            if isinstance(program, dspy.Module) and (profiled or adapter is None):
+                adapter = ClassificationJSONAdapter.for_program(program, self.targets)
+            bind = getattr(context, "bind_evaluation", None)
+            if callable(bind):
+                binding = bind(candidate_id, adapter)
+            else:
+                # Preserve the original injected-context predict(program, row) contract.
+                if adapter is not None and getattr(context, "task_adapter", None) is None:
+                    context.task_adapter = adapter
+                binding = nullcontext((context.predict, context.statistics))
+        else:
+            # Replay never resolves an LM, even on a context with previous online work.
+            binding = nullcontext((None, RuntimeStatistics))
 
         replay_by_id: dict[str, PredictionInput] | None = None
         if predictions is not None:
             replay_by_id = self._validate_replay_predictions(predictions, by_id)
 
-        effective_profile_id = self.profile_id
-        if effective_profile_id is None:
-            ctx_task_profile = getattr(context, "task_profile", None)
-            ctx_profile_id = getattr(ctx_task_profile, "profile_id", None)
-            if _is_nonblank_str(ctx_profile_id):
-                effective_profile_id = ctx_profile_id
-            elif self.model_profile is not None and _is_nonblank_str(
-                self.model_profile.profile_id
-            ):
-                effective_profile_id = self.model_profile.profile_id
-            else:
-                ctx_profile = getattr(context, "profile_id", None)
-                if _is_nonblank_str(ctx_profile):
-                    effective_profile_id = ctx_profile
+        effective_profile_id = (
+            getattr(ctx_task_profile, "profile_id", None)
+            or self.profile_id
+            or getattr(self.model_profile, "profile_id", None)
+            or getattr(context, "profile_id", None)
+        )
 
         max_workers = self.runtime.evaluation_num_threads or self.runtime.num_threads
         accumulator = EvaluationAccumulator(self.targets)
@@ -1134,61 +1152,62 @@ class DatasetEvaluator:
             None if self.prediction_sink is not None else []
         )
 
-        for batch_index, start in enumerate(range(0, len(examples), self.batch_size)):
-            context.check()
-            batch_examples = examples[start : start + self.batch_size]
+        with binding as (predict, report_statistics):
+            for batch_index, start in enumerate(range(0, len(examples), self.batch_size)):
+                context.check()
+                batch_examples = examples[start : start + self.batch_size]
 
-            if prediction_source == "program":
-                assert program is not None
-                batch_records = self._run_program_batch(
-                    batch_examples,
-                    program=program,
-                    candidate_id=candidate_id,
-                    context=context,
-                    max_workers=max_workers,
-                    profile_id=effective_profile_id,
-                )
-            else:
-                assert replay_by_id is not None
-                batch_records = []
-                for row in batch_examples:
-                    item = replay_by_id[row["sample_id"]]
-                    rec = self.sample_evaluator.evaluate(
-                        row,
-                        item.prediction,
-                        status=item.status,
+                if program is not None:
+                    assert predict is not None
+                    batch_records = self._run_program_batch(
+                        batch_examples,
+                        program=program,
                         candidate_id=candidate_id,
-                        signals=item.signals,
+                        context=context,
+                        predict=predict,
+                        max_workers=max_workers,
                         profile_id=effective_profile_id,
                     )
-                    batch_records.append(rec)
+                else:
+                    assert replay_by_id is not None
+                    batch_records = []
+                    for row in batch_examples:
+                        item = replay_by_id[row["sample_id"]]
+                        rec = self.sample_evaluator.evaluate(
+                            row,
+                            item.prediction,
+                            status=item.status,
+                            candidate_id=candidate_id,
+                            signals=item.signals,
+                            profile_id=effective_profile_id,
+                        )
+                        batch_records.append(rec)
 
-            expected_batch_ids = tuple(row["sample_id"] for row in batch_examples)
-            actual_batch_ids = tuple(rec.sample_id for rec in batch_records)
-            if actual_batch_ids != expected_batch_ids:
-                raise RuntimeError(
-                    f"batch {batch_index} sample_id ordering mismatch: "
-                    f"expected {expected_batch_ids[:5]}, got {actual_batch_ids[:5]}"
-                )
+                expected_batch_ids = tuple(row["sample_id"] for row in batch_examples)
+                actual_batch_ids = tuple(rec.sample_id for rec in batch_records)
+                if actual_batch_ids != expected_batch_ids:
+                    raise RuntimeError(
+                        f"batch {batch_index} sample_id ordering mismatch: "
+                        f"expected {expected_batch_ids[:5]}, got {actual_batch_ids[:5]}"
+                    )
 
-            context.check()
-
-            if self.prediction_sink is not None:
-                batch = PredictionBatch(
-                    run_id=context.run_id,
-                    search_run_id=search_run_id,
-                    candidate_id=candidate_id,
-                    dataset_version=dataset.version,
-                    split=dataset.split,
-                    batch_index=batch_index,
-                    records=tuple(batch_records),
-                )
-                self.prediction_sink.write(batch)
+                context.check()
+                if self.prediction_sink is not None:
+                    batch = PredictionBatch(
+                        run_id=context.run_id,
+                        search_run_id=search_run_id,
+                        candidate_id=candidate_id,
+                        dataset_version=dataset.version,
+                        split=dataset.split,
+                        batch_index=batch_index,
+                        records=tuple(batch_records),
+                    )
+                    self.prediction_sink.write(batch)
+                else:
+                    assert kept_records is not None
+                    kept_records.extend(batch_records)
                 accumulator.update(batch_records)
-            else:
-                assert kept_records is not None
-                accumulator.update(batch_records)
-                kept_records.extend(batch_records)
+            runtime_stats = report_statistics()
 
         context.check()
 
@@ -1208,7 +1227,6 @@ class DatasetEvaluator:
                 raw_value, name=metric.name
             )
 
-        runtime_stats = context.statistics()
         if not isinstance(runtime_stats, RuntimeStatistics):
             raise TypeError(
                 f"context.statistics() must return RuntimeStatistics, "
@@ -1266,10 +1284,6 @@ class DatasetEvaluator:
         try:
             if program is None:
                 raise ValueError("program is required for evaluate()")
-            if context.task_adapter is None and isinstance(program, dspy.Module):
-                context.task_adapter = ClassificationJSONAdapter.for_program(
-                    program, self.targets
-                )
             report = self._evaluate(
                 dataset,
                 program=program,

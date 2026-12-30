@@ -10,16 +10,30 @@ from typing import Any
 import dspy
 import pytest
 from dspy._vendor.lm15.transports import TransportResponse
+from dspy.utils.exceptions import LMError
 
-from sprint.engine._contracts import ModelProfile
+from sprint.engine import ClassificationTask, Dataset, EvaluationPolicy, GEPAConfig, SprintEngine
+from sprint.engine._contracts import ClassificationTarget, ModelProfile, _validate_predictor_options
 from sprint.engine._lm15_gateway import rewrite_endpoint_url, sanitize_headers, sanitize_url
-from sprint.engine._runtime import ExecutionContext
+from sprint.engine._runtime import (
+    ExecutionCancelled,
+    ExecutionContext,
+    ExecutionControl,
+    ExecutionFailed,
+)
 from sprint.engine.gateway import (
     EndpointConfig,
     GatewayConfig,
     ModelCallExchange,
     ModelGateway,
 )
+from sprint.engine.program import (
+    ClassificationJSONAdapter,
+    ClassificationProgramBuilder,
+    ClassificationProgramSpec,
+    InputSpec,
+)
+from sprint.engine.storage import MemoryTaskStorage
 
 
 class _RecordingTransport:
@@ -337,7 +351,7 @@ def test_model_profile_registry_rejects_secrets_and_urls() -> None:
     assert p_a.model_fingerprint == p_b.model_fingerprint
     assert p_a.model_fingerprint != p_c.model_fingerprint
 
-    # Gateway rejects reserved LM kwargs during preflight validation
+    # Reserved overrides must now fail before even registering an asset.
     gw = ModelGateway(
         GatewayConfig(
             endpoints={
@@ -348,12 +362,347 @@ def test_model_profile_registry_rejects_secrets_and_urls() -> None:
             }
         )
     )
-    reserved_profile = ModelProfile(
-        profile_id="bad-kw",
-        endpoint_id="ep1",
-        model="gpt-4o-mini",
-        extra_options={"num_retries": 9},
-    )
-    errs = gw.validate_profile(reserved_profile)
-    assert any("reserved" in err for err in errs)
+    with pytest.raises(ValueError, match="reserved"):
+        ModelProfile("bad-kw", "ep1", "gpt-4o-mini", extra_options={"num_retries": 9})
     assert any("ModelProfile" in err for err in gw.validate_profile("not-a-profile"))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("protocol", ["openai-chat", "openai-responses", "azure-openai"])
+def test_profile_wire_contract_and_strict_schema(protocol, dynamic):
+    azure = protocol == "azure-openai"
+    responses = protocol == "openai-responses"
+    ep = EndpointConfig(
+        protocol, "https://proxy.example/v1", api_key="synthetic",
+        auth_header="api-key" if azure else "bearer",
+        path_mode="azure-deployment" if azure else "direct",
+        api_version="2025-01-01" if azure else None,
+        default_headers={"X-Private": "SECRET_REQUEST_HEADER"},
+    )
+    transport = _RecordingTransport(lambda req: (
+        200, [("X-Private", "SECRET_RESPONSE_HEADER"), ("x-request-id", "req-test")],
+        _responses_ok_payload("alias") if responses else _chat_ok_payload("alias"),
+    ))
+    cfg = GatewayConfig(
+        endpoints={} if dynamic else {"ep": ep},
+        endpoint_resolver=(lambda _: ep) if dynamic else None,
+        transport=transport,
+    )
+    traces = []
+    gateway = ModelGateway(cfg, trace_sink=traces.append)
+    profile = ModelProfile(
+        "profile", "ep", "model/deploy", temperature=0.25, top_p=0.8,
+        max_tokens=72, reasoning_effort="low", adapter_strategy="json",
+        seed=None if responses else 42,
+        extra_options={} if responses else {"presence_penalty": 0.25, "stop": ["END"]},
+    )
+    target = ClassificationTarget("status", ("A", "B"))
+    prog = ClassificationProgramBuilder.build(ClassificationProgramSpec(
+        instructions="Choose.", inputs=(InputSpec("review", str),), target=target,
+        enable_rationale_output=True, enable_confidence_output=True,
+    ))
+    ctx = ExecutionContext(
+        gateway=gateway, task_profile=profile,
+        task_adapter=ClassificationJSONAdapter.for_program(prog, (target,)),
+    )
+    assert gateway.validate_profile(profile) == ()
+    assert not transport.requests
+    ctx.predict(prog, dspy.Example(review="SYNTHETIC_PROMPT").with_inputs("review"))
+    assert ctx.task_lm.model_type == ("responses" if responses else "chat")
+    req, = transport.requests
+    assert req.method == "POST"
+    expected_path = "/responses" if responses else "/chat/completions"
+    if azure:
+        expected_path = "/openai/deployments/model%2Fdeploy/chat/completions?api-version=2025-01-01"
+    assert req.url == ep.base_url + expected_path
+    hdrs = _header_map(req.headers)
+    assert hdrs.get("api-key") == ("synthetic" if azure else None)
+    assert hdrs.get("authorization") == (None if azure else "Bearer synthetic")
+    body = json.loads(req.body)
+    assert body["model"] == profile.model
+    assert (body["temperature"], body["top_p"]) == (0.25, 0.8)
+    if responses:
+        assert body["max_output_tokens"] == 72
+        assert body["reasoning"]["effort"] == "low"
+        fmt = body["text"]["format"]
+    else:
+        assert body["max_completion_tokens"] == 72
+        assert body["reasoning_effort"] == "low"
+        assert (body["seed"], body["stop"], body["presence_penalty"]) == (42, ["END"], 0.25)
+        fmt = body["response_format"]["json_schema"]
+    assert fmt["strict"] is True
+    schema = fmt["schema"]
+    assert schema["required"] == ["rationale", "label", "confidence"]
+    assert schema["additionalProperties"] is False
+    assert all("default" not in prop for prop in schema["properties"].values())
+    assert "SECRET_" not in repr(traces)
+    assert "SYNTHETIC_PROMPT" in traces[0].request_body
+    assert "SYNTHETIC_PROMPT" not in repr(ctx.statistics())
+
+
+def test_trace_allows_only_routing_and_known_metadata():
+    url = "https://user:MARKER@proxy.example:8443/v1/responses?api-version=2025-01-01&custom=MARKER#MARKER"
+    assert sanitize_url(url) == "https://proxy.example:8443/v1/responses?api-version=2025-01-01"
+    assert sanitize_url("https://u:MARKER@proxy.example/v1#MARKER") == "https://proxy.example/v1"
+    headers = {"X-Anything": "MARKER", "Private": "MARKER", "X-Trace-ID": "trace"}
+    assert dict(sanitize_headers(headers)) == {"X-Trace-ID": "trace"}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"profile_id": "https://proxy.example"}, {"profile_id": "//proxy.example"},
+    {"model": "model?token=example"}, {"temperature": 2.1},
+    {"reasoning_effort": "sometimes"}, {"adapter_strategy": "untrusted"},
+    {"extra_options": {"arbitrary": 0}}, {"extra_options": {"temperature": 0}},
+    {"extra_options": {"model_type": "chat"}}, {"extra_options": {"n": 2}},
+    {"extra_options": {"response_format": {"type": "json_object"}}},
+    {"extra_options": {"presence_penalty": True}}, {"extra_options": {"stop": [""]}},
+])
+def test_reject_invalid_profile_before_registration(kwargs):
+    with pytest.raises(ValueError):
+        ModelProfile(**({"profile_id": "profile", "endpoint_id": "ep", "model": "m"} | kwargs))
+
+
+def test_canonical_profile_behavior_and_protocol_capabilities():
+    base = ModelProfile("a", "ep", "m", temperature=-0.0, extra_options={"presence_penalty": 1})
+    same = ModelProfile("b", "ep", "m", temperature=0, adapter_strategy="json",
+                        extra_options={"presence_penalty": 1.0})
+    assert base.model_fingerprint == same.model_fingerprint
+    assert ModelProfile("a", "ep", "m", reasoning_effort="none").model_fingerprint == (
+        ModelProfile("b", "ep", "m", reasoning_effort="off").model_fingerprint
+    )
+    gw = ModelGateway(GatewayConfig(endpoints={"ep": EndpointConfig(
+        "openai-responses", "https://proxy.example/v1", api_key="synthetic"
+    )}))
+    assert gw.validate_profile(ModelProfile("task", "ep", "m")) == ()
+    for profile in (base, ModelProfile("reflection", "ep", "m", seed=7),
+                    ModelProfile("stop", "ep", "m", extra_options={"stop": ["end"]})):
+        assert gw.validate_profile(profile)
+        with pytest.raises(ValueError):
+            gw.create_template_lm(profile)
+
+
+@pytest.mark.parametrize("config", [
+    {"cache": True}, {"n": 2}, {"response_format": {"type": "json_object"}},
+    {"num_retries": 1}, {"temperature": 0}, {"max_output_tokens": 7},
+])
+def test_predictor_controls_are_rejected_before_dspy_normalization(config):
+    with pytest.raises(ValueError, match="override"):
+        _validate_predictor_options(config)
+
+
+def test_predictor_cannot_override_profile_on_wire():
+    ep = EndpointConfig("openai-chat", "https://proxy.example/v1", api_key="synthetic")
+    transport = _RecordingTransport(lambda req: (200, [], _chat_ok_payload("alias")))
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoints={"ep": ep}, transport=transport),
+        task_profile=ModelProfile("a", "ep", "m", temperature=0.4),
+    )
+    with pytest.raises(LMError, match="override"):
+        ctx.predict(dspy.Predict("review -> label", temperature=0.8),
+                    dspy.Example(review="test").with_inputs("review"))
+    assert not transport.requests
+    assert not ctx.statistics().attempts
+    assert ctx.statistics().task_requests == 0
+
+
+def test_resolved_protocol_is_pinned_and_credentials_are_lazy():
+    resolved = []
+    credentials = []
+
+    def resolve(endpoint_id: str) -> EndpointConfig:
+        resolved.append(endpoint_id)
+        return EndpointConfig(
+            "openai-responses" if len(resolved) == 1 else "openai-chat",
+            "https://proxy.example/v1",
+            api_key=lambda: credentials.append("called") or "synthetic",
+        )
+
+    transport = _RecordingTransport(lambda req: (200, [], _responses_ok_payload("alias")))
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoint_resolver=resolve, transport=transport),
+        task_profile=ModelProfile("p", "ep", "m"),
+    )
+    assert ctx.task_lm.model_type == "responses"
+    assert credentials == []
+    ctx.predict(dspy.Predict("review -> label"), dspy.Example(review="ok").with_inputs("review"))
+    assert resolved == ["ep"] and credentials == ["called"]
+    assert transport.requests[0].url.endswith("/responses")
+
+
+def test_response_metadata_does_not_copy_arbitrary_text_to_attempts():
+    transport = _RecordingTransport(lambda req: (
+        200, [("x-request-id", "unsuitable SECRET_METADATA")],
+        _chat_ok_payload("https://example.invalid/?token=SECRET_METADATA"),
+    ))
+    endpoint = EndpointConfig("openai-chat", "https://proxy.example/v1", api_key="synthetic")
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoints={"ep": endpoint}, transport=transport),
+        task_profile=ModelProfile("p", "ep", "request-model"),
+    )
+    ctx.task_lm("synthetic")
+    attempt, = ctx.statistics().attempts
+    assert (attempt.model, attempt.response_model) == ("request-model", None)
+    assert "SECRET_METADATA" not in repr(attempt)
+
+
+@pytest.mark.parametrize("protocol", ["openai-chat", "openai-responses", "azure-openai"])
+@pytest.mark.parametrize("suffix", ["?api-version=2026-01-01", "#fragment", "?", "#"])
+def test_base_url_cannot_swallow_the_provider_route(protocol, suffix):
+    with pytest.raises(ValueError, match="base_url"):
+        EndpointConfig(protocol, "https://proxy.example/v1" + suffix, api_key="synthetic")
+
+
+def test_for_run_pins_routes_once_but_checks_each_profile():
+    resolutions, credentials, traces = [], [], []
+
+    def resolve(endpoint_id: str) -> EndpointConfig:
+        resolutions.append(endpoint_id)
+        return EndpointConfig(
+            "openai-responses" if len(resolutions) == 1 else "openai-chat",
+            "https://proxy.example/v1", api_key=lambda: credentials.append(1) or "synthetic",
+        )
+
+    transport = _RecordingTransport(lambda req: (200, [], _responses_ok_payload("alias")))
+    original = ModelGateway(
+        GatewayConfig(endpoint_resolver=resolve, transport=transport), trace_sink=traces.append,
+    )
+    task = ModelProfile("task", "ep", "m")
+    reflection = ModelProfile("reflection", "ep", "r")
+    pinned = original._for_run(task, reflection)
+    assert pinned.config.endpoint_resolver is None
+    assert pinned.config.transport is transport and pinned.trace_sink is original.trace_sink
+    assert pinned.validate_profile(reflection) == ()
+    assert pinned.create_template_lm(task).model_type == "responses"
+    assert resolutions == ["ep"] and credentials == []
+    ctx = ExecutionContext(gateway=pinned, task_profile=task, reflection_profile=reflection)
+    ctx.task_lm("one")
+    ctx.reflection_lm("two")
+    assert resolutions == ["ep"] and len(credentials) == 2
+    assert [exchange.role for exchange in traces] == ["task", "reflection"]
+    assert all(req.url.endswith("/responses") for req in transport.requests)
+    resolutions.clear()
+    with pytest.raises(ValueError, match="seed"):
+        original._for_run(task, ModelProfile("invalid", "ep", "other", seed=7))
+    assert resolutions == ["ep"] and len(credentials) == 2
+
+
+def test_cancel_during_credential_resolution_intercepts_before_transport():
+    control = ExecutionControl("before-send")
+    cancellations, traces = [], []
+
+    def credential():
+        cancellations.append(control.request_cancel())
+        return "synthetic"
+
+    transport = _RecordingTransport(lambda req: (200, [], _chat_ok_payload("alias")))
+    endpoint = EndpointConfig("openai-chat", "https://proxy.example/v1", api_key=credential)
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoints={"ep": endpoint}, transport=transport),
+        task_profile=ModelProfile("p", "ep", "m"), control=control, trace_sink=traces.append,
+    )
+    with pytest.raises(ExecutionCancelled):
+        ctx.predict(dspy.Predict("review -> label"), dspy.Example(review="ok").with_inputs("review"))
+    with pytest.raises(ExecutionCancelled):
+        ctx.check()
+    assert cancellations == [True]
+    assert not transport.requests and not traces
+    assert not ctx.statistics().attempts and ctx.statistics().task_requests == 0
+
+
+@pytest.mark.parametrize("status", [
+    "cancelled", "queued", "in_progress", "failed", "incomplete", "unknown", None,
+])
+def test_unfinished_responses_are_model_failures_even_with_http_200(status):
+    payload = _responses_ok_payload("returned-alias")
+    payload.update(status=status, error=None)
+    if status != "incomplete":
+        payload["output"] = []
+    else:
+        payload["incomplete_details"] = {"reason": "max_output_tokens"}
+    traces = []
+    transport = _RecordingTransport(lambda req: (200, [], payload))
+    endpoint = EndpointConfig("openai-responses", "https://proxy.example/v1", api_key="synthetic")
+    prog = dspy.Predict("review -> label")
+    target = ClassificationTarget("status", ("A", "B"))
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoints={"ep": endpoint}, transport=transport),
+        task_profile=ModelProfile("p", "ep", "requested"),
+        task_adapter=ClassificationJSONAdapter.for_program(prog, (target,)), trace_sink=traces.append,
+    )
+    with pytest.raises(LMError):
+        ctx.predict(prog, dspy.Example(review="ok").with_inputs("review"))
+    with pytest.raises(ExecutionFailed) as error:
+        ctx.check()
+    assert error.value.code == "MODEL"
+    attempt, = ctx.statistics().attempts
+    trace, = traces
+    assert len(transport.requests) == 1
+    assert attempt.outcome == trace.outcome == "error" and attempt.http_status == 200
+    assert attempt.usage == trace.usage == dspy.lm15.Usage(input_tokens=10, output_tokens=5)
+    assert attempt.model == "requested" and attempt.response_model == "returned-alias"
+
+
+@pytest.mark.parametrize("omit_status", [False, True])
+def test_complete_responses_with_invalid_label_are_still_scored(omit_status):
+    payload = _responses_ok_payload("alias", label="outside")
+    if omit_status:
+        del payload["status"]
+    transport = _RecordingTransport(lambda req: (200, [], payload))
+    endpoint = EndpointConfig("openai-responses", "https://proxy.example/v1", api_key="synthetic")
+    prog = dspy.Predict("review -> label")
+    target = ClassificationTarget("status", ("A", "B"))
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoints={"ep": endpoint}, transport=transport),
+        task_profile=ModelProfile("p", "ep", "requested"),
+        task_adapter=ClassificationJSONAdapter.for_program(prog, (target,)),
+    )
+    pred = ctx.predict(prog, dspy.Example(review="ok").with_inputs("review"))
+    assert pred.output_status == "INVALID_LABEL"
+    assert ctx.statistics().attempts[0].outcome == "ok"
+
+
+def test_failed_responses_operation_cannot_be_reused_as_validation():
+    payload = {**_responses_ok_payload("alias"), "status": "failed", "error": None, "output": []}
+    transport = _RecordingTransport(lambda req: (200, [], payload))
+    endpoint = EndpointConfig("openai-responses", "https://proxy.example/v1", api_key="synthetic")
+    engine = SprintEngine(
+        storage=MemoryTaskStorage(),
+        gateway=GatewayConfig(endpoints={"ep": endpoint}, transport=transport),
+    )
+    definition = ClassificationTask(
+        program=dspy.Predict("review -> label"),
+        targets=(ClassificationTarget("status", ("A", "B")),),
+        dataset=Dataset(
+            train=[dspy.Example(sample_id="train", review="one", label="A").with_inputs("review")],
+            validation=[dspy.Example(sample_id="val", review="two", label="B").with_inputs("review")],
+            version="v1",
+        ),
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, use_merge=False),
+    )
+    handle = engine.tasks.create("unfinished", definition, model_profile=ModelProfile("p", "ep", "m"))
+    with pytest.raises(ExecutionFailed) as failure:
+        handle.evaluate("prog-seed", split="validation").execute(control=ExecutionControl("failed"))
+    assert failure.value.code == "MODEL" and not failure.value.partial.completed_reports
+    handle = handle.refresh()
+    assert not handle.optimize(baseline_evaluation="failed").ok
+    auto = handle.optimize()
+    assert auto.ok and not auto.baseline_reuse.reused
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("protocol", ["openai-chat", "openai-responses", "azure-openai"])
+def test_response_alias_is_never_invented_from_request(protocol):
+    payload = _responses_ok_payload("alias") if protocol == "openai-responses" else _chat_ok_payload("alias")
+    del payload["model"]
+    transport = _RecordingTransport(lambda req: (200, [], payload))
+    endpoint = EndpointConfig(protocol, "https://proxy.example/v1", api_key="synthetic")
+    traces = []
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoints={"ep": endpoint}, transport=transport),
+        task_profile=ModelProfile("p", "ep", "requested"), trace_sink=traces.append,
+    )
+    ctx.task_lm("test")
+    attempt, = ctx.statistics().attempts
+    assert attempt.model == traces[0].model == "requested"
+    assert attempt.response_model is None and traces[0].response_model is None

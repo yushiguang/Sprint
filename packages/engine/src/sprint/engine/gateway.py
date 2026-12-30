@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import threading
 import urllib.parse
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -15,8 +17,10 @@ from dspy.lm15 import Request, Response, Usage
 
 from ._contracts import ModelProfile
 from ._lm15_gateway import (
+    _PROTOCOL_PARAMS,
     InterceptedExchange,
     InterceptingTransport,
+    _check_request,
     build_lm_kwargs_from_profile,
     build_provider_lm,
     default_sync_transport,
@@ -57,7 +61,7 @@ AuthHeaderMode = Literal["bearer", "api-key"]
 _VALID_PHASES = frozenset({"SEARCHING", "EVALUATING"})
 _VALID_ROLES = frozenset({"task", "reflection"})
 _VALID_OUTCOMES = frozenset({"ok", "error", "unknown"})
-_VALID_PROTOCOLS = frozenset({"openai-chat", "openai-responses", "azure-openai"})
+_VALID_PROTOCOLS = frozenset(_PROTOCOL_PARAMS)
 _VALID_PATH_MODES = frozenset({"direct", "azure-deployment"})
 _VALID_AUTH_HEADERS = frozenset({"bearer", "api-key"})
 
@@ -87,6 +91,25 @@ def _validate_optional_str(name: str, value: Any) -> None:
 def _validate_http_status(value: Any) -> None:
     if value is not None and (type(value) is not int or not (100 <= value <= 599)):
         raise ValueError(f"http_status must be an HTTP status int in [100, 599] or None, got {value!r}")
+
+
+_call_ids: ContextVar[tuple[str | None, str | None]] = ContextVar(
+    "sprint_model_call_ids", default=(None, None)
+)
+
+
+@contextmanager
+def _model_call_scope(
+    *, sample_id: str | None, candidate_id: str | None = None,
+) -> Iterator[None]:
+    """Scope task attribution to a worker, restoring nested calls even on failure."""
+    _validate_optional_str("sample_id", sample_id)
+    _validate_optional_str("candidate_id", candidate_id)
+    token = _call_ids.set((sample_id, candidate_id))
+    try:
+        yield
+    finally:
+        _call_ids.reset(token)
 
 
 class ModelRequestCancelled(Exception):
@@ -138,6 +161,9 @@ class EndpointConfig:
         parsed = urllib.parse.urlsplit(self.base_url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("base_url must be a valid http:// or https:// URL")
+        # lm15 appends its resource path to the base before we rewrite Azure routes.
+        if "?" in self.base_url or "#" in self.base_url:
+            raise ValueError("base_url cannot contain a query or fragment; use api_version")
         object.__setattr__(self, "base_url", self.base_url.strip().rstrip("/"))
 
         if (
@@ -251,6 +277,7 @@ class ModelCallExchange:
     candidate_id: str | None = None
     sample_id: str | None = None
     error_code: str | None = None
+    response_model: str | None = None
 
     def __post_init__(self) -> None:
         _require_nonblank("run_id", self.run_id)
@@ -277,6 +304,7 @@ class ModelCallExchange:
         _validate_optional_str("candidate_id", self.candidate_id)
         _validate_optional_str("sample_id", self.sample_id)
         _validate_optional_str("error_code", self.error_code)
+        _validate_optional_str("response_model", self.response_model)
 
 
 @dataclass(frozen=True)
@@ -300,6 +328,7 @@ class AttemptRecord:
     error_code: str | None = None
     http_status: int | None = None
     model_profile_id: str | None = None
+    response_model: str | None = None
 
     def __post_init__(self) -> None:
         _require_nonblank("run_id", self.run_id)
@@ -341,6 +370,7 @@ class AttemptRecord:
         _validate_optional_str("error_code", self.error_code)
         _validate_http_status(self.http_status)
         _validate_optional_str("model_profile_id", self.model_profile_id)
+        _validate_optional_str("response_model", self.response_model)
 
 
 @dataclass(frozen=True)
@@ -403,12 +433,14 @@ class _LM15BoundEngine:
 
     supports_response_schema = True
     supports_reasoning = True
+    _metered_transport = True
 
     def __init__(
         self,
         *,
         gateway: ModelGateway,
         profile: ModelProfile,
+        endpoint: EndpointConfig,
         run_id: str,
         phase: ExecutionPhase,
         role: ModelRole,
@@ -433,13 +465,14 @@ class _LM15BoundEngine:
         self._init_lock = threading.Lock()
         self._provider_lm: Any = None
         self._transport: InterceptingTransport | None = None
-        self._endpoint: EndpointConfig | None = None
+        self._endpoint = endpoint
+        self.supported_params = _PROTOCOL_PARAMS[endpoint.protocol]
 
     def _ensure_client(self) -> tuple[EndpointConfig, Any, InterceptingTransport]:
         with self._init_lock:
-            if self._provider_lm is not None and self._transport is not None and self._endpoint is not None:
+            if self._provider_lm is not None and self._transport is not None:
                 return self._endpoint, self._provider_lm, self._transport
-            endpoint = self._gateway.resolve_endpoint(self._profile.endpoint_id)
+            endpoint = self._endpoint
             raw_transport = (
                 self._gateway.config.transport
                 if self._gateway.config.transport is not None
@@ -460,12 +493,12 @@ class _LM15BoundEngine:
                 default_headers=endpoint.default_headers,
                 transport=intercepting,
             )
-            self._endpoint = endpoint
             self._transport = intercepting
             self._provider_lm = provider_lm
             return endpoint, provider_lm, intercepting
 
     def _emit_attempt(self, info: dict[str, Any]) -> None:
+        sample, candidate = _call_ids.get() if self._role == "task" else (None, None)
         self._on_attempt(
             AttemptRecord(
                 run_id=self._run_id,
@@ -479,7 +512,9 @@ class _LM15BoundEngine:
                 usage=info["usage"],
                 elapsed_seconds=info["elapsed_seconds"],
                 provider_request_id=info["provider_request_id"],
-                candidate_id=self._candidate_id,
+                candidate_id=candidate or self._candidate_id,
+                sample_id=sample,
+                response_model=info["response_model"],
                 error_code=info["error_code"],
                 http_status=info["http_status"],
                 model_profile_id=self._profile.profile_id,
@@ -494,7 +529,8 @@ class _LM15BoundEngine:
             sinks.append(self._on_exchange)
         if not sinks:
             return
-        captured: InterceptedExchange | None = info.get("captured")
+        captured: InterceptedExchange = info["captured"]
+        sample, candidate = _call_ids.get() if self._role == "task" else (None, None)
         exchange = ModelCallExchange(
             run_id=self._run_id,
             phase=self._phase,
@@ -504,23 +540,21 @@ class _LM15BoundEngine:
             request_id=info["request_id"],
             attempt_id=info["attempt_id"],
             attempt_no=info["attempt_no"],
-            method=captured.method if captured is not None else "POST",
-            url=captured.url if captured is not None else "",
-            request_headers=(
-                captured.request_headers if captured is not None else MappingProxyType({})
-            ),
-            request_body=captured.request_body if captured is not None else "",
+            method=captured.method,
+            url=captured.url,
+            request_headers=captured.request_headers,
+            request_body=captured.request_body,
             response_status=info["http_status"],
-            response_headers=(
-                captured.response_headers if captured is not None else MappingProxyType({})
-            ),
-            response_body=captured.response_body if captured is not None else None,
+            response_headers=captured.response_headers,
+            response_body=captured.response_body,
             usage=info["usage"],
             elapsed_seconds=info["elapsed_seconds"],
             outcome=info["outcome"],
             provider_request_id=info["provider_request_id"],
             model_profile_id=self._profile.profile_id,
-            candidate_id=self._candidate_id,
+            candidate_id=candidate or self._candidate_id,
+            sample_id=sample,
+            response_model=info["response_model"],
             error_code=info["error_code"],
         )
         for sink in sinks:
@@ -536,6 +570,7 @@ class _LM15BoundEngine:
             req_id = "req-cancelled-preflight"
             self._on_cancel(req_id)
             raise ModelRequestCancelled(req_id)
+        _check_request(request, self._profile)
         endpoint, provider_lm, intercepting = self._ensure_client()
         has_sinks = (
             self._gateway._trace_sink is not None or self._on_exchange is not None
@@ -563,9 +598,11 @@ class _ProfileGatewayEngine:
     supports_response_schema = True
     supports_reasoning = True
 
-    def __init__(self, gateway: ModelGateway, profile: ModelProfile) -> None:
+    def __init__(self, gateway: ModelGateway, profile: ModelProfile, endpoint: EndpointConfig) -> None:
         self._gateway = gateway
         self._profile = profile
+        self._endpoint = endpoint
+        self.supported_params = _PROTOCOL_PARAMS[endpoint.protocol]
 
     @property
     def profile(self) -> ModelProfile:
@@ -592,6 +629,7 @@ class _ProfileGatewayEngine:
         return _LM15BoundEngine(
             gateway=self._gateway,
             profile=self._profile,
+            endpoint=self._endpoint,
             run_id=run_id,
             phase=phase,
             role=role,
@@ -643,43 +681,58 @@ class ModelGateway:
             return False
         return True
 
+    def _for_run(self, *profiles: ModelProfile) -> ModelGateway:
+        """Pin one route per endpoint while validating each role's generation options."""
+        endpoints: dict[str, EndpointConfig] = {}
+        for profile in profiles:
+            if not isinstance(profile, ModelProfile):
+                raise TypeError("Expected a ModelProfile")
+            endpoint, _ = self._resolve_binding(profile, endpoints.get(profile.endpoint_id))
+            endpoints[profile.endpoint_id] = endpoint
+        return ModelGateway(
+            GatewayConfig(endpoints=endpoints, transport=self._config.transport),
+            trace_sink=self._trace_sink,
+        )
+
+    def _resolve_binding(
+        self, profile: ModelProfile, endpoint: EndpointConfig | None = None,
+    ) -> tuple[EndpointConfig, dict[str, Any]]:
+        try:
+            if endpoint is None:
+                endpoint = self.resolve_endpoint(profile.endpoint_id)
+        except KeyError as exc:
+            raise ValueError(
+                f"endpoint_id {profile.endpoint_id!r} for profile {profile.profile_id!r} "
+                "is not configured in GatewayConfig"
+            ) from exc
+        except Exception as exc:
+            raise ValueError(
+                f"invalid endpoint binding for {profile.endpoint_id!r}: {type(exc).__name__}"
+            ) from exc
+        kwargs = build_lm_kwargs_from_profile(profile, protocol=endpoint.protocol)
+        if endpoint.api_key is None:
+            raise ValueError(f"Missing credential for endpoint {profile.endpoint_id!r}")
+        return endpoint, kwargs
+
     def validate_profile(self, profile: ModelProfile) -> tuple[str, ...]:
         """Read-only preflight check returning error messages (empty tuple when valid)."""
         if not isinstance(profile, ModelProfile):
             return (f"expected ModelProfile, got {type(profile).__name__}",)
-        errors: list[str] = []
         try:
-            self.resolve_endpoint(profile.endpoint_id)
-        except KeyError:
-            errors.append(
-                f"endpoint_id {profile.endpoint_id!r} for profile {profile.profile_id!r} "
-                "is not configured in GatewayConfig"
-            )
-        except (ValueError, TypeError) as exc:
-            errors.append(
-                f"invalid endpoint binding for {profile.endpoint_id!r}: {type(exc).__name__}"
-            )
-        try:
-            build_lm_kwargs_from_profile(profile)
+            self._resolve_binding(profile)
         except ValueError as exc:
-            errors.append(str(exc))
-        return tuple(errors)
+            return (str(exc),)
+        return ()
 
     def create_template_lm(self, profile: ModelProfile) -> BaseLM:
         """Construct an unbound bindable ``dspy.LM`` template for ``profile`` (zero network I/O)."""
         if not isinstance(profile, ModelProfile):
             raise TypeError(f"profile must be a ModelProfile, got {type(profile).__name__}")
-        lm_kwargs = build_lm_kwargs_from_profile(profile)
-        model_type: Literal["chat", "responses"] = "chat"
-        if (
-            profile.endpoint_id in self._config.endpoints
-            and self._config.endpoints[profile.endpoint_id].protocol == "openai-responses"
-        ):
-            model_type = "responses"
-        engine = _ProfileGatewayEngine(self, profile)
+        endpoint, lm_kwargs = self._resolve_binding(profile)
+        engine = _ProfileGatewayEngine(self, profile, endpoint)
         return BaseLM(
             profile.model,
-            model_type=model_type,
+            model_type="responses" if endpoint.protocol == "openai-responses" else "chat",
             engine=engine,
             cache=False,
             num_retries=0,
@@ -765,9 +818,9 @@ class AttemptLedger:
         with self._lock:
             return len(
                 {
-                    self._records[key].request_id
-                    for key in self._order
-                    if self._records[key].role == role
+                    (record.run_id, record.request_id)
+                    for record in self._records.values()
+                    if record.role == role
                 }
             )
 
@@ -809,7 +862,7 @@ def summarize_attempts(
 
     result: dict[tuple[str, str, str], ModelStatistics] = {}
     for group_key, records in grouped.items():
-        request_ids = {rec.request_id for rec in records}
+        request_ids = {(rec.run_id, rec.request_id) for rec in records}
         outcomes = {"ok": 0, "error": 0, "unknown": 0}
         retry_count = 0
         attempt_seconds = 0.0

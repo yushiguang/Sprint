@@ -1,25 +1,32 @@
 """Low-level ``dspy.lm15`` HTTP transport, URL rewriting, sanitization, and retry helpers.
 
-This module intentionally imports ONLY stdlib and ``dspy.lm15`` (no ``sprint.engine`` imports)
-so ``gateway.py`` can delegate to it without circular dependencies.
+Only this adapter needs the transport constructors not re-exported by ``dspy.lm15``.
 """
 
 from __future__ import annotations
 
+import json
+import re
 import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
+from importlib import import_module
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol, cast, get_args
 
 from dspy.lm15 import (
     RETRYABLE_ERRORS,
     AccessPolicy,
+    Config,
+    ErrorCode,
     OpenAIChatLM,
     OpenAILM,
+    ProviderError,
+    Reasoning,
     Request,
     Response,
     TransportError,
@@ -28,6 +35,8 @@ from dspy.lm15 import (
 from dspy.lm15 import (
     TimeoutError as LM15TimeoutError,
 )
+
+from ._contracts import _EXTRA_OPTIONS, _MODEL_FIELDS, ModelProfile
 
 __all__ = [
     "InterceptedExchange",
@@ -43,44 +52,6 @@ __all__ = [
     "sanitize_url",
 ]
 
-_SENSITIVE_HEADER_EXACT = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "api-key",
-        "x-api-key",
-        "cookie",
-        "set-cookie",
-        "x-auth-token",
-        "x-access-token",
-        "ocp-apim-subscription-key",
-    }
-)
-_SENSITIVE_HEADER_SUBSTRINGS = (
-    "authorization",
-    "api-key",
-    "apikey",
-    "cookie",
-    "token",
-    "secret",
-    "password",
-    "credential",
-)
-_SENSITIVE_QUERY_KEYS = frozenset(
-    {
-        "api-key",
-        "api_key",
-        "apikey",
-        "key",
-        "token",
-        "access_token",
-        "auth",
-        "secret",
-        "password",
-        "sig",
-        "signature",
-    }
-)
 _REQUEST_ID_HEADERS = (
     "x-request-id",
     "request-id",
@@ -88,30 +59,61 @@ _REQUEST_ID_HEADERS = (
     "apim-request-id",
     "x-ms-request-id",
 )
-_RESERVED_LM_KWARGS = frozenset(
-    {
-        "model",
-        "engine",
-        "async_engine",
-        "cache",
-        "num_retries",
-        "callbacks",
-        "provider",
-        "api_key",
-        "base_url",
-        "headers",
-        "api_base",
-    }
+_TRACE_HEADERS = frozenset(
+    {"content-type", "retry-after", "x-tenant", "x-trace-id", *_REQUEST_ID_HEADERS}
 )
+_REQUEST_ID = re.compile(r"[\w.:-]{1,160}", re.ASCII)
+_RESPONSE_MODEL = re.compile(r"[\w.:-][\w.+:/-]{0,255}")
+_CHAT_PARAMS = frozenset({"response_format", *_MODEL_FIELDS, *_EXTRA_OPTIONS})
+_PROTOCOL_PARAMS = {
+    "openai-chat": _CHAT_PARAMS,
+    "azure-openai": _CHAT_PARAMS,
+    # lm15 drops seed/penalties, and only emulates stop by streaming on Responses.
+    "openai-responses": _CHAT_PARAMS - _EXTRA_OPTIONS - {"seed"},
+}
 _MAX_RETRY_SLEEP_SECONDS = 5.0
 _CANCEL_POLL_SLICE_SECONDS = 0.05
 
 
-def _is_sensitive_header(name: str) -> bool:
-    lower = name.strip().lower()
-    if lower in _SENSITIVE_HEADER_EXACT:
-        return True
-    return any(sub in lower for sub in _SENSITIVE_HEADER_SUBSTRINGS)
+class _WireRequest(Protocol):
+    method: str
+    url: str
+    headers: list[tuple[str, str]]
+    body: bytes
+    connect_timeout: float | None
+    read_timeout: float | None
+    write_timeout: float | None
+
+
+class _WireResponse(Protocol):
+    status: int
+    reason: str
+    headers: list[tuple[str, str]]
+    http_version: str
+
+    def read(self) -> bytes: ...
+
+
+class _SyncTransport(Protocol):
+    def stream(self, request: _WireRequest) -> AbstractContextManager[_WireResponse]: ...
+
+
+class _TransportAPI(Protocol):
+    """Pinned DSPy transport factories; keep its nested typed package out of our API."""
+
+    def StdlibTransport(self) -> _SyncTransport: ...
+    def TransportRequest(
+        self, *, method: str, url: str, headers: list[tuple[str, str]], body: bytes,
+        connect_timeout: float, read_timeout: float, write_timeout: float,
+        _admit: Callable[[], None] | None,
+    ) -> _WireRequest: ...
+    def TransportResponse(
+        self, *, status: int, reason: str, headers: list[tuple[str, str]], http_version: str,
+        chunks: Iterator[bytes], release: Callable[[bool], None],
+    ) -> AbstractContextManager[_WireResponse]: ...
+
+
+_transports = cast(_TransportAPI, import_module("dspy._vendor.lm15.transports"))
 
 
 def sanitize_headers(
@@ -124,25 +126,34 @@ def sanitize_headers(
     cleaned: dict[str, str] = {}
     for key, value in items:
         key_str = str(key)
-        if _is_sensitive_header(key_str):
+        if key_str.lower() not in _TRACE_HEADERS or "\r" in str(value) or "\n" in str(value):
+            continue
+        if key_str.lower() in _REQUEST_ID_HEADERS and not _REQUEST_ID.fullmatch(str(value).strip()):
             continue
         cleaned[key_str] = str(value)
     return MappingProxyType(cleaned)
 
 
 def sanitize_url(url: str) -> str:
-    """Strip sensitive query parameter values while preserving routing parameters like api-version."""
-    parsed = urllib.parse.urlsplit(url)
-    if not parsed.query:
-        return url
-    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-    cleaned = [
-        (k, v)
-        for k, v in pairs
-        if k.strip().lower() not in _SENSITIVE_QUERY_KEYS
+    """Expose HTTP routing only, never userinfo, arbitrary query parameters or fragments."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return ""
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        if parsed.port is not None:
+            host += f":{parsed.port}"
+    except ValueError:
+        return ""
+    versions = [
+        ("api-version", val)
+        for key, val in urllib.parse.parse_qsl(parsed.query)
+        if key.lower() == "api-version" and re.fullmatch(r"[0-9][0-9a-zA-Z.-]{0,39}", val)
     ]
     return urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(cleaned), parsed.fragment)
+        (parsed.scheme, host, parsed.path, urllib.parse.urlencode(versions[:1]), "")
     )
 
 
@@ -186,9 +197,9 @@ def extract_provider_request_id(
         lowered = {str(k).strip().lower(): str(v) for k, v in items}
         for header_name in _REQUEST_ID_HEADERS:
             val = lowered.get(header_name)
-            if val is not None and val.strip():
+            if val is not None and _REQUEST_ID.fullmatch(val.strip()):
                 return val.strip()
-    if type(fallback) is str and fallback.strip():
+    if type(fallback) is str and _REQUEST_ID.fullmatch(fallback.strip()):
         return fallback.strip()
     return None
 
@@ -201,20 +212,17 @@ def build_access_policy(
 ) -> AccessPolicy:
     """Construct a ``dspy.lm15.AccessPolicy`` enforcing exact auth header and static headers."""
     provider = "openai" if protocol == "openai-responses" else "openai-chat"
-    scheme: tuple[str, ...] = ("api-key",) if auth_header == "api-key" else ("bearer",)
     headers = tuple((str(k), str(v)) for k, v in default_headers.items())
     return AccessPolicy(
         provider=provider,
-        auth_scheme=scheme,  # type: ignore[arg-type]
+        auth_scheme=("api-key",) if auth_header == "api-key" else ("bearer",),
         headers=headers,
     )
 
 
-def default_sync_transport() -> Any:
+def default_sync_transport() -> _SyncTransport:
     """Return ``dspy.lm15``'s built-in stdlib sync HTTP transport (zero new dependencies)."""
-    from dspy._vendor.lm15.providers.base import default_transport
-
-    return default_transport()
+    return _transports.StdlibTransport()
 
 
 @dataclass(frozen=True)
@@ -231,12 +239,16 @@ class InterceptedExchange:
     provider_request_id: str | None
 
 
+class _SendCancelled(Exception):
+    """Cancellation accepted during request preparation, before an HTTP attempt."""
+
+
 class InterceptingTransport:
     """Thread-safe ``SyncTransport`` wrapper handling Azure routing, timeouts, and capture."""
 
     def __init__(
         self,
-        inner: Any,
+        inner: _SyncTransport,
         *,
         model: str,
         path_mode: str,
@@ -250,24 +262,23 @@ class InterceptingTransport:
         self._timeout = timeout
         self._local = threading.local()
 
-    def reset_last(self) -> None:
+    def reset_last(self, cancelled: Callable[[], bool] | None = None) -> None:
         self._local.last = None
+        self._local.cancelled = cancelled
 
     def take_last(self) -> InterceptedExchange | None:
         last = getattr(self._local, "last", None)
-        self._local.last = None
+        self.reset_last()
         return last
 
-    def stream(self, request: Any) -> Any:
-        from dspy._vendor.lm15.transports import TransportRequest, TransportResponse
-
+    def stream(self, request: _WireRequest) -> AbstractContextManager[_WireResponse]:
         rewritten_url = rewrite_endpoint_url(
             request.url,
             model=self._model,
             path_mode=self._path_mode,
             api_version=self._api_version,
         )
-        wire_request = TransportRequest(
+        wire_request = _transports.TransportRequest(
             method=request.method,
             url=rewritten_url,
             headers=list(request.headers),
@@ -285,37 +296,34 @@ class InterceptingTransport:
         )
         safe_url = sanitize_url(rewritten_url)
         safe_req_headers = sanitize_headers(wire_request.headers)
-        req_body_text = (
-            wire_request.body.decode("utf-8", errors="replace")
-            if isinstance(wire_request.body, (bytes, bytearray))
-            else str(wire_request.body)
-        )
-        self._local.last = InterceptedExchange(
+        outgoing = InterceptedExchange(
             method=wire_request.method,
             url=safe_url,
             request_headers=safe_req_headers,
-            request_body=req_body_text,
+            request_body=wire_request.body.decode("utf-8", errors="replace"),
             response_status=None,
             response_headers=MappingProxyType({}),
             response_body=None,
             provider_request_id=None,
         )
 
+        # Credential callbacks run after the retry loop's initial cancellation check.
+        cancelled = getattr(self._local, "cancelled", None)
+        if cancelled is not None and cancelled():
+            raise _SendCancelled
+        self._local.last = outgoing
         with self._inner.stream(wire_request) as resp:
             raw_body = resp.read()
             resp_headers = list(resp.headers)
             prov_req_id = extract_provider_request_id(resp_headers)
-            self._local.last = InterceptedExchange(
-                method=wire_request.method,
-                url=safe_url,
-                request_headers=safe_req_headers,
-                request_body=req_body_text,
+            self._local.last = replace(
+                outgoing,
                 response_status=int(resp.status),
                 response_headers=sanitize_headers(resp_headers),
                 response_body=raw_body.decode("utf-8", errors="replace"),
                 provider_request_id=prov_req_id,
             )
-            return TransportResponse(
+            return _transports.TransportResponse(
                 status=resp.status,
                 reason=resp.reason,
                 headers=resp_headers,
@@ -362,33 +370,30 @@ def build_provider_lm(
     raise ValueError(f"unsupported endpoint protocol: {protocol!r}")
 
 
-def _to_plain_option(value: Any) -> Any:
-    if value is None or type(value) in (bool, int, float, str):
-        return value
-    if isinstance(value, (list, tuple)):
-        return [_to_plain_option(item) for item in value]
-    if isinstance(value, Mapping):
-        return {str(k): _to_plain_option(v) for k, v in value.items()}
-    return value
-
-
-def build_lm_kwargs_from_profile(profile: Any) -> dict[str, Any]:
-    """Convert declarative ``ModelProfile`` behavioral options into ``dspy.LM`` kwargs."""
-    kwargs: dict[str, Any] = {}
-    for field_name in ("temperature", "top_p", "max_tokens", "reasoning_effort", "seed"):
-        val = getattr(profile, field_name, None)
-        if val is not None:
-            kwargs[field_name] = val
-    extra = getattr(profile, "extra_options", None)
-    if extra:
-        for key, value in extra.items():
-            key_str = str(key)
-            if key_str.lower() in _RESERVED_LM_KWARGS:
-                raise ValueError(
-                    f"ModelProfile.extra_options cannot override reserved LM argument {key_str!r}"
-                )
-            kwargs[key_str] = _to_plain_option(value)
+def build_lm_kwargs_from_profile(
+    profile: ModelProfile, *, protocol: str = "openai-chat",
+) -> dict[str, Any]:
+    """Never rely on a provider silently adapting unsupported options."""
+    kwargs = profile._generation_options()
+    unsupported = kwargs.keys() - _PROTOCOL_PARAMS[protocol]
+    if unsupported:
+        raise ValueError(f"{protocol} does not support {', '.join(sorted(unsupported))}")
+    if kwargs.get("reasoning_effort") == "off":
+        kwargs["reasoning_effort"] = "none"  # DSPy's OpenAI vocabulary.
     return kwargs
+
+
+def _check_request(request: Request, profile: ModelProfile) -> None:
+    """Only the adapter's signature-derived schema may vary between predictors."""
+    options = profile._generation_options()
+    effort = options.pop("reasoning_effort", None)
+    if effort is not None:
+        # DSPy enables reasoning summaries for non-off levels in build_request().
+        options["reasoning"] = Reasoning(effort=effort, summary=None if effort == "off" else "auto")
+    if request.model != profile.model or request.tools or (
+        replace(request.config, response_format=None) != Config(**options)
+    ):
+        raise ValueError("A predictor cannot override ModelProfile settings")
 
 
 def _sleep_cancellable(delay: float, cancelled: Callable[[], bool]) -> bool:
@@ -408,6 +413,73 @@ def _is_unknown_outcome_error(exc: Exception) -> bool:
     return isinstance(exc, (LM15TimeoutError, TransportError, TimeoutError))
 
 
+def _response_alias(payload: Mapping[str, Any]) -> str | None:
+    # lm15 fills Response.model from the request when the actual body omits it.
+    alias = payload.get("model")
+    if type(alias) is str and "//" not in alias and _RESPONSE_MODEL.fullmatch(alias):
+        return alias
+    return None
+
+
+def _responses_completed(payload: Mapping[str, Any]) -> bool:
+    if payload.get("error") is not None or payload.get("incomplete_details") is not None:
+        return False
+    if "status" in payload:
+        return payload["status"] == "completed"
+    # Some synchronous proxies omit status but still return the generated output.
+    return bool(payload.get("output") or payload.get("output_text"))
+
+
+def _error_payload(body: str | None) -> dict[str, Any]:
+    if not body:
+        return {}
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _failed_usage(exc: Exception, payload: Mapping[str, Any]) -> Usage:
+    """HTTP errors can carry usage discarded by the provider's error projection."""
+    reported = getattr(exc, "usage", None)
+    if not isinstance(reported, Usage) or reported == Usage():
+        reported = getattr(getattr(exc, "partial", None), "usage", None)
+    fallback = reported if isinstance(reported, Usage) else Usage()
+    if fallback != Usage():
+        return fallback
+    usage = payload.get("usage")
+    if not isinstance(usage, dict) and isinstance(payload.get("error"), dict):
+        usage = payload["error"].get("usage")
+    if not isinstance(usage, dict):
+        return fallback
+
+    def count(data: Any, *names: str) -> int | None:
+        if isinstance(data, dict):
+            for name in names:
+                value = data.get(name)
+                if type(value) is int and value >= 0:
+                    return value
+        return None
+
+    inputs = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+    outputs = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+    try:
+        return Usage(
+            input_tokens=count(usage, "prompt_tokens", "input_tokens"),
+            output_tokens=count(usage, "completion_tokens", "output_tokens"),
+            total_tokens=count(usage, "total_tokens"),
+            cache_read_tokens=count(inputs, "cached_tokens"),
+            cache_write_tokens=count(inputs, "cache_write_tokens"),
+            reasoning_tokens=count(outputs, "reasoning_tokens"),
+            input_audio_tokens=count(inputs, "audio_tokens"),
+            output_audio_tokens=count(outputs, "audio_tokens"),
+        )
+    except (ValueError, TypeError):
+        # Inconsistent provider counters must never mask the actual failure.
+        return fallback
+
+
 def execute_with_retry(
     *,
     provider_lm: OpenAIChatLM | OpenAILM,
@@ -425,69 +497,71 @@ def execute_with_retry(
     request_id = f"req-{uuid.uuid4().hex}"
     attempt_no = 0
 
+    def publish(
+        captured: InterceptedExchange,
+        *,
+        usage: Usage,
+        outcome: str,
+        provider_id: str | None,
+        response_model: str | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        info = {
+            "model": request.model,
+            "response_model": response_model,
+            "request_id": request_id,
+            "attempt_id": f"att-{uuid.uuid4().hex}",
+            "attempt_no": attempt_no,
+            "outcome": outcome,
+            "usage": usage,
+            "elapsed_seconds": max(0.0, time.monotonic() - started),
+            "http_status": captured.response_status,
+            "provider_request_id": captured.provider_request_id
+            or extract_provider_request_id(None, provider_id),
+            "error_code": error_code,
+        }
+        on_attempt(info)
+        if on_exchange is not None:
+            on_exchange({**info, "captured": captured})
+
     while True:
         if cancelled():
             on_cancel(request_id)
             raise cancel_exc_factory(request_id)
 
         attempt_no += 1
-        attempt_id = f"att-{uuid.uuid4().hex}"
-        transport.reset_last()
+        transport.reset_last(cancelled)
         started = time.monotonic()
 
         try:
             response = provider_lm.complete(request)
-        except Exception as exc:
-            elapsed = max(0.0, time.monotonic() - started)
-            captured = transport.take_last()
-            raw_usage = getattr(exc, "usage", None)
-            usage = raw_usage if isinstance(raw_usage, Usage) else Usage()
-            raw_status = captured.response_status if captured is not None else None
-            if raw_status is None:
-                exc_status = getattr(exc, "status", None)
-                if type(exc_status) is int and 100 <= exc_status <= 599:
-                    raw_status = exc_status
-            prov_id = (
-                captured.provider_request_id if captured is not None else None
-            ) or extract_provider_request_id(None, getattr(exc, "request_id", None))
-            outcome = "unknown" if _is_unknown_outcome_error(exc) else "error"
-            raw_code = getattr(exc, "code", None)
-            error_code = (
-                str(raw_code)
-                if type(raw_code) is str and raw_code.strip()
-                else type(exc).__name__
-            )
-
-            on_attempt(
-                {
-                    "model": request.model,
-                    "request_id": request_id,
-                    "attempt_id": attempt_id,
-                    "attempt_no": attempt_no,
-                    "outcome": outcome,
-                    "usage": usage,
-                    "elapsed_seconds": elapsed,
-                    "http_status": raw_status,
-                    "provider_request_id": prov_id,
-                    "error_code": error_code,
-                }
-            )
-            if on_exchange is not None:
-                on_exchange(
-                    {
-                        "model": request.model,
-                        "request_id": request_id,
-                        "attempt_id": attempt_id,
-                        "attempt_no": attempt_no,
-                        "captured": captured,
-                        "usage": usage,
-                        "elapsed_seconds": elapsed,
-                        "outcome": outcome,
-                        "http_status": raw_status,
-                        "provider_request_id": prov_id,
-                        "error_code": error_code,
-                    }
+            payload = response.provider_data or {}
+            if isinstance(provider_lm, OpenAILM) and not _responses_completed(payload):
+                raise ProviderError(
+                    "Responses operation did not complete",
+                    request_id=extract_provider_request_id(None, response.id),
                 )
+        except _SendCancelled as exc:
+            transport.reset_last()
+            on_cancel(request_id)
+            raise cancel_exc_factory(request_id) from exc
+        except Exception as exc:
+            captured = transport.take_last()
+            if captured is None:
+                # Credentials and payload preparation run before stream() is entered.
+                on_failure(exc)
+                raise
+            raw_code = getattr(exc, "code", None)
+            payload = _error_payload(captured.response_body)
+            publish(
+                captured,
+                usage=_failed_usage(exc, payload),
+                response_model=_response_alias(payload),
+                outcome="unknown" if _is_unknown_outcome_error(exc) else "error",
+                provider_id=getattr(exc, "request_id", None),
+                error_code=raw_code if type(raw_code) is str and raw_code in get_args(ErrorCode)
+                else "provider",
+            )
 
             retryable = isinstance(exc, RETRYABLE_ERRORS)
             if retryable and attempt_no <= max_retries:
@@ -507,48 +581,13 @@ def execute_with_retry(
             on_failure(exc)
             raise
 
-        elapsed = max(0.0, time.monotonic() - started)
         captured = transport.take_last()
-        raw_usage = getattr(response, "usage", None)
-        usage = raw_usage if isinstance(raw_usage, Usage) else Usage()
-        model_name = (
-            response.model
-            if type(getattr(response, "model", None)) is str and response.model.strip()
-            else request.model
-        )
-        raw_status = captured.response_status if captured is not None else None
-        prov_id = (
-            captured.provider_request_id if captured is not None else None
-        ) or extract_provider_request_id(None, getattr(response, "id", None))
-
-        on_attempt(
-            {
-                "model": model_name,
-                "request_id": request_id,
-                "attempt_id": attempt_id,
-                "attempt_no": attempt_no,
-                "outcome": "ok",
-                "usage": usage,
-                "elapsed_seconds": elapsed,
-                "http_status": raw_status,
-                "provider_request_id": prov_id,
-                "error_code": None,
-            }
-        )
-        if on_exchange is not None:
-            on_exchange(
-                {
-                    "model": model_name,
-                    "request_id": request_id,
-                    "attempt_id": attempt_id,
-                    "attempt_no": attempt_no,
-                    "captured": captured,
-                    "usage": usage,
-                    "elapsed_seconds": elapsed,
-                    "outcome": "ok",
-                    "http_status": raw_status,
-                    "provider_request_id": prov_id,
-                    "error_code": None,
-                }
+        if captured is not None:
+            publish(
+                captured,
+                usage=response.usage,
+                outcome="ok",
+                provider_id=response.id,
+                response_model=_response_alias(payload),
             )
         return response

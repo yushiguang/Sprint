@@ -22,6 +22,7 @@ from ._contracts import (
     GEPAConfig,
     ModelProfile,
     Program,
+    RuntimeConfig,
 )
 from ._evaluation import SampleEvaluator
 from ._persistence import (
@@ -80,6 +81,8 @@ from .storage import (
 from .tasks import RunRecord, Task
 from .tasks import load_task as _load_task
 from .workflows import validation
+from .workflows._bindings import validate_profile_binding
+from .workflows._preparation import validate_program_options
 
 __all__ = [
     "DEFAULT_EVIDENCE_FAMILY_ID",
@@ -149,6 +152,13 @@ class _RunMetadata:
     baseline_evaluation_ref: str | None = None
     records_digest: str | None = None
     seen_sample_ids: frozenset[str] = frozenset()
+    spec_digest: str | None = None
+    validation_records_digests: Mapping[str, str] = field(default_factory=dict)
+    reflection_profile_id: str | None = None
+    reflection_profile_digest: str | None = None
+    baseline_records_digest: str | None = None
+    baseline_source_kind: str | None = None
+    baseline_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -384,15 +394,16 @@ def _is_cancellation_exception(exc: Exception) -> bool:
 
 
 def _safe_error_summary(exc: Exception, *, default_phase: str) -> dict[str, Any]:
-    return {
-        "type": type(exc).__name__,
-        "code": str(getattr(exc, "code", "EXECUTION")),
-        "phase": str(getattr(exc, "phase", default_phase)),
-        "candidate_id": getattr(exc, "candidate_id", None),
-        "sample_id": getattr(exc, "sample_id", None),
-        "request_id": getattr(exc, "request_id", None),
-        "message": str(exc)[:500],
-    }
+    # Even exception class names and provider request IDs can contain arbitrary text.
+    code = getattr(exc, "code", None)
+    if type(code) is not str or code not in {
+        "VALIDATION", "MODEL", "DELIVERY", "POLICY", "PROGRAM", "PROPOSAL", "INTEGRATION",
+    }:
+        code = "EXECUTION"
+    phase = getattr(exc, "phase", None)
+    if type(phase) is not str or phase not in {"VALIDATING", "SEARCHING", "EVALUATING", "SEALING"}:
+        phase = default_phase
+    return {"code": code, "phase": phase}
 
 
 def _check_training_eligibility(
@@ -606,7 +617,23 @@ class ManagedTasks(ABC):
         mode: str = "evaluate",
         task_profile: ModelProfile | None = None,
         reflection_profile: ModelProfile | None = None,
+        runtime: RuntimeConfig | None = None,
     ) -> Any: ...
+
+    @staticmethod
+    def _validate_optimizer(
+        task: ClassificationTask,
+        stop_condition: Any = None,
+        *,
+        reuse_seed: bool = False,
+    ) -> None:
+        """Backend preflight hook. The concrete engine supplies GEPA-specific validation."""
+        if stop_condition is not None and not callable(stop_condition):
+            raise TypeError("stop_condition must be callable or None")
+
+    def _for_run(self, *profiles: ModelProfile) -> ManagedTasks:
+        """Hook for engines that must freeze runtime gateway routes before reservation."""
+        return self
 
     @abstractmethod
     def _execute(
@@ -704,40 +731,7 @@ class ManagedTasks(ABC):
     ) -> tuple[Program, ClassificationSpec, ModelProfile]:
         """Load and digest-verify ``(Program, ClassificationSpec, ModelProfile)``."""
         _require_nonblank("program_id", program_id)
-        prog_ref = repo.root.get("programs", {}).get(program_id)
-        if prog_ref is None:
-            raise ObjectNotFoundError(repo.task_id, f"programs:{program_id}")
-        prog = repo.get(prog_ref)
-        if not isinstance(prog, Program):
-            raise StorageCorruptionError(
-                f"Program {program_id!r} decoded to {type(prog).__name__}, expected Program"
-            )
-        spec_ref = repo.root.get("specs", {}).get(prog.spec_id)
-        if spec_ref is None:
-            raise ObjectNotFoundError(repo.task_id, f"specs:{prog.spec_id}")
-        spec = repo.get(spec_ref)
-        if not isinstance(spec, ClassificationSpec):
-            raise StorageCorruptionError(
-                f"ClassificationSpec {prog.spec_id!r} decoded to {type(spec).__name__}"
-            )
-        if spec.spec_digest != prog.spec_digest:
-            raise StorageCorruptionError(
-                f"Program {program_id!r} spec_digest mismatch for spec {prog.spec_id!r}"
-            )
-        model_ref = repo.root.get("models", {}).get(prog.model_profile_id)
-        if model_ref is None:
-            raise ObjectNotFoundError(repo.task_id, f"models:{prog.model_profile_id}")
-        profile = repo.get(model_ref)
-        if not isinstance(profile, ModelProfile):
-            raise StorageCorruptionError(
-                f"ModelProfile {prog.model_profile_id!r} decoded to {type(profile).__name__}"
-            )
-        if profile.model_fingerprint != prog.model_profile_digest:
-            raise StorageCorruptionError(
-                f"Program {program_id!r} model_profile_digest mismatch for profile "
-                f"{prog.model_profile_id!r}"
-            )
-        return prog, spec, profile
+        return validation.load_program_bundle(repo, program_id)
 
     def _snapshot(self, repo: Repository, version: str | None) -> tuple[TaskDefinition, Dataset]:
         """Use the matching historical contrast library, not the current train snapshot."""
@@ -813,33 +807,10 @@ class ManagedTasks(ABC):
         *,
         dataset_version: str,
     ) -> tuple[EvidenceSource, ...]:
-        sources: list[EvidenceSource] = []
-        for raw_ref in plan.source_refs:
-            report, records, meta, canonical_ref = _extract_report_from_run(repo, raw_ref)
-            if report.dataset_version != dataset_version:
-                raise ValueError(
-                    f"Evidence report {canonical_ref!r} dataset_version={report.dataset_version!r} "
-                    f"does not match target dataset_version={dataset_version!r}"
-                )
-            if report.split != plan.split:
-                raise ValueError(
-                    f"Evidence report {canonical_ref!r} split={report.split!r} "
-                    f"does not match plan.split={plan.split!r}"
-                )
-            family_id = meta.family_id if meta is not None else DEFAULT_EVIDENCE_FAMILY_ID
-            seen_ids = meta.seen_sample_ids if meta is not None else frozenset()
-            sources.append(
-                EvidenceSource(
-                    report=report,
-                    family_id=family_id,
-                    records=records,
-                    seen_sample_ids=seen_ids,
-                    source_ref=canonical_ref,
-                    program_id=meta.program_id if meta is not None else None,
-                    model_profile_digest=meta.model_profile_digest if meta is not None else None,
-                )
-            )
-        return tuple(sources)
+        return tuple(
+            validation.report_evidence(repo, ref, dataset_version, plan.split)
+            for ref in plan.source_refs
+        )
 
     @staticmethod
     def _check_holdout(
@@ -966,6 +937,7 @@ class ManagedTasks(ABC):
             ),
             runtime_statistics=stats,
         )
+        summary = _safe_error_summary(wrapped_exc, default_phase=last_phase)
         failed_run = RunRecord(
             run_id=run_id,
             mode=mode,
@@ -974,7 +946,7 @@ class ManagedTasks(ABC):
             program_id=program_id,
             has_sample_sets=has_sample_sets,
             partial=partial_state,
-            error=None if is_cancel else _safe_error_summary(wrapped_exc, default_phase=last_phase),
+            error=None if is_cancel else summary,
             request_key=request_key,
             revision=locked_revision,
             result_ref=None,
@@ -985,7 +957,7 @@ class ManagedTasks(ABC):
                 if sealed_search is not None and getattr(sealed_search, "statistics", None) is not None
                 else None
             ),
-            phase=str(getattr(wrapped_exc, "phase", last_phase)),
+            phase=summary["phase"],
         )
         clean_repo = Repository(storage, task_id, revision=cur_rev)
         clean_repo.root["runs"][run_id] = clean_repo.put(failed_run)
@@ -1048,6 +1020,7 @@ class ManagedTasks(ABC):
             )
         )
 
+        validate_program_options(task.program)
         seed_spec = export_spec(
             task.program,
             spec_id=spec_id,
@@ -1085,6 +1058,7 @@ class ManagedTasks(ABC):
         )
 
         repo = Repository(storage, task_id)
+        validate_profile_binding(repo, model_profile)
         repo.root = empty_root()
         repo.root["definition"] = repo.put(task_def)
         repo.root["datasets"][dataset_version] = repo.put(dataset)
