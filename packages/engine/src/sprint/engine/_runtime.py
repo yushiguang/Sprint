@@ -458,10 +458,13 @@ class _GatewayEngineWrapper:
         bound: Any,
         scope: ExecutionScope,
         context: ExecutionContext,
+        *,
+        profiled_task: bool,
     ) -> None:
         self._bound = bound
         self._scope = scope
         self._context = context
+        self._sprint_profiled_task = profiled_task
 
     def complete(self, request: Request) -> Response:
         before_thread_attempts = self._context._get_thread_attempt_count()
@@ -899,14 +902,17 @@ class ExecutionContext:
                 "on_attempt": scope.record_attempt,
                 "on_failure": scope.record_failure,
             }
-            if isinstance(engine, _ProfileGatewayEngine):
+            profiled = isinstance(engine, _ProfileGatewayEngine)
+            if profiled:
                 bind_kwargs["on_exchange"] = self._trace_sink
             bound_backend = engine.bind(**bind_kwargs)
             if not callable(getattr(bound_backend, "complete", None)):
                 raise TypeError(
                     "gateway bind(...) must return an engine implementing complete(Request)"
                 )
-            wrapper: Any = _GatewayEngineWrapper(bound_backend, scope, self)
+            wrapper: Any = _GatewayEngineWrapper(
+                bound_backend, scope, self, profiled_task=profiled and role == "task",
+            )
             isolated = BaseLM.copy(template, engine=wrapper, cache=False, num_retries=0)
         elif engine is not None and not isinstance(engine, str):
             wrapper = _DirectEngineWrapper(engine, scope, self)

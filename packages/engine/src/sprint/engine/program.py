@@ -19,7 +19,7 @@ from dspy.dsp.utils.settings import settings
 from dspy.lm15 import Message, Response, TextPart, Usage
 from pydantic_core import PydanticUndefined
 
-from ._contracts import ClassificationTarget
+from ._contracts import ClassificationTarget, _validate_predictor_options
 from .results import PredictionStatus
 
 RESERVED_OUTPUT_STATUS_FIELD = "output_status"
@@ -556,6 +556,19 @@ class ClassificationJSONAdapter(JSONAdapter):
         self._fallback_targets: tuple[ClassificationTarget, ...] = tuple(fallback_targets)
         self._diag_lock = threading.Lock()
         self._diagnostics: list[AuxiliaryDiagnostic] = []
+
+    def _call_preprocess(
+        self,
+        lm: BaseLM,
+        lm_kwargs: dict[str, Any],
+        signature: type[dspy.Signature],
+        inputs: dict[str, Any],
+    ) -> type[dspy.Signature]:
+        # Predict has merged forward(config=...) here. Validate before JSONAdapter
+        # adds its schema and DSPy consumes cache/n outside the gateway request.
+        if getattr(lm.engine, "_sprint_profiled_task", False) is True:
+            _validate_predictor_options(lm_kwargs)
+        return super()._call_preprocess(lm, lm_kwargs, signature, inputs)
 
     def _prepare_response_format(self, lm, lm_kwargs, signature):
         # DSPy 3.5.1 creates a fresh model with a precomputed strict schema.

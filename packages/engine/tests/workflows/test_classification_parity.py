@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Barrier
 from typing import Any
 
 import dspy
 import pytest
+from dspy.utils import DummyLM
 
 from sprint.engine import (
     ClassificationTarget,
@@ -29,6 +31,7 @@ from sprint.engine import (
 from sprint.engine._evaluation import prediction_input_from_record
 from sprint.engine._lm15_gateway import _transports
 from sprint.engine._runtime import ExecutionContext
+from sprint.engine.assets import SpecDefinition
 from sprint.engine.gateway import ModelCallExchange, ModelGateway
 from sprint.engine.metrics import Precision
 from sprint.engine.program import ClassificationProgramBuilder, ClassificationProgramSpec, InputSpec
@@ -225,6 +228,87 @@ def test_online_profile_rejects_predictor_overrides_before_dispatch() -> None:
     evaluator = DatasetEvaluator(task.targets, gateway=transport.config(), model_profile=_PROFILE)
     with pytest.raises(ValueError):
         evaluator.evaluate(task.program, task.dataset.partition("validation"))
+    assert not transport.requests
+
+
+def test_unprofiled_lm_still_accepts_predictor_options() -> None:
+    task = _task()
+    task.program.update_config(temperature=0.2)
+    lm = DummyLM([{"label": "1"} for _ in _ANSWERS])
+    report = DatasetEvaluator(task.targets, task_lm=lm).evaluate(
+        task.program, task.dataset.partition("validation")
+    )
+    assert report.total_count == len(_ANSWERS)
+    assert report.invalid_count == 0
+
+
+@pytest.mark.parametrize("path", ["direct", "managed", "search"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"n": 2},
+        {"cache": True},
+        {"temperature": 0.1},
+        {"seed": 42},
+        {"max_tokens": 10},
+        {"response_format": {"type": "json_object"}},
+    ],
+    ids=lambda options: next(iter(options)),
+)
+def test_profile_rejects_factory_call_overrides_before_dispatch(
+    path: str, options: dict[str, Any]
+) -> None:
+    class FactoryProgram(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.classify = dspy.Predict("text -> label")
+
+        def forward(self, text: str) -> dspy.Prediction:
+            return self.classify(text=text, config=options)
+
+    transport = _Transport()
+    task = replace(_task(), program=FactoryProgram())
+    profile = replace(_PROFILE, temperature=0.6)
+    assert task.program.classify.config == {}
+    if path == "direct":
+        evaluator = DatasetEvaluator(task.targets, gateway=transport.config(), model_profile=profile)
+
+        def execute() -> Any:
+            return evaluator.evaluate(task.program, task.dataset.partition("validation"))
+
+    else:
+        engine = SprintEngine(
+            storage=MemoryTaskStorage(),
+            gateway=transport.config(),
+            factories={"classifier": FactoryProgram},
+        )
+        handle = engine.tasks.create(
+            "factory",
+            task,
+            model_profile=profile,
+            definition=SpecDefinition(
+                "dynamic", "v1", {"kind": "v1"}, task.targets, factory_id="classifier"
+            ),
+        )
+        plan = (
+            handle.evaluate("prog-seed", split="validation")
+            if path == "managed"
+            else handle.optimize(
+                mode="search",
+                reflection_profile=profile,
+                baseline_evaluation=None,
+                stop_condition=lambda snapshot: snapshot.candidate_count >= 1,
+            )
+        )
+        # Static predictor config is empty; only forward reveals the override.
+        assert plan.ok, plan.errors
+        execute = plan.execute
+
+    with pytest.raises(ExecutionFailed, match="Predictor config cannot override ModelProfile") as failure:
+        execute()
+    stats = failure.value.partial.runtime_statistics
+    assert stats.task_requests == stats.reflection_requests == 0
+    assert stats.attempts == ()
     assert not transport.requests
 
 
