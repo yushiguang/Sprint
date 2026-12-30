@@ -16,6 +16,7 @@ from ..storage import (
     TaskNotFoundError,
 )
 from ..tasks import RunRecord
+from .validation import verified_finish
 
 MODEL_CATALOG_TASK_ID = "__sprint_models__"
 
@@ -68,8 +69,6 @@ class CommittedRun:
                 run_id,
                 f"Run {run_id!r} already exists with different request parameters",
             )
-        if self.run.result_ref != run_id or run_id not in self.finish.root["results"]:
-            raise StorageCorruptionError(f"Missing committed result for run {run_id!r}")
         return self.finish.get(self.finish.root["results"][run_id])
 
 
@@ -104,13 +103,10 @@ def request_snapshot(
                 run_id,
                 f"Run {run_id!r} already exists with mode {run.mode!r} and status {run.status!r}",
             )
-        revision = repo._storage.find_commit(repo.task_id, f"finish:{run_id}")
-        if type(revision) is not int or not run.revision < revision <= repo.revision:
-            raise StorageCorruptionError(f"Missing or invalid finish revision for {run_id!r}")
-        finish = Repository(repo._storage, repo.task_id, revision)
-        # The immutable RunRecord ref binds the complete identity, including request_key.
-        if finish.root["runs"].get(run_id) != repo.root["runs"][run_id]:
-            raise StorageCorruptionError(f"Run {run_id!r} disagrees with its finish commit")
+        try:
+            finish = verified_finish(repo, run, run.revision)
+        except ValueError as exc:
+            raise StorageCorruptionError(f"Invalid finish commit for run {run_id!r}") from exc
         start = Repository(repo._storage, repo.task_id, run.revision)
         return start, CommittedRun(finish, run)
 

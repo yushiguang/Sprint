@@ -17,6 +17,7 @@ from test_managed import FakeControl, HarnessEngine, SQLiteStorage, _FaultyStora
 from sprint.engine import (
     EndpointConfig,
     ExecutionControl,
+    ExecutionFailed,
     GatewayConfig,
     ModelProfile,
     PredictionInput,
@@ -28,6 +29,7 @@ from sprint.engine import (
 )
 from sprint.engine._persistence import Repository
 from sprint.engine.gateway import ModelGateway
+from sprint.engine.results import EvaluationResult, OptimizationResult
 from sprint.engine.storage import CommitConflictError, MemoryTaskStorage, StorageCorruptionError
 from sprint.engine.workflows._bindings import MODEL_CATALOG_TASK_ID
 from sprint.engine.workflows.evaluation import replay_predictions
@@ -283,11 +285,57 @@ def test_report_redelivery_uses_finish_snapshot(operation: str, section: str) ->
         repo.root["records"]["report:0"] = repo.put((replace(first, rationale="changed"), second))
     else:
         repo.root["results"]["report"] = repo.put(replace(original, records=None, mean_score=0.1))
-    repo.commit(repo.revision, commit_id="rebind-report")
+    rebound = repo.commit(repo.revision, commit_id="rebind-report")
     storage.commit_attempts.clear()
+    put = Mock()
+    storage.on_put_object = put
+    # A later root with the same successful RunRecord is not a finish transition.
+    with (
+        patch.object(storage, "find_commit", return_value=rebound) as lookup,
+        pytest.raises(StorageCorruptionError),
+    ):
+        plan.execute(control=ExecutionControl("report"))
+    lookup.assert_called_once_with(task.task_id, "finish:report")
+    # The genuine finish remains valid even if newer aliases disagree.
     retry = plan.execute(control=ExecutionControl("report"))
     assert retry == original
+    put.assert_not_called()
     assert not storage.commit_attempts and len(transport.task_requests) == calls
+
+
+def test_redelivery_rejects_forged_finish_after_failed_post_test() -> None:
+    engine, storage, task, transport = _create()
+    engine.runtime = RuntimeConfig(capture_search_predictions=True)
+    plan = task.optimize(mode="run", reflection_profile=REFLECTION, stop_condition=lambda _: True)
+    with (
+        patch.object(SprintEngine, "_evaluate", side_effect=RuntimeError("post-test failed")),
+        pytest.raises(ExecutionFailed, match="post-test failed"),
+    ):
+        plan.execute(control=ExecutionControl("s"))
+    repo = Repository(storage, task.task_id)
+    failed = repo.get(repo.root["runs"]["s"])
+    assert failed.status == "FAILED" and failed.partial.search is not None
+    assert storage.find_commit(task.task_id, "seal-search:s") is not None
+    assert storage.find_commit(task.task_id, "finish:s") is None
+    repo.root["runs"]["s"] = repo.put(
+        replace(
+            failed, status="SUCCEEDED", phase="SUCCEEDED", result_ref="s", partial=None, error=None
+        )
+    )
+    repo.root["results"]["s"] = repo.put(
+        OptimizationResult(
+            failed.partial.search, EvaluationResult({}, {}), failed.partial.runtime_statistics
+        )
+    )
+    repo.commit(repo.revision, commit_id="finish:s")
+    storage.commit_attempts.clear()
+    put = Mock()
+    storage.on_put_object = put
+    with pytest.raises(StorageCorruptionError):
+        plan.execute(control=ExecutionControl("s"))
+    put.assert_not_called()
+    assert not storage.commit_attempts
+    assert len(transport.task_requests) == 2 and not transport.reflection_requests
 
 
 @pytest.mark.parametrize("mode", ["search", "run"])

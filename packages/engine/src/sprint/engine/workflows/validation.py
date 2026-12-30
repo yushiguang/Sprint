@@ -85,7 +85,7 @@ def _history(
             raise ValueError("Missing historical evidence seal")
         sealed = Repository(repo._storage, repo.task_id, revision)
         if run.status == "SUCCEEDED":
-            _verified_finish(repo, run, revision)
+            _evidence_finish(repo, run, revision)
         elif (
             run.status not in ("FAILED", "CANCELLED", "INTERRUPTED", "RUNNING")
             or run_id in repo.root["results"] or run.result_ref is not None
@@ -93,7 +93,7 @@ def _history(
             raise ValueError("Unconfirmed evidence run")
         _verify_search_profiles(repo, sealed, run_id, meta)
     else:
-        sealed = _verified_finish(repo, run, run.revision)
+        sealed = _evidence_finish(repo, run, run.revision)
     original = Repository(repo._storage, repo.task_id, run.revision)
     _unchanged(repo, original, "datasets", version)
     sealed_run = _entry(sealed, "runs", run_id)
@@ -135,24 +135,33 @@ def _history(
     return run, meta, spec, sealed
 
 
-def _verified_finish(repo: Repository, run: RunRecord, after_revision: int) -> Repository:
-    """A search seal alone says nothing about the outcome of later post-tests."""
+def _evidence_finish(repo: Repository, run: RunRecord, after_revision: int) -> Repository:
+    """Evidence uses today's alias, so it must still name the original result."""
+    finished = verified_finish(repo, run, after_revision)
+    if run.run_id not in repo.root["results"]:
+        raise ValueError("Unconfirmed evidence result")
+    _unchanged(repo, finished, "results", run.run_id)
+    return finished
+
+
+def verified_finish(repo: Repository, run: RunRecord, after_revision: int) -> Repository:
+    """Prove the active RUNNING → SUCCEEDED transition independently of later result aliases."""
     run_id = run.run_id
     revision = repo._storage.find_commit(repo.task_id, f"finish:{run_id}")
-    if revision is None or not after_revision < revision <= repo.revision:
+    if type(revision) is not int or not after_revision < revision <= repo.revision:
         raise ValueError("Missing historical evidence finish")
     finished = Repository(repo._storage, repo.task_id, revision)
     if (
         run.status != "SUCCEEDED" or run.result_ref != run_id
-        or run_id not in repo.root["results"] or finished.root["active"] is not None
+        or run_id not in finished.root["results"] or finished.root["active"] is not None
     ):
         raise ValueError("Unconfirmed evidence result")
-    # Content-addressed references bind the entire successful run and its exact result.
+    # The content-addressed RunRecord binds the entire successful run, including request_key.
     _unchanged(repo, finished, "runs", run_id)
-    _unchanged(repo, finished, "results", run_id)
     # An arbitrary later commit named finish:<id> cannot revive a failed worker.
     before = Repository(repo._storage, repo.task_id, revision - 1)
-    previous = _entry(before, "runs", run_id)
+    previous_ref = before.root["runs"].get(run_id)
+    previous = before.get(previous_ref) if previous_ref else None
     if (
         not isinstance(previous, RunRecord)
         or before.root["active"] != run_id or previous.status != "RUNNING"
