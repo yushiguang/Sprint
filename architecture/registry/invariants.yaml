@@ -255,7 +255,7 @@ invariants:
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[equal_score_swap]
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[ambiguous]
       - tests/workflows/test_baseline_reuse.py::test_search_requires_original_finish_and_both_sealed_roles[swapped_roles]
-      - tests/workflows/test_baseline_reuse.py::test_diagnostic_rechecks_replay_local_candidate_at_original_revision[missing]
+      - tests/workflows/test_baseline_reuse.py::test_diagnostic_rechecks_replay_local_candidate_at_original_revision[s-missing-False]
       - tests/workflows/test_plan_preparation.py::test_invalid_preparation_never_writes[held-out-review]
       - tests/workflows/test_plan_preparation.py::test_valid_review_preserves_the_original_snapshot
 
