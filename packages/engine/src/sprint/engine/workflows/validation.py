@@ -79,29 +79,37 @@ def _history(
         or type(run.revision) is not int or not 0 < run.revision < repo.revision
     ):
         raise ValueError("Mismatched evidence run, program_id or dataset_version")
-    if run.status == "SUCCEEDED":
-        if run.result_ref != run_id:
-            raise ValueError("Mismatched evidence result_ref")
-    elif (
-        not search or run.status not in ("FAILED", "CANCELLED", "INTERRUPTED", "RUNNING")
-        or run_id in repo.root["results"] or run.result_ref is not None
-    ):
-        raise ValueError("Unconfirmed evidence run")
-
-    commit = f"seal-search:{run_id}" if search else f"finish:{run_id}"
-    revision = repo._storage.find_commit(repo.task_id, commit)
-    if revision is None or not run.revision < revision <= repo.revision:
-        raise ValueError("Missing historical evidence seal")
-    sealed = Repository(repo._storage, repo.task_id, revision)
+    if search:
+        revision = repo._storage.find_commit(repo.task_id, f"seal-search:{run_id}")
+        if revision is None or not run.revision < revision <= repo.revision:
+            raise ValueError("Missing historical evidence seal")
+        sealed = Repository(repo._storage, repo.task_id, revision)
+        if run.status == "SUCCEEDED":
+            _verified_finish(repo, run, revision)
+        elif (
+            run.status not in ("FAILED", "CANCELLED", "INTERRUPTED", "RUNNING")
+            or run_id in repo.root["results"] or run.result_ref is not None
+        ):
+            raise ValueError("Unconfirmed evidence run")
+        _verify_search_profiles(repo, sealed, run_id, meta)
+    else:
+        sealed = _verified_finish(repo, run, run.revision)
     original = Repository(repo._storage, repo.task_id, run.revision)
     _unchanged(repo, original, "datasets", version)
     sealed_run = _entry(sealed, "runs", run_id)
     if (
-        sealed_run.run_id != run_id or sealed_run.revision != run.revision
+        not isinstance(sealed_run, RunRecord)
+        or sealed_run.run_id != run_id or sealed_run.revision != run.revision
         or sealed_run.program_id != run.program_id or sealed_run.mode != run.mode
         or sealed_run.dataset_version != version or sealed_run.request_key != run.request_key
     ):
         raise ValueError("Mismatched historical run binding")
+    if search and (
+        sealed.root["active"] != run_id or sealed_run.status != "RUNNING"
+        or not isinstance(getattr(sealed_run.partial, "search", None), SearchResult)
+        or sealed_run.partial.search.run_id != run_id
+    ):
+        raise ValueError("Invalid historical search seal")
     if run.mode == "replay":
         profile = _entry(repo, "models", meta.model_profile_id)
         if (
@@ -125,6 +133,55 @@ def _history(
     ):
         raise ValueError("Historical spec or model_profile_digest mismatch")
     return run, meta, spec, sealed
+
+
+def _verified_finish(repo: Repository, run: RunRecord, after_revision: int) -> Repository:
+    """A search seal alone says nothing about the outcome of later post-tests."""
+    run_id = run.run_id
+    revision = repo._storage.find_commit(repo.task_id, f"finish:{run_id}")
+    if revision is None or not after_revision < revision <= repo.revision:
+        raise ValueError("Missing historical evidence finish")
+    finished = Repository(repo._storage, repo.task_id, revision)
+    if (
+        run.status != "SUCCEEDED" or run.result_ref != run_id
+        or run_id not in repo.root["results"] or finished.root["active"] is not None
+    ):
+        raise ValueError("Unconfirmed evidence result")
+    # Content-addressed references bind the entire successful run and its exact result.
+    _unchanged(repo, finished, "runs", run_id)
+    _unchanged(repo, finished, "results", run_id)
+    # An arbitrary later commit named finish:<id> cannot revive a failed worker.
+    before = Repository(repo._storage, repo.task_id, revision - 1)
+    previous = _entry(before, "runs", run_id)
+    if (
+        not isinstance(previous, RunRecord)
+        or before.root["active"] != run_id or previous.status != "RUNNING"
+        or previous.run_id != run_id or previous.request_key != run.request_key
+        or previous.mode != run.mode or previous.program_id != run.program_id
+        or previous.dataset_version != run.dataset_version
+        or previous.revision != run.revision or run_id in before.root["results"]
+    ):
+        raise ValueError("Invalid evidence finish transition")
+    return finished
+
+
+def _verify_search_profiles(repo: Repository, sealed: Repository, run_id: str, meta: Any) -> None:
+    original = _entry(sealed, "run_metadata", run_id)
+    for profile_id, digest, original_id, original_digest in (
+        (meta.model_profile_id, meta.model_profile_digest,
+         original.model_profile_id, original.model_profile_digest),
+        (meta.reflection_profile_id, meta.reflection_profile_digest,
+         original.reflection_profile_id, original.reflection_profile_digest),
+    ):
+        if not profile_id or (profile_id, digest) != (original_id, original_digest):
+            raise ValueError("Search model role differs from its sealed binding")
+        profile = _entry(repo, "models", profile_id)
+        _unchanged(repo, sealed, "models", profile_id)
+        if (
+            not isinstance(profile, ModelProfile) or profile.profile_id != profile_id
+            or profile.model_fingerprint != digest
+        ):
+            raise ValueError("Invalid sealed model snapshot")
 
 
 def _score_rows(
@@ -290,6 +347,8 @@ def report_evidence(
         )
     ):
         raise ValueError("Evidence report run, candidate, prediction_source, split or version mismatch")
+    if run.mode == "replay" and report.search_run_id is not None:
+        _verify_replay_candidate(repo, run, report.search_run_id, report.candidate_id)
     key = f"{run_id}:{report.candidate_id}"
     rows = _entry(repo, "records", key)
     if report.records is not None and report.records != rows:
@@ -310,7 +369,6 @@ def report_evidence(
     if report.custom_metrics != metrics or set(report.targets) != set(stats.targets):
         raise ValueError("Evidence metric or target mismatch")
     _unchanged(repo, sealed, "run_metadata", run_id)
-    _unchanged(repo, sealed, "results", run_id)
     return EvidenceSource(
         report=report, records=checked, source_ref=key, family_id=meta.family_id,
         seen_sample_ids=meta.seen_sample_ids, program_id=meta.program_id,
@@ -319,7 +377,7 @@ def report_evidence(
 
 
 def _sealed_search(
-    repo: Repository, run_id: str, version: str, require_success: bool
+    repo: Repository, run_id: str, version: str, require_success: bool, *, capture: bool = True
 ) -> tuple[SearchResult, Any, Repository]:
     run, meta, _, sealed = _history(repo, run_id, version, search=True)
     if meta.split != ("test" if run.mode == "run" else "validation"):
@@ -336,10 +394,10 @@ def _sealed_search(
         search = getattr(run.partial, "search", None)
     if not isinstance(search, SearchResult) or search.run_id != run_id:
         raise ObjectNotFoundError(repo.task_id, run_id, "Sealed search unavailable")
-    if search.validation_dataset_version is None:
+    if capture and search.validation_dataset_version is None:
         raise ObjectNotFoundError(repo.task_id, run_id, "Search validation predictions unavailable")
     if (
-        search.validation_dataset_version != version or search.validation_records is not None
+        search.validation_dataset_version not in (version, None) or search.validation_records is not None
         or search.baseline_id != "0" or not search.candidates or search.baseline.candidate_id != "0"
     ):
         raise ValueError("Sealed search validation identity mismatch")
@@ -351,6 +409,38 @@ def _candidate(search: SearchResult, cid: str) -> SearchCandidate:
     if len(matches) != 1:
         raise ValueError("Missing or ambiguous search candidate")
     return matches[0]
+
+
+def _verify_replay_candidate(
+    repo: Repository, run: RunRecord, source_id: str, cid: str,
+) -> None:
+    # A previously external reference must not become local if that ID is later registered.
+    original = Repository(repo._storage, repo.task_id, run.revision)
+    if source_id not in original.root["runs"]:
+        return
+    source = _entry(original, "runs", source_id)
+    search, meta, sealed = _sealed_search(
+        original, source_id, source.dataset_version, require_success=False, capture=False,
+    )
+    _candidate_bundle(original, sealed, _candidate(search, cid), source_id, meta)
+
+
+def _candidate_bundle(
+    repo: Repository, sealed: Repository, candidate: SearchCandidate, run_id: str, meta: Any,
+) -> Program:
+    cid = candidate.candidate_id
+    key = f"{run_id}:{cid}"
+    prog_id = f"prog:{key}"
+    prog, spec, profile = load_program_bundle(repo, prog_id, original=sealed)
+    if (
+        candidate.program_id != prog_id or spec.spec_id != f"spec:{key}"
+        or spec.search_run_id != run_id or spec.candidate_id != cid
+        or profile.profile_id != meta.model_profile_id
+        or prog.model_profile_digest != meta.model_profile_digest
+        or cid == "0" and prog.spec_digest != meta.spec_digest
+    ):
+        raise ValueError("Search candidate program_id, spec or model binding mismatch")
+    return prog
 
 
 def search_evidence(
@@ -370,17 +460,7 @@ def search_evidence(
             searches[run_id] = _sealed_search(repo, run_id, version, require_success)
         search, meta, sealed = searches[run_id]
         candidate = _candidate(search, cid)
-        key = f"{run_id}:{cid}"
-        prog_id = f"prog:{key}"
-        prog, spec, profile = load_program_bundle(repo, prog_id, original=sealed)
-        if (
-            candidate.program_id != prog_id or spec.spec_id != f"spec:{key}"
-            or spec.search_run_id != run_id or spec.candidate_id != cid
-            or profile.profile_id != meta.model_profile_id
-            or prog.model_profile_digest != meta.model_profile_digest
-            or cid == "0" and prog.spec_digest != meta.spec_digest
-        ):
-            raise ValueError("Search candidate program_id, spec or model binding mismatch")
+        prog = _candidate_bundle(repo, sealed, candidate, run_id, meta)
         rows = load_validation(repo, search, cid)
         digest = records_digest(rows)
         original_meta = _entry(sealed, "run_metadata", run_id)
@@ -389,7 +469,7 @@ def search_evidence(
             or original_meta.validation_records_digests.get(cid) != digest
         ):
             raise ValueError("Sealed search records_digest mismatch")
-        records = _verify_candidate(candidate, rows, dataset, evaluator, profile.profile_id)
+        records = _verify_candidate(candidate, rows, dataset, evaluator, prog.model_profile_id)
         sources.append(
             SearchEvidence(
                 run_id,
@@ -397,7 +477,7 @@ def search_evidence(
                 version,
                 records,
                 ref,
-                program_id=prog_id,
+                program_id=prog.program_id,
                 model_profile_digest=prog.model_profile_digest,
             )
         )
