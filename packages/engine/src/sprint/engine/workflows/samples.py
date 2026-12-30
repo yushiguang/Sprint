@@ -15,6 +15,7 @@ from .._managed import (
     _require_nonblank,
     _update_contrast_library_for_next_train,
 )
+from .._runtime import ExecutionContext
 from ..data import validate_dataset
 from ..diagnostics import DiagnosticReport, EvidenceSource, diagnose_dataset
 from ..evidence import SearchEvidence
@@ -32,6 +33,7 @@ from ..storage import (
 )
 from ..tasks import Task
 from . import validation
+from ._publication import publish, stage
 
 
 def diagnose(
@@ -43,6 +45,7 @@ def diagnose(
     expected_revision: int | None = None,
     ref: str | None = None,
     commit_id: str | None = None,
+    context: ExecutionContext | None = None,
 ) -> DiagnosticReport:
     """Run offline diagnostics over persisted development reports and publish sample sets."""
     _require_nonblank("task_id", task_id)
@@ -90,8 +93,8 @@ def diagnose(
     published_sample_set = dataclasses.replace(raw_diag.sample_sets, ref=pub_ref)
     published_diag = dataclasses.replace(raw_diag, sample_sets=published_sample_set)
 
-    ss_obj_ref = repo.put(published_sample_set)
-    diag_obj_ref = repo.put(published_diag)
+    ss_obj_ref = stage(context, repo, published_sample_set)
+    diag_obj_ref = stage(context, repo, published_diag)
 
     existing_ss = repo.root["samples"].get(pub_ref)
     existing_diag = repo.root["diagnostics"].get(pub_ref)
@@ -112,7 +115,7 @@ def diagnose(
         if commit_id is not None
         else f"diagnose:{pub_ref}:{locked_revision}"
     )
-    repo.commit(locked_revision, commit_id=effective_commit_id)
+    publish(context, repo, locked_revision, effective_commit_id)
     return published_diag
 
 
@@ -125,6 +128,7 @@ def apply_reviews(
     expected_revision: int | None = None,
     new_version: str | None = None,
     commit_id: str | None = None,
+    context: ExecutionContext | None = None,
 ) -> Task:
     """Apply human review decisions, isolate pending rows/groups, and commit a new snapshot."""
     _require_nonblank("task_id", task_id)
@@ -217,14 +221,14 @@ def apply_reviews(
         current_dataset_version=candidate_version,
         contrast_library=next_library,
     )
-    repo.root["datasets"][candidate_version] = repo.put(next_dataset)
-    repo.root["definition"] = repo.put(updated_def)
+    repo.root["datasets"][candidate_version] = stage(context, repo, next_dataset)
+    repo.root["definition"] = stage(context, repo, updated_def)
     effective_commit_id = (
         _require_nonblank("commit_id", commit_id)
         if commit_id is not None
         else f"apply-reviews:{candidate_version}:{locked_revision}"
     )
-    repo.commit(locked_revision, commit_id=effective_commit_id)
+    publish(context, repo, locked_revision, effective_commit_id)
     return repo.view()._bind_engine(engine)
 
 
@@ -238,6 +242,7 @@ def add_samples(
     new_version: str | None = None,
     label_versions: Mapping[str, str] | None = None,
     commit_id: str | None = None,
+    context: ExecutionContext | None = None,
 ) -> Task:
     """Append new development samples, validate isolation & label versions, and commit a new snapshot."""
     _require_nonblank("task_id", task_id)
@@ -338,12 +343,12 @@ def add_samples(
     updated_def = dataclasses.replace(
         task_def, current_dataset_version=candidate_version
     )
-    repo.root["datasets"][candidate_version] = repo.put(next_dataset)
-    repo.root["definition"] = repo.put(updated_def)
+    repo.root["datasets"][candidate_version] = stage(context, repo, next_dataset)
+    repo.root["definition"] = stage(context, repo, updated_def)
     effective_commit_id = (
         _require_nonblank("commit_id", commit_id)
         if commit_id is not None
         else f"add-samples:{candidate_version}:{locked_revision}"
     )
-    repo.commit(locked_revision, commit_id=effective_commit_id)
+    publish(context, repo, locked_revision, effective_commit_id)
     return repo.view()._bind_engine(engine)

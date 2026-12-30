@@ -23,6 +23,7 @@ from .._managed import (
     _validate_candidate_ref,
 )
 from .._persistence import Repository
+from .._runtime import ExecutionContext
 from ..data import validate_evaluation_dataset
 from ..metrics import EvaluationComparison, EvaluationReport, compare_reports
 from ..results import (
@@ -38,6 +39,7 @@ from ..storage import (
     TaskNotFoundError,
 )
 from ..tasks import RunRecord
+from ._publication import publish, stage
 
 
 def evaluate_program(
@@ -585,6 +587,7 @@ def compare_results(
     expected_revision: int | None = None,
     comparison_ref: str | None = None,
     commit_id: str | None = None,
+    context: ExecutionContext | None = None,
 ) -> ComparisonSummary:
     """Align and compare persisted evaluation reports across runs and commit a summary."""
     _require_nonblank("task_id", task_id)
@@ -687,7 +690,7 @@ def compare_results(
     )
 
     comparisons_sec = repo.root.setdefault("comparisons", {})
-    obj_ref = repo.put(summary)
+    obj_ref = stage(context, repo, summary)
     if summary_ref in comparisons_sec and comparisons_sec[summary_ref] != obj_ref:
         raise CommitConflictError(
             task_id,
@@ -700,5 +703,5 @@ def compare_results(
         if commit_id is not None
         else f"compare:{summary_ref}:{locked_revision}"
     )
-    repo.commit(locked_revision, commit_id=effective_commit_id)
+    publish(context, repo, locked_revision, effective_commit_id)
     return summary

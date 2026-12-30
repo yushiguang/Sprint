@@ -50,8 +50,8 @@ class OfflineCase:
         assert self.task.refresh().revision == self.plan.revision + 1
 
 
-@pytest.fixture(params=["compare", "diagnose", "apply_reviews", "add_samples"])
-def offline(request: pytest.FixtureRequest) -> OfflineCase:
+@pytest.fixture
+def local_task() -> tuple[_FaultyStorage, Task]:
     storage = _FaultyStorage(MemoryTaskStorage())
     engine = SprintEngine(storage=storage)
     classification, definition = _make_standard_task(with_rich_policy=False)
@@ -61,6 +61,12 @@ def offline(request: pytest.FixtureRequest) -> OfflineCase:
         definition=definition,
         model_profile=ModelProfile(profile_id="local", endpoint_id="stub", model="stub"),
     )
+    return storage, task
+
+
+@pytest.fixture(params=["compare", "diagnose", "apply_reviews", "add_samples"])
+def offline(request: pytest.FixtureRequest, local_task: tuple[_FaultyStorage, Task]) -> OfflineCase:
+    storage, task = local_task
     if request.param == "add_samples":
         plan = task.datasets.add_samples(
             [_row("tr-4", "A new review.", "A", trust="TRUSTED")], commit_id=COMMIT_ID
@@ -142,6 +148,8 @@ def test_cancel_during_staging_never_publishes(offline: OfflineCase) -> None:
     with pytest.raises(ExecutionCancelled) as caught:
         future.result()
     assert caught.value.run_id == control.run_id
+    with pytest.raises(ValueError, match="already bound"):
+        offline.plan.execute(control=control)
 
 
 def test_cancel_inside_cas_is_too_late(offline: OfflineCase) -> None:
@@ -171,6 +179,27 @@ def test_bound_control_cannot_be_reused_even_for_same_commit(offline: OfflineCas
     offline.assert_published_once()
 
 
+def test_staging_failure_closes_control_without_wrapping_error(offline: OfflineCase) -> None:
+    control = ExecutionControl()
+    error = OSError("staging failed")
+    offline.storage.on_put_object = Mock(side_effect=error)
+    with pytest.raises(OSError) as caught:
+        offline.plan.execute(control=control)
+    assert caught.value is error
+    offline.assert_unpublished()
+    assert not control.request_cancel()
+
+
+def test_noop_review_closes_control_without_commit(local_task: tuple[_FaultyStorage, Task]) -> None:
+    storage, task = local_task
+    storage.commit_attempts.clear()
+    control = ExecutionControl()
+    plan = task.datasets.apply_reviews([])
+    assert plan.execute(control=control).revision == task.revision
+    assert not storage.commit_attempts
+    assert not control.request_cancel()
+
+
 def test_lost_ack_preserves_commit_unconfirmed_and_blocks_cancel(offline: OfflineCase) -> None:
     control = ExecutionControl()
 
@@ -183,6 +212,7 @@ def test_lost_ack_preserves_commit_unconfirmed_and_blocks_cancel(offline: Offlin
         offline.plan.execute(control=control)
     assert caught.value.task_id == offline.task.task_id
     assert caught.value.commit_id == COMMIT_ID
+    assert caught.value.run_id == control.run_id
     offline.storage.fail_find_commit = False
     offline.assert_published_once()
     assert not control.request_cancel()

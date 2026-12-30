@@ -29,7 +29,7 @@ from ._managed import (
     _validate_candidate_ref,
 )
 from ._persistence import Repository, empty_root, paginate_items
-from ._runtime import ExecutionCancelled, ExecutionContext, ExecutionControl, PartialResult
+from ._runtime import ExecutionContext, ExecutionControl
 from .assets import SpecDefinition, bind_program
 from .data import validate_dataset, validate_evaluation_dataset
 from .diagnostics import diagnose_dataset
@@ -71,6 +71,7 @@ from .storage import (
 )
 from .tasks import Page, Task
 from .workflows import validation
+from .workflows._publication import offline_execution
 from .workflows.baseline_reuse import resolve_baseline_validation
 from .workflows.evaluation import compare_results as _compare_results
 from .workflows.evaluation import evaluate_program as _evaluate_program
@@ -89,15 +90,6 @@ __all__ = [
     "SprintEngine",
     "TaskRegistry",
 ]
-
-
-def _check_control_not_cancelled(control: ExecutionControl | None) -> None:
-    if control is not None and getattr(control, "cancelled", False):
-        raise ExecutionCancelled(
-            run_id=control.run_id,
-            phase="PREFLIGHT",
-            partial=PartialResult(runtime_statistics=RuntimeStatistics(0, 0)),
-        )
 
 
 def _reject_reserved_task_id(task_id: str) -> str:
@@ -1039,16 +1031,17 @@ class SprintEngine(ManagedTasks):
         pinned_rev = task.revision
 
         def _exec(control: ExecutionControl | None) -> Any:
-            _check_control_not_cancelled(control)
-            return _compare_results(
-                self,
-                task.task_id,
-                report_refs=refs_tuple,
-                baseline_ref=baseline_ref,
-                expected_revision=pinned_rev,
-                comparison_ref=comparison_ref,
-                commit_id=commit_id,
-            )
+            with offline_execution(control) as context:
+                return _compare_results(
+                    self,
+                    task.task_id,
+                    report_refs=refs_tuple,
+                    baseline_ref=baseline_ref,
+                    expected_revision=pinned_rev,
+                    comparison_ref=comparison_ref,
+                    commit_id=commit_id,
+                    context=context,
+                )
 
         return ComparisonPlan(
             ok=ok,
@@ -1117,16 +1110,17 @@ class SprintEngine(ManagedTasks):
         pinned_rev = task.revision
 
         def _exec(control: ExecutionControl | None) -> Any:
-            _check_control_not_cancelled(control)
-            return _diagnose(
-                self,
-                task.task_id,
-                plan=plan,
-                dataset_version=dataset_version,
-                expected_revision=pinned_rev,
-                ref=ref,
-                commit_id=commit_id,
-            )
+            with offline_execution(control) as context:
+                return _diagnose(
+                    self,
+                    task.task_id,
+                    plan=plan,
+                    dataset_version=dataset_version,
+                    expected_revision=pinned_rev,
+                    ref=ref,
+                    commit_id=commit_id,
+                    context=context,
+                )
 
         return DiagnosticPlan(
             ok=ok,
@@ -1205,16 +1199,17 @@ class SprintEngine(ManagedTasks):
         pinned_rev = task.revision
 
         def _exec(control: ExecutionControl | None) -> Task:
-            _check_control_not_cancelled(control)
-            return _apply_reviews(
-                self,
-                task.task_id,
-                sample_set_ref=sample_set_ref,
-                decisions=decision_tuple,
-                expected_revision=pinned_rev,
-                new_version=new_version,
-                commit_id=commit_id,
-            )
+            with offline_execution(control) as context:
+                return _apply_reviews(
+                    self,
+                    task.task_id,
+                    sample_set_ref=sample_set_ref,
+                    decisions=decision_tuple,
+                    expected_revision=pinned_rev,
+                    new_version=new_version,
+                    commit_id=commit_id,
+                    context=context,
+                )
 
         return DatasetMutationPlan(
             ok=ok,
@@ -1275,17 +1270,18 @@ class SprintEngine(ManagedTasks):
         pinned_rev = task.revision
 
         def _exec(control: ExecutionControl | None) -> Task:
-            _check_control_not_cancelled(control)
-            return _add_samples(
-                self,
-                task.task_id,
-                examples=examples_tuple,
-                split=split,
-                expected_revision=pinned_rev,
-                new_version=new_version,
-                label_versions=label_versions,
-                commit_id=commit_id,
-            )
+            with offline_execution(control) as context:
+                return _add_samples(
+                    self,
+                    task.task_id,
+                    examples=examples_tuple,
+                    split=split,
+                    expected_revision=pinned_rev,
+                    new_version=new_version,
+                    label_versions=label_versions,
+                    commit_id=commit_id,
+                    context=context,
+                )
 
         return DatasetMutationPlan(
             ok=ok,
