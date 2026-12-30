@@ -767,3 +767,28 @@ def test_predict_isolates_shared_dspy_trace_and_global_history() -> None:
     assert len(GLOBAL_HISTORY) == history_before
     assert lm.history == []
     assert program.history == []
+
+
+def test_active_candidate_rebinds_and_restores_sample_context_on_failure() -> None:
+    ctx = ExecutionContext(task_lm=DummyLM([{"label": "A"}] * 3))
+    program = dspy.Predict("review, synopsis -> label")
+    ctx.enter_phase("EVALUATING")
+    first = ctx.task_lm
+    for candidate in ("0", "1"):
+        ctx.set_active_evaluation(candidate)
+        ctx.predict(program, _row("same-id", "input", "A"))
+        assert ctx.task_lm is not first
+        first = ctx.task_lm
+    assert [(a.candidate_id, a.sample_id) for a in ctx.statistics().attempts] == [
+        ("0", "same-id"), ("1", "same-id"),
+    ]
+
+    def fail(**kwargs: Any) -> None:
+        raise RuntimeError("failed in worker")
+
+    with pytest.raises(RuntimeError, match="failed in worker"):
+        ctx.predict(fail, _row("failed-id", "input", "A"))
+    with dspy.context(lm=ctx.task_lm, adapter=dspy.JSONAdapter(), disable_history=True, trace=[]):
+        program(review="outside", synopsis="")
+    assert ctx.statistics().attempts[-1].sample_id is None
+    ctx.finish()

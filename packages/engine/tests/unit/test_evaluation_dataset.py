@@ -931,6 +931,18 @@ def test_verify_reused_validation_records_rejections() -> None:
         verify_reused_validation_records(leaked_ds, (target,), exact_policy, good)
 
 
+@pytest.mark.parametrize("text", ['{"label":"1"', '[{"label":"1"}]', '{"label":"1"} trailing'])
+def test_malformed_completion_never_repairs_a_valid_label(text: str) -> None:
+    target = ClassificationTarget("kind", ("1", "invalid"))
+    program = ClassificationProgramBuilder.build(ClassificationProgramSpec(
+        instructions="Classify text.", inputs=(InputSpec("review"),), target=target,
+    ))
+    adapter = ClassificationJSONAdapter.for_program(program, (target,))
+    parsed = adapter.parse(program.signature, text)
+    assert parsed["output_status"] == PredictionStatus.FORMAT_ERROR.value
+    assert parsed["label"] is None
+
+
 def test_dataset_evaluator_executes_via_model_gateway_and_profile() -> None:
     import json
 
