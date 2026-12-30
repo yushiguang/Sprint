@@ -13,7 +13,7 @@ from dspy.clients.base_lm import BaseLM
 
 _MODEL_FIELDS = ("temperature", "top_p", "max_tokens", "reasoning_effort", "seed")
 _EXTRA_OPTIONS = frozenset({"frequency_penalty", "presence_penalty", "stop"})
-_REASONING_EFFORTS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_REASONING_EFFORTS = frozenset({"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
 
 
 def _require_nonblank_str(name: str, value: Any) -> str:
@@ -31,10 +31,10 @@ def _validate_predictor_options(config: Mapping[str, Any]) -> None:
 def _model_setting(name: str, value: Any, minimum: int, maximum: int) -> float:
     if type(value) not in (int, float) or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be a finite number in [{minimum}, {maximum}]")
-    return float(value) if value else 0.0  # -0.0 and 0 have identical sampling behavior.
+    return float(value)
 
 
-def _normalize_extra_options(options: Mapping[str, Any]) -> Mapping[str, Any]:
+def _freeze_extra_options(options: Mapping[str, Any]) -> Mapping[str, Any]:
     if not isinstance(options, Mapping):
         raise TypeError("extra_options must be a mapping")
     frozen: dict[str, Any] = {}
@@ -50,9 +50,10 @@ def _normalize_extra_options(options: Mapping[str, Any]) -> Mapping[str, Any]:
                 for item in stops
             ):
                 raise ValueError("stop must contain non-empty, non-URL strings")
-            frozen[name] = tuple(stops)
+            frozen[name] = value if type(value) is str else tuple(stops)
         else:
-            frozen[name] = _model_setting(name, value, -2, 2)
+            _model_setting(name, value, -2, 2)
+            frozen[name] = value
     return MappingProxyType(frozen)
 
 
@@ -90,9 +91,7 @@ class ModelProfile:
 
         if self.reasoning_effort is not None:
             _require_nonblank_str("reasoning_effort", self.reasoning_effort)
-            if self.reasoning_effort == "none":
-                object.__setattr__(self, "reasoning_effort", "off")
-            elif self.reasoning_effort not in _REASONING_EFFORTS:
+            if self.reasoning_effort not in _REASONING_EFFORTS:
                 raise ValueError("Unsupported reasoning_effort")
 
         if self.seed is not None and type(self.seed) is not int:
@@ -103,23 +102,45 @@ class ModelProfile:
             if self.adapter_strategy != "json":
                 raise ValueError("Only the json adapter_strategy is supported")
 
-        object.__setattr__(self, "extra_options", _normalize_extra_options(self.extra_options))
+        object.__setattr__(self, "extra_options", _freeze_extra_options(self.extra_options))
 
     def _generation_options(self) -> dict[str, Any]:
-        return {k: getattr(self, k) for k in _MODEL_FIELDS if getattr(self, k) is not None} | dict(
-            self.extra_options
-        )
+        """Normalize behavior without losing the exact declaration stored in v2."""
+        options = {k: getattr(self, k) for k in _MODEL_FIELDS if getattr(self, k) is not None}
+        if self.reasoning_effort == "none":
+            options["reasoning_effort"] = "off"
+        for name in ("temperature", "top_p"):
+            if options.get(name) == 0:
+                options[name] = 0.0  # -0.0 has identical sampling behavior.
+        for name, value in self.extra_options.items():
+            if name == "stop":
+                options[name] = (value,) if type(value) is str else value
+            else:
+                options[name] = float(value) or 0.0
+        return options
 
     @property
     def model_fingerprint(self) -> str:
         """Deterministic SHA-256 digest of behavioral model fields (excludes profile_id)."""
+        return self._fingerprint(declared=False)
+
+    def _matches_program_digest(self, digest: str) -> bool:
+        # Original v2 Programs hashed the exact declaration, including numeric spelling
+        # and scalar stop. Never infer alternative declarations or reuse this for evidence.
+        return digest == self.model_fingerprint or digest == self._fingerprint(declared=True)
+
+    def _fingerprint(self, *, declared: bool) -> str:
+        if declared:
+            options = {k: getattr(self, k) for k in _MODEL_FIELDS} | dict(self.extra_options)
+        else:
+            options = self._generation_options()
         payload = {
             "endpoint_id": self.endpoint_id,
             "model": self.model,
-            **{k: getattr(self, k) for k in _MODEL_FIELDS},
+            **{k: options.get(k) for k in _MODEL_FIELDS},
             # Explicit json and the v2 default denote the same controlled adapter.
-            "adapter_strategy": None,
-            "extra_options": dict(self.extra_options),
+            "adapter_strategy": self.adapter_strategy if declared else None,
+            "extra_options": {k: options[k] for k in self.extra_options},
         }
         canonical = json.dumps(
             payload,

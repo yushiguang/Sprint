@@ -51,7 +51,7 @@ def load_program_bundle(
     if (
         not isinstance(profile, ModelProfile)
         or profile.profile_id != prog.model_profile_id
-        or profile.model_fingerprint != prog.model_profile_digest
+        or not profile._matches_program_digest(prog.model_profile_digest)
     ):
         raise StorageCorruptionError(
             f"Program {program_id!r} model_profile_id or model_profile_digest mismatch"
@@ -115,12 +115,13 @@ def _history(
 
     if not run.program_id:
         raise ValueError("Missing historical program_id")
-    program, spec, _ = load_program_bundle(repo, run.program_id, original=original)
+    program, spec, profile = load_program_bundle(repo, run.program_id, original=original)
     if (
         program.spec_id != meta.spec_id
         or (search or meta.spec_digest is not None) and program.spec_digest != meta.spec_digest
         or program.model_profile_id != meta.model_profile_id
-        or program.model_profile_digest != meta.model_profile_digest
+        # A legacy Program may run again, but only current behavior can prove a run.
+        or profile.model_fingerprint != meta.model_profile_digest
     ):
         raise ValueError("Historical spec or model_profile_digest mismatch")
     return run, meta, spec, sealed
