@@ -192,7 +192,9 @@ modules:
       - packages/engine/tests/workflows/test_baseline_reuse.py
       - packages/engine/tests/workflows/test_classification_parity.py
       - packages/engine/tests/workflows/test_execution_bindings.py
+      - packages/engine/tests/workflows/test_gepa_budget_interruption.py
       - packages/engine/tests/workflows/test_managed.py
       - packages/engine/tests/workflows/test_offline_cancellation.py
       - packages/engine/tests/workflows/test_persisted.py
       - packages/engine/tests/workflows/test_plan_preparation.py
+      - packages/engine/tests/workflows/test_v2_program_bindings.py

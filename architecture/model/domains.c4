@@ -386,7 +386,7 @@ model {
     engine = domain '引擎入口与工作流编排' {
       #workflow #shipped
       description 'sprint.engine 顶层公共门面与 SprintEngine 编排器（含 ModelRegistry / TaskRegistry）、两阶段同步 Plan -> execute()、Scope I 基线验证复用解析、Schema v2 幂等持久化执行及封存验证预测存储。'
-      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L157-L198 'modules.yaml: engine'
+      link https://github.com/yushiguang/Sprint/blob/master/architecture/registry/modules.yaml#L157-L200 'modules.yaml: engine'
       metadata {
         module_id 'engine'
         layer 'workflow'

@@ -259,7 +259,7 @@
         }
       },
       "source_path": "packages/engine/src/sprint/engine/plans.py",
-      "summary": "Estimated call budget breakdown surfaced on OptimizationPlan."
+      "summary": "Task sample evaluations, excluding retries and reflection."
     },
     "ClassificationSpec": {
       "bases": [],
@@ -2813,6 +2813,10 @@
           "annotation": "Mapping[str, str]",
           "default": null
         },
+        "response_model": {
+          "annotation": "str | None",
+          "default": "None"
+        },
         "response_status": {
           "annotation": "int | None",
           "default": null
@@ -2987,10 +2991,16 @@
               "default": "None",
               "kind": "positional or keyword",
               "name": "error_code"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "response_model"
             }
           ],
           "returns": "None",
-          "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, endpoint_id: str, model: str, request_id: str, attempt_id: str, attempt_no: int, method: str, url: str, request_headers: Mapping[str, str], request_body: str, response_status: int | None, response_headers: Mapping[str, str], response_body: str | None, usage: Usage, elapsed_seconds: float, outcome: AttemptOutcome, provider_request_id: str | None = None, model_profile_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None) -> None",
+          "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, endpoint_id: str, model: str, request_id: str, attempt_id: str, attempt_no: int, method: str, url: str, request_headers: Mapping[str, str], request_body: str, response_status: int | None, response_headers: Mapping[str, str], response_body: str | None, usage: Usage, elapsed_seconds: float, outcome: AttemptOutcome, provider_request_id: str | None = None, model_profile_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None, response_model: str | None = None) -> None",
           "summary": ""
         }
       },
@@ -9752,6 +9762,10 @@
               "annotation": "str",
               "default": null
             },
+            "response_model": {
+              "annotation": "str | None",
+              "default": "None"
+            },
             "role": {
               "annotation": "ModelRole",
               "default": null
@@ -9882,10 +9896,16 @@
                   "default": "None",
                   "kind": "positional or keyword",
                   "name": "model_profile_id"
+                },
+                {
+                  "annotation": "str | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "response_model"
                 }
               ],
               "returns": "None",
-              "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, model: str, request_id: str, attempt_id: str, attempt_no: int, outcome: AttemptOutcome, usage: Usage, elapsed_seconds: float, provider_request_id: str | None = None, call_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None, http_status: int | None = None, model_profile_id: str | None = None) -> None",
+              "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, model: str, request_id: str, attempt_id: str, attempt_no: int, outcome: AttemptOutcome, usage: Usage, elapsed_seconds: float, provider_request_id: str | None = None, call_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None, http_status: int | None = None, model_profile_id: str | None = None, response_model: str | None = None) -> None",
               "summary": ""
             }
           },
@@ -10279,6 +10299,10 @@
               "annotation": "Mapping[str, str]",
               "default": null
             },
+            "response_model": {
+              "annotation": "str | None",
+              "default": "None"
+            },
             "response_status": {
               "annotation": "int | None",
               "default": null
@@ -10453,10 +10477,16 @@
                   "default": "None",
                   "kind": "positional or keyword",
                   "name": "error_code"
+                },
+                {
+                  "annotation": "str | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "response_model"
                 }
               ],
               "returns": "None",
-              "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, endpoint_id: str, model: str, request_id: str, attempt_id: str, attempt_no: int, method: str, url: str, request_headers: Mapping[str, str], request_body: str, response_status: int | None, response_headers: Mapping[str, str], response_body: str | None, usage: Usage, elapsed_seconds: float, outcome: AttemptOutcome, provider_request_id: str | None = None, model_profile_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None) -> None",
+              "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, endpoint_id: str, model: str, request_id: str, attempt_id: str, attempt_no: int, method: str, url: str, request_headers: Mapping[str, str], request_body: str, response_status: int | None, response_headers: Mapping[str, str], response_body: str | None, usage: Usage, elapsed_seconds: float, outcome: AttemptOutcome, provider_request_id: str | None = None, model_profile_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None, response_model: str | None = None) -> None",
               "summary": ""
             }
           },
@@ -12876,7 +12906,7 @@
             }
           },
           "source_path": "packages/engine/src/sprint/engine/plans.py",
-          "summary": "Estimated call budget breakdown surfaced on OptimizationPlan."
+          "summary": "Task sample evaluations, excluding retries and reflection."
         },
         "ComparisonPlan": {
           "bases": [],

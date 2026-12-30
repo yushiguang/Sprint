@@ -71,6 +71,7 @@ invariants:
       - tests/unit/test_storage_codec.py::test_wire_admission_requires_canonical_identity_and_kind
       - tests/unit/test_storage_codec.py::test_wire_admission_keeps_metering_and_search_values
       - tests/unit/test_storage_codec.py::test_unlisted_wire_id_rejected_before_module_import
+      - tests/workflows/test_v2_program_bindings.py::test_original_v2_program_preserves_declaration_and_uses_current_behavior[declaration0-06a5d4cb6440b626dca21acc9407b22928b2486bace7426cfc42fbf86d6c42f1-effective0]
     static_checks:
       - harness:wire-types-v1
 
@@ -102,6 +103,10 @@ invariants:
       - tests/workflows/test_baseline_reuse.py::test_collision_rejected_before_reservation[specs]
       - tests/workflows/test_baseline_reuse.py::test_collision_rejected_before_reservation[validation_records]
       - tests/workflows/test_plan_preparation.py::test_invalid_preparation_never_writes[overwrite-reviewed-version]
+      - tests/workflows/test_plan_preparation.py::test_plans_keep_the_task_storage_even_when_revision_and_keys_match[optimize-after-plan]
+      - tests/workflows/test_plan_preparation.py::test_plans_keep_the_task_storage_even_when_revision_and_keys_match[append-after-plan]
+      - tests/workflows/test_plan_preparation.py::test_creation_checks_catalog_binding_before_first_put[True-task]
+      - tests/workflows/test_plan_preparation.py::test_creation_checks_catalog_binding_before_first_put[True-program]
       - tests/workflows/test_offline_cancellation.py::test_lost_ack_preserves_commit_unconfirmed_and_blocks_cancel[compare]
 
   - id: INV-005
@@ -135,6 +140,9 @@ invariants:
       - tests/workflows/test_offline_cancellation.py::test_cancel_inside_cas_is_too_late[apply_reviews]
       - tests/workflows/test_offline_cancellation.py::test_bound_control_cannot_be_reused_even_for_same_commit[add_samples]
       - tests/contracts/test_search_capture.py::test_cancel_or_host_error_wins_over_insufficient_validation_budget[None]
+      - tests/workflows/test_gepa_budget_interruption.py::test_cancelled_batch_only_reports_completed_scores[True-True]
+      - tests/workflows/test_gepa_budget_interruption.py::test_cancelled_batch_only_reports_completed_scores[False-False]
+      - tests/workflows/test_execution_bindings.py::test_rejected_search_key_closes_control_without_publishing_failure[search]
 
   - id: INV-006
     title: 搜索追踪与反思诊断信息严格隔离
@@ -218,6 +226,8 @@ invariants:
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[objectives]
       - tests/workflows/test_classification_parity.py::test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay
       - tests/workflows/test_plan_preparation.py::test_replay_freezes_prediction_and_signal_for_result_and_key[after-reserve]
+      - tests/workflows/test_v2_program_bindings.py::test_new_evidence_from_original_program_requires_current_fingerprint
+      - tests/workflows/test_execution_bindings.py::test_explicit_replay_profile_cannot_invent_a_local_candidate[search]
 
   - id: INV-009
     title: 诊断证据摘要校验与人工裁决成员归属约束
@@ -244,6 +254,8 @@ invariants:
       - tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[search:run:0-search:run:0]
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[equal_score_swap]
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[ambiguous]
+      - tests/workflows/test_baseline_reuse.py::test_search_requires_original_finish_and_both_sealed_roles[swapped_roles]
+      - tests/workflows/test_baseline_reuse.py::test_diagnostic_rechecks_replay_local_candidate_at_original_revision[missing]
       - tests/workflows/test_plan_preparation.py::test_invalid_preparation_never_writes[held-out-review]
       - tests/workflows/test_plan_preparation.py::test_valid_review_preserves_the_original_snapshot
 
@@ -253,7 +265,7 @@ invariants:
     statement: >-
       导出的程序资产必须在全新的 Python 子进程中无闭包依赖地恢复出一致的候选状态，
       在调用自定义工厂前先校验标准规范和可信工厂参数绑定，并支持仅凭 task_id 重开完整
-      任务生命周期。
+      任务生命周期。旧 v2 Program 可按原始模型声明核对绑定，新增证据必须匹配当前行为指纹。
     rationale: >-
       搜索候选与持久化任务需在独立 worker 和服务进程间传递；静默状态不一致会使离线
       评价证据失效。
@@ -271,6 +283,9 @@ invariants:
       - tests/workflows/test_execution_bindings.py::test_replay_default_follows_the_actual_candidate_program_without_a_gateway
       - tests/workflows/test_execution_bindings.py::test_replay_persists_an_inline_model_and_distinguishes_equal_behavior_ids
       - tests/workflows/test_execution_bindings.py::test_auto_decision_and_roles_survive_reopening_and_redelivery[True]
+      - tests/workflows/test_execution_bindings.py::test_role_snapshots_resolve_in_a_fresh_process_without_catalog_or_gateway
+      - tests/workflows/test_v2_program_bindings.py::test_original_v2_digest_does_not_authorize_a_different_declaration[options0]
+      - tests/workflows/test_v2_program_bindings.py::test_new_evidence_from_original_program_requires_current_fingerprint
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[original_spec]
 
   - id: INV-011
@@ -329,6 +344,9 @@ invariants:
       - tests/workflows/test_execution_bindings.py::test_replay_persists_an_inline_model_and_distinguishes_equal_behavior_ids
       - tests/workflows/test_execution_bindings.py::test_auto_decision_and_roles_survive_reopening_and_redelivery[False]
       - tests/workflows/test_execution_bindings.py::test_reflection_validated_independently_before_reserve[same-endpoint]
+      - tests/workflows/test_execution_bindings.py::test_report_redelivery_uses_finish_snapshot[records-evaluate]
+      - tests/workflows/test_execution_bindings.py::test_search_redelivery_hydrates_only_from_finish_snapshot[run]
+      - tests/workflows/test_execution_bindings.py::test_redelivery_requires_a_matching_finish_commit[missing]
       - tests/workflows/test_plan_preparation.py::test_replay_freezes_prediction_and_signal_for_result_and_key[after-planning]
       - tests/workflows/test_classification_parity.py::test_concurrent_candidate_reports_and_both_trace_sinks_match_worker_attempts
       - tests/unit/test_runtime_gateway.py::test_pre_send_credential_failure_records_no_http_attempt_or_exchange
@@ -368,7 +386,11 @@ invariants:
       - tests/contracts/test_search_capture.py::test_merge_budget_stops_before_probe_or_full_validation[9-8-2]
       - tests/workflows/test_baseline_reuse.py::test_seal_publishes_candidate_digests_and_independent_sources
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[missing_digest]
+      - tests/workflows/test_baseline_reuse.py::test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success[forged-success]
       - tests/workflows/test_execution_bindings.py::test_selected_auto_source_cannot_fall_back_when_unreadable_once
+      - tests/workflows/test_execution_bindings.py::test_selected_digest_is_checked_before_reserve_and_on_retry
+      - tests/workflows/test_gepa_budget_interruption.py::test_denied_validation_wins_over_same_iteration_stop[True-True]
+      - tests/workflows/test_v2_program_bindings.py::test_new_evidence_from_original_program_requires_current_fingerprint
       - tests/workflows/test_plan_preparation.py::test_budget_separates_seed_exploration_and_all_post_tests[run-fresh]
 
   - id: INV-014
@@ -429,3 +451,4 @@ invariants:
       - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[InterceptedExchange]
       - tests/unit/test_model_gateway.py::test_trace_allows_only_routing_and_known_metadata
       - tests/workflows/test_baseline_reuse.py::test_failure_keeps_exception_chain_out_of_persistence
+      - tests/workflows/test_v2_program_bindings.py::test_original_v2_digest_does_not_authorize_a_different_declaration[options3]
