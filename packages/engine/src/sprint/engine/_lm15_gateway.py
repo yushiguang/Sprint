@@ -25,6 +25,7 @@ from dspy.lm15 import (
     ErrorCode,
     OpenAIChatLM,
     OpenAILM,
+    ProviderError,
     Reasoning,
     Request,
     Response,
@@ -238,6 +239,10 @@ class InterceptedExchange:
     provider_request_id: str | None
 
 
+class _SendCancelled(Exception):
+    """Cancellation accepted during request preparation, before an HTTP attempt."""
+
+
 class InterceptingTransport:
     """Thread-safe ``SyncTransport`` wrapper handling Azure routing, timeouts, and capture."""
 
@@ -257,12 +262,13 @@ class InterceptingTransport:
         self._timeout = timeout
         self._local = threading.local()
 
-    def reset_last(self) -> None:
+    def reset_last(self, cancelled: Callable[[], bool] | None = None) -> None:
         self._local.last = None
+        self._local.cancelled = cancelled
 
     def take_last(self) -> InterceptedExchange | None:
         last = getattr(self._local, "last", None)
-        self._local.last = None
+        self.reset_last()
         return last
 
     def stream(self, request: _WireRequest) -> AbstractContextManager[_WireResponse]:
@@ -301,6 +307,10 @@ class InterceptingTransport:
             provider_request_id=None,
         )
 
+        # Credential callbacks run after the retry loop's initial cancellation check.
+        cancelled = getattr(self._local, "cancelled", None)
+        if cancelled is not None and cancelled():
+            raise _SendCancelled
         self._local.last = outgoing
         with self._inner.stream(wire_request) as resp:
             raw_body = resp.read()
@@ -403,17 +413,40 @@ def _is_unknown_outcome_error(exc: Exception) -> bool:
     return isinstance(exc, (LM15TimeoutError, TransportError, TimeoutError))
 
 
-def _failed_usage(exc: Exception, body: str | None) -> Usage:
-    """HTTP errors can carry usage discarded by the provider's error projection."""
-    reported = getattr(exc, "usage", None)
-    fallback = reported if isinstance(reported, Usage) else Usage()
-    if not body or fallback != Usage():
-        return fallback
+def _response_alias(payload: Mapping[str, Any]) -> str | None:
+    # lm15 fills Response.model from the request when the actual body omits it.
+    alias = payload.get("model")
+    if type(alias) is str and "//" not in alias and _RESPONSE_MODEL.fullmatch(alias):
+        return alias
+    return None
+
+
+def _responses_completed(payload: Mapping[str, Any]) -> bool:
+    if payload.get("error") is not None or payload.get("incomplete_details") is not None:
+        return False
+    if "status" in payload:
+        return payload["status"] == "completed"
+    # Some synchronous proxies omit status but still return the generated output.
+    return bool(payload.get("output") or payload.get("output_text"))
+
+
+def _error_payload(body: str | None) -> dict[str, Any]:
+    if not body:
+        return {}
     try:
         payload = json.loads(body)
     except (ValueError, RecursionError):
-        return fallback
-    if not isinstance(payload, dict):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _failed_usage(exc: Exception, payload: Mapping[str, Any]) -> Usage:
+    """HTTP errors can carry usage discarded by the provider's error projection."""
+    reported = getattr(exc, "usage", None)
+    if not isinstance(reported, Usage) or reported == Usage():
+        reported = getattr(getattr(exc, "partial", None), "usage", None)
+    fallback = reported if isinstance(reported, Usage) else Usage()
+    if fallback != Usage():
         return fallback
     usage = payload.get("usage")
     if not isinstance(usage, dict) and isinstance(payload.get("error"), dict):
@@ -497,11 +530,21 @@ def execute_with_retry(
             raise cancel_exc_factory(request_id)
 
         attempt_no += 1
-        transport.reset_last()
+        transport.reset_last(cancelled)
         started = time.monotonic()
 
         try:
             response = provider_lm.complete(request)
+            payload = response.provider_data or {}
+            if isinstance(provider_lm, OpenAILM) and not _responses_completed(payload):
+                raise ProviderError(
+                    "Responses operation did not complete",
+                    request_id=extract_provider_request_id(None, response.id),
+                )
+        except _SendCancelled as exc:
+            transport.reset_last()
+            on_cancel(request_id)
+            raise cancel_exc_factory(request_id) from exc
         except Exception as exc:
             captured = transport.take_last()
             if captured is None:
@@ -509,9 +552,11 @@ def execute_with_retry(
                 on_failure(exc)
                 raise
             raw_code = getattr(exc, "code", None)
+            payload = _error_payload(captured.response_body)
             publish(
                 captured,
-                usage=_failed_usage(exc, captured.response_body),
+                usage=_failed_usage(exc, payload),
+                response_model=_response_alias(payload),
                 outcome="unknown" if _is_unknown_outcome_error(exc) else "error",
                 provider_id=getattr(exc, "request_id", None),
                 error_code=raw_code if type(raw_code) is str and raw_code in get_args(ErrorCode)
@@ -538,15 +583,11 @@ def execute_with_retry(
 
         captured = transport.take_last()
         if captured is not None:
-            # A returned alias is untrusted metadata, not a second response body.
-            alias = response.model
-            if type(alias) is not str or "//" in alias or not _RESPONSE_MODEL.fullmatch(alias):
-                alias = None
             publish(
                 captured,
                 usage=response.usage,
                 outcome="ok",
                 provider_id=response.id,
-                response_model=alias,
+                response_model=_response_alias(payload),
             )
         return response

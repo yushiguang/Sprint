@@ -888,6 +888,7 @@ def test_failed_responses_usage_and_scoped_exchange(trace):
     class Transport:
         def stream(self, request):
             body = {
+                "model": "returned-alias",
                 "error": {
                     "message": "SECRET_RESPONSE_MARKER",
                     "type": "invalid_request_error",
@@ -917,10 +918,12 @@ def test_failed_responses_usage_and_scoped_exchange(trace):
     assert stats.task_requests == 1
     attempt, = stats.attempts
     assert (attempt.candidate_id, attempt.sample_id, attempt.http_status) == ("c", "s", 400)
+    assert (attempt.model, attempt.response_model) == ("model", "returned-alias")
     assert attempt.usage == Usage(input_tokens=6, output_tokens=2, reasoning_tokens=1)
     assert "SECRET_" not in repr(stats)
     if trace:
         exchange, = exchanges
+        assert exchange.response_model == attempt.response_model
         assert (exchange.candidate_id, exchange.sample_id, exchange.usage) == ("c", "s", attempt.usage)
         assert "SECRET_HEADER" not in repr(exchange)
         assert "SECRET_RESPONSE_MARKER" in exchange.response_body

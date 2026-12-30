@@ -161,6 +161,9 @@ class EndpointConfig:
         parsed = urllib.parse.urlsplit(self.base_url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("base_url must be a valid http:// or https:// URL")
+        # lm15 appends its resource path to the base before we rewrite Azure routes.
+        if "?" in self.base_url or "#" in self.base_url:
+            raise ValueError("base_url cannot contain a query or fragment; use api_version")
         object.__setattr__(self, "base_url", self.base_url.strip().rstrip("/"))
 
         if (
@@ -678,9 +681,25 @@ class ModelGateway:
             return False
         return True
 
-    def _resolve_binding(self, profile: ModelProfile) -> tuple[EndpointConfig, dict[str, Any]]:
+    def _for_run(self, *profiles: ModelProfile) -> ModelGateway:
+        """Pin one route per endpoint while validating each role's generation options."""
+        endpoints: dict[str, EndpointConfig] = {}
+        for profile in profiles:
+            if not isinstance(profile, ModelProfile):
+                raise TypeError("Expected a ModelProfile")
+            endpoint, _ = self._resolve_binding(profile, endpoints.get(profile.endpoint_id))
+            endpoints[profile.endpoint_id] = endpoint
+        return ModelGateway(
+            GatewayConfig(endpoints=endpoints, transport=self._config.transport),
+            trace_sink=self._trace_sink,
+        )
+
+    def _resolve_binding(
+        self, profile: ModelProfile, endpoint: EndpointConfig | None = None,
+    ) -> tuple[EndpointConfig, dict[str, Any]]:
         try:
-            endpoint = self.resolve_endpoint(profile.endpoint_id)
+            if endpoint is None:
+                endpoint = self.resolve_endpoint(profile.endpoint_id)
         except KeyError as exc:
             raise ValueError(
                 f"endpoint_id {profile.endpoint_id!r} for profile {profile.profile_id!r} "
