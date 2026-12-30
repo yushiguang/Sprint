@@ -10,10 +10,9 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, Literal, cast
+from typing import Any
 
 import dspy
-import gepa.api
 from dspy.teleprompt.gepa.gepa import DspyGEPAResult
 from dspy.teleprompt.gepa.gepa_flex_utils import enumerate_flex_submodules
 from dspy.teleprompt.gepa.gepa_utils import DspyAdapter, LoggerAdapter
@@ -23,6 +22,7 @@ from .._contracts import ClassificationTarget, ClassificationTask, GEPAConfig
 from ..feedback import ClassificationFeedback, FeedbackContext, FeedbackProvider
 from ..program import ClassificationJSONAdapter
 from ..results import PredictionRecord, RuntimeStatistics, SearchCandidate, SearchResult
+from .budget import SearchBudget, run_gepa
 from .callbacks import (
     ExecutionErrorTracker,
     GEPACallbackAdapter,
@@ -186,21 +186,19 @@ def _checked_program(program: dspy.Module) -> list[tuple[str, Any]]:
     return predictors
 
 
-def validate_gepa_task(
+def validate_gepa_preflight(
     task: ClassificationTask,
-    context: Any,
     stop_condition: SearchStopCondition | None = None,
     *,
-    precomputed_seed_validation: Sequence[PredictionRecord] | None = None,
+    reuse_seed: bool = False,
 ) -> tuple[
     GEPAConfig,
     ReflectionConfig,
     list[tuple[str, Any]],
     tuple[str, ...],
     tuple[str, ...],
-    dspy.Adapter,
 ]:
-    """Validate task, GEPA configuration, program, and runtime context prior to any LM call."""
+    """Validate the program and search configuration without binding a runtime or LM."""
     if not isinstance(task.optimizer, GEPAConfig):
         raise TypeError(
             f"task.optimizer must be a GEPAConfig, got {type(task.optimizer).__name__}"
@@ -223,7 +221,7 @@ def validate_gepa_task(
     # Budget and minibatch validation.
     if not _is_strict_int(config.max_metric_calls) or config.max_metric_calls <= 0:
         raise ValueError("optimizer.max_metric_calls must be a positive integer")
-    if precomputed_seed_validation is None and config.max_metric_calls <= len(validation):
+    if not reuse_seed and config.max_metric_calls <= len(validation):
         raise ValueError(
             f"optimizer.max_metric_calls ({config.max_metric_calls}) must be greater than "
             f"validation set size ({len(validation)}) to run at least one search iteration"
@@ -291,6 +289,26 @@ def validate_gepa_task(
     if task.evaluation.feedback is not None and not callable(task.evaluation.feedback):
         raise TypeError("task.evaluation.feedback must be callable or None")
 
+    return config, reflection_config, predictors, train_sample_ids, val_sample_ids
+
+
+def validate_gepa_task(
+    task: ClassificationTask,
+    context: Any,
+    stop_condition: SearchStopCondition | None = None,
+    *,
+    precomputed_seed_validation: Sequence[PredictionRecord] | None = None,
+) -> tuple[
+    GEPAConfig,
+    ReflectionConfig,
+    list[tuple[str, Any]],
+    tuple[str, ...],
+    tuple[str, ...],
+    dspy.Adapter,
+]:
+    validated = validate_gepa_preflight(
+        task, stop_condition, reuse_seed=precomputed_seed_validation is not None
+    )
     # Context & runtime validation.
     if getattr(context, "task_lm", None) is None:
         raise ValueError("context.task_lm must be provided for GEPA search")
@@ -315,7 +333,7 @@ def validate_gepa_task(
             f"context.task_adapter must be a dspy.Adapter or None, got {type(task_adapter).__name__}"
         )
 
-    return config, reflection_config, predictors, train_sample_ids, val_sample_ids, task_adapter
+    return *validated, task_adapter
 
 
 class GEPAMetricAdapter:
@@ -330,6 +348,7 @@ class GEPAMetricAdapter:
         contrast_library: Any = None,
         has_objectives: bool = False,
         capture: ValidationCapture | None = None,
+        profile_id: str | None = None,
     ) -> None:
         self.evaluator = evaluator
         self.targets = tuple(targets)
@@ -339,6 +358,15 @@ class GEPAMetricAdapter:
         self.contrast_library = contrast_library
         self.has_objectives = has_objectives
         self.capture = capture
+        self.profile_id = profile_id
+        self._lock = threading.Lock()
+        self._records: dict[tuple[int, int], PredictionRecord] | None = None
+
+    def on_evaluation_start(self, event: Mapping[str, Any]) -> None:
+        # Only the parent minibatch supplies feedback. Drop it before the
+        # child/probe is dispatched; never cache an entire validation set.
+        with self._lock:
+            self._records = {} if event["candidate_idx"] is not None else None
 
     def __call__(
         self,
@@ -348,7 +376,21 @@ class GEPAMetricAdapter:
         pred_name: str | None = None,
         pred_trace: list[Any] | None = None,
     ) -> dspy.Prediction:
-        record: PredictionRecord = self.evaluator.evaluate(gold, pred)
+        key = (id(gold), id(pred))
+        if pred_name is not None:
+            # One scored trajectory may provide feedback for multiple predictors.
+            with self._lock:
+                if self._records is None or key not in self._records:
+                    raise RuntimeError("Missing scored parent trajectory for GEPA feedback")
+                record = self._records[key]
+        else:
+            if self.profile_id is None:
+                record = self.evaluator.evaluate(gold, pred)
+            else:
+                record = self.evaluator.evaluate(gold, pred, profile_id=self.profile_id)
+            if self._records is not None:
+                with self._lock:
+                    self._records[key] = record
         score = float(record.score)
         if not math.isfinite(score) or not 0.0 <= score <= 1.0:
             raise ValueError(f"Sample score must be a finite float in [0, 1], got {score!r}")
@@ -550,24 +592,24 @@ def _prepare_precomputed_seed_batch(
     return tuple(ordered_records), eval_batch
 
 
-class _SeedReusingAdapter:
-    """One-shot wrapper around DspyAdapter reusing precomputed seed validation results."""
+class _SearchAdapter(DspyAdapter):
+    """Run-local DSPy adapter for fresh and verified seeds, and child admission."""
 
     def __init__(
         self,
-        inner: Any,
         *,
+        budget: SearchBudget,
         expected_batch: Sequence[dspy.Example],
         seed_candidate: Mapping[str, str],
-        seed_eval_batch: EvaluationBatch[Any, Any],
+        seed_eval_batch: EvaluationBatch[Any, Any] | None,
+        **kwargs: Any,
     ) -> None:
-        self._inner = inner
+        super().__init__(**kwargs)
+        self._budget = budget
         self._expected_batch = tuple(expected_batch)
         self._seed_candidate = dict(seed_candidate)
         self._seed_eval_batch = seed_eval_batch
-        self._armed = True
-        self._lock = threading.Lock()
-        self.reused_seed_calls = 0
+        self._seed_pending = True
 
     def evaluate(
         self,
@@ -576,55 +618,36 @@ class _SeedReusingAdapter:
         capture_traces: bool = False,
         num_threads: int | None = None,
     ) -> Any:
-        with self._lock:
-            armed = self._armed
-            if armed and (
+        if self._seed_pending:
+            if not (
                 capture_traces is False
                 and len(batch) == len(self._expected_batch)
                 and all(actual is expected for actual, expected in zip(batch, self._expected_batch))
                 and dict(candidate) == self._seed_candidate
             ):
-                self._armed = False
-                self.reused_seed_calls += 1
+                raise RuntimeError("Expected a complete GEPA seed validation before exploration")
+            self._seed_pending = False
+            if self._seed_eval_batch is not None:
                 return self._seed_eval_batch
-            if armed:
-                # Never leave the one-shot interceptor armed past the first evaluate call.
-                self._armed = False
-        return self._inner.evaluate(
+            if not self._budget.admit(len(batch), "SEED"):
+                raise RuntimeError("GEPA seed validation exceeds its preflight budget")
+        return super().evaluate(
             batch,
             candidate,
             capture_traces=capture_traces,
             num_threads=num_threads,
         )
 
-    def batch_evaluate(
-        self,
-        items: Sequence[tuple[Mapping[str, str], Sequence[dspy.Example]]],
-        *,
-        capture_traces: bool = True,
-    ) -> Any:
-        return self._inner.batch_evaluate(items, capture_traces=capture_traces)
-
-    def make_reflective_dataset(self, *args: Any, **kwargs: Any) -> Any:
-        return self._inner.make_reflective_dataset(*args, **kwargs)
-
     def propose_new_texts(self, *args: Any, **kwargs: Any) -> Any:
-        return self._inner.propose_new_texts(*args, **kwargs)
-
-    def build_program(self, candidate: dict[str, str]) -> Any:
-        return self._inner.build_program(candidate)
-
-    def get_adapter_state(self) -> Any:
-        return self._inner.get_adapter_state()
-
-    def set_adapter_state(self, state: Any) -> None:
-        self._inner.set_adapter_state(state)
-
-    def stripped_lm_call(self, *args: Any, **kwargs: Any) -> Any:
-        return self._inner.stripped_lm_call(*args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+        # GEPA reuses the exact parent minibatch for the child. Don't spend a
+        # reflection request if the child couldn't be scored.
+        size = self.reflection_minibatch_size
+        if not self._budget.admit(size, "REFLECTION", check_only=True):
+            return {}
+        updates = super().propose_new_texts(*args, **kwargs)
+        if updates and not self._budget.admit(size, "REFLECTION"):
+            return {}
+        return updates
 
 
 def extract_gepa_result(
@@ -636,7 +659,7 @@ def extract_gepa_result(
     stopper: GEPAStopAdapter,
     config: GEPAConfig,
     runtime_statistics: RuntimeStatistics,
-    metric_calls_offset: int = 0,
+    budget: SearchBudget,
 ) -> SearchResult:
     """Validate and convert DspyGEPAResult into a public SearchResult with full candidate evidence."""
     if details is None:
@@ -723,7 +746,7 @@ def extract_gepa_result(
 
         disc_calls = discovery[idx]
         adjusted_disc_calls = (
-            max(0, int(disc_calls) - metric_calls_offset) if disc_calls is not None else None
+            int(disc_calls) - (budget.offset if idx else 0) if disc_calls is not None else None
         )
         candidates.append(
             SearchCandidate(
@@ -741,11 +764,7 @@ def extract_gepa_result(
     if not _is_strict_int(best_idx) or not (0 <= best_idx < n):
         raise ValueError(f"Invalid best_idx {best_idx!r} for {n} candidates")
 
-    total_metric_calls = (
-        max(0, int(details.total_metric_calls) - metric_calls_offset)
-        if details.total_metric_calls is not None
-        else observer.metric_calls
-    )
+    total_metric_calls = budget.reconcile(details.total_metric_calls)
 
     if stopper.stop_reason is not None:
         stop_reason = stopper.stop_reason
@@ -757,9 +776,7 @@ def extract_gepa_result(
     raw_num_full_val_evals = details.num_full_val_evals
     if raw_num_full_val_evals is not None:
         val_eval_count = int(raw_num_full_val_evals)
-        num_full_val_evals: int | None = (
-            max(0, val_eval_count - 1) if metric_calls_offset > 0 else val_eval_count
-        )
+        num_full_val_evals: int | None = val_eval_count - int(bool(budget.offset))
     else:
         num_full_val_evals = None
 
@@ -876,13 +893,24 @@ def search(
     error_tracker = ExecutionErrorTracker()
     start_monotonic = time.monotonic()
 
-    # Freeze snapshots of trainset, valset, and student program before compile.
-    frozen_train = list(task.dataset.train)
-    frozen_val = list(task.dataset.validation)
+    monitor = ModuleExecutionMonitor(
+        error_tracker,
+        check_cancelled=check_fn if callable(check_fn) else None,
+        prediction_scope=getattr(context, "prediction_scope", None),
+    )
+    capture_enabled = getattr(context.runtime, "capture_search_predictions", False)
+    if capture_enabled and {id(ex) for ex in task.dataset.train}.intersection(
+        map(id, task.dataset.validation)
+    ):
+        raise ValueError("Validation capture requires distinct train and validation examples")
+    frozen_train = [monitor.scoped_example(row) for row in task.dataset.train]
+    frozen_val = [monitor.scoped_example(row) for row in task.dataset.validation]
 
     ordered_seed_records: tuple[PredictionRecord, ...] | None = None
     seed_eval_batch: EvaluationBatch[Any, Any] | None = None
-    seed_offset = 0
+    budget = SearchBudget(
+        config.max_metric_calls, len(frozen_val), reuse_seed=precomputed_seed_validation is not None
+    )
     if precomputed_seed_validation is not None:
         ordered_seed_records, seed_eval_batch = _prepare_precomputed_seed_batch(
             precomputed_seed_validation,
@@ -892,14 +920,11 @@ def search(
             evaluator=evaluator,
             has_objectives=bool(objectives),
         )
-        seed_offset = len(frozen_val)
 
     capture = None
-    if getattr(context.runtime, "capture_search_predictions", False):
+    if capture_enabled:
         if any(ex.get("sample_id") is None for ex in frozen_val):
             raise ValueError("Validation capture requires explicit validation sample_id values")
-        if {id(ex) for ex in frozen_train}.intersection(map(id, frozen_val)):
-            raise ValueError("Validation capture requires distinct train and validation examples")
         capture = ValidationCapture(
             frozen_val,
             val_sample_ids,
@@ -911,10 +936,6 @@ def search(
     predictor_signatures = {name: pred.signature for name, pred in student.named_predictors()}
     component_specs = build_component_specs(student, task.targets, reflection_config)
 
-    monitor = ModuleExecutionMonitor(
-        error_tracker,
-        check_cancelled=check_fn if callable(check_fn) else None,
-    )
     proposer = ClassificationInstructionProposer(
         component_specs,
         error_tracker=error_tracker,
@@ -929,6 +950,7 @@ def search(
         contrast_library=task.contrast_library,
         has_objectives=bool(objectives),
         capture=capture,
+        profile_id=getattr(getattr(context, "task_profile", None), "profile_id", None),
     )
     guarded_metric = guard_metric(
         raw_metric,
@@ -942,18 +964,17 @@ def search(
         val_sample_ids=val_sample_ids,
         error_tracker=error_tracker,
         predictor_signatures=predictor_signatures,
-        metric_calls_offset=seed_offset,
+        budget=budget,
     )
     stopper = GEPAStopAdapter(
         context=context,
         error_tracker=error_tracker,
         stop_condition=stop_condition,
         start_monotonic=start_monotonic,
-        metric_calls_offset=seed_offset,
+        budget=budget,
     )
 
-    gepa_callbacks = [capture, observer] if capture is not None else [observer]
-    effective_max_metric_calls = config.max_metric_calls + seed_offset
+    gepa_callbacks: list[Any] = [monitor, raw_metric, observer]
 
     if callable(check_fn):
         check_fn()
@@ -961,10 +982,29 @@ def search(
     extra_callbacks = list(getattr(context, "dspy_callbacks", None) or ())
     dspy_callbacks = [*extra_callbacks, monitor]
     if capture is not None:
+        gepa_callbacks.insert(0, capture)
         dspy_callbacks.append(capture)
 
-    details: Any
-    seed_adapter: _SeedReusingAdapter | None = None
+    def make_feedback_fn(pred_name: str, predictor: Any) -> Any:
+        def feedback_fn(
+            predictor_output: dict[str, Any],
+            predictor_inputs: dict[str, Any],
+            module_inputs: dspy.Example,
+            module_outputs: dspy.Prediction,
+            captured_trace: Any,
+        ) -> Any:
+            out = guarded_metric(
+                module_inputs, module_outputs, captured_trace, pred_name,
+                [(predictor, predictor_inputs, predictor_output)],
+            )
+            if out["feedback"] is None:
+                out["feedback"] = f"This trajectory got a score of {out['score']}."
+            return out
+
+        return feedback_fn
+
+    instruction_predictors = list(student.named_predictors())
+    seed_candidate = {name: pred.signature.instructions for name, pred in instruction_predictors}
     with dspy.context(
         lm=context.task_lm,
         adapter=task_adapter,
@@ -973,143 +1013,39 @@ def search(
         disable_history=True,
     ):
         try:
-            if seed_eval_batch is not None:
-                rng = random.Random(config.seed)
-                instruction_predictors = list(student.named_predictors())
-
-                def _make_feedback_fn(pred_name: str, predictor: Any) -> Any:
-                    def feedback_fn(
-                        predictor_output: dict[str, Any],
-                        predictor_inputs: dict[str, Any],
-                        module_inputs: dspy.Example,
-                        module_outputs: dspy.Prediction,
-                        captured_trace: Any,
-                    ) -> Any:
-                        trace_for_pred = [(predictor, predictor_inputs, predictor_output)]
-                        out = guarded_metric(
-                            module_inputs,
-                            module_outputs,
-                            captured_trace,
-                            pred_name,
-                            trace_for_pred,
-                        )
-                        if hasattr(out, "feedback"):
-                            if out["feedback"] is None:
-                                out["feedback"] = f"This trajectory got a score of {out['score']}."
-                            return out
-                        return {
-                            "score": out,
-                            "feedback": f"This trajectory got a score of {out}.",
-                        }
-
-                    return feedback_fn
-
-                feedback_map = {
-                    name: _make_feedback_fn(name, pred) for name, pred in instruction_predictors
-                }
-                dspy_adapter = DspyAdapter(
-                    student_module=student,
-                    metric_fn=guarded_metric,
-                    feedback_map=feedback_map,
-                    failure_score=0.0,
-                    num_threads=context.runtime.num_threads,
-                    add_format_failure_as_feedback=False,
-                    rng=rng,
-                    reflection_lm=context.reflection_lm,
-                    custom_instruction_proposer=proposer,
-                    warn_on_score_mismatch=True,
-                    reflection_minibatch_size=config.reflection_minibatch_size,
-                )
-                seed_candidate = {
-                    name: pred.signature.instructions for name, pred in instruction_predictors
-                }
-                seed_adapter = _SeedReusingAdapter(
-                    dspy_adapter,
-                    expected_batch=frozen_val,
-                    seed_candidate=seed_candidate,
-                    seed_eval_batch=seed_eval_batch,
-                )
-                gepa_result: Any = gepa.api.optimize(
-                    seed_candidate=seed_candidate,
-                    trainset=frozen_train,
-                    valset=frozen_val,
-                    adapter=cast(Any, seed_adapter),
-                    reflection_lm=(lambda x: dspy_adapter.stripped_lm_call(x)[0])
-                    if context.reflection_lm is not None
-                    else None,
-                    candidate_selection_strategy=cast(
-                        Literal["pareto", "current_best"], config.candidate_selection_strategy
-                    ),
-                    skip_perfect_score=True,
-                    reflection_minibatch_size=config.reflection_minibatch_size,
-                    module_selector=config.component_selector,
-                    perfect_score=1.0,
-                    use_merge=config.use_merge,
-                    max_merge_invocations=config.max_merge_invocations,
-                    max_metric_calls=effective_max_metric_calls,
-                    logger=LoggerAdapter(logger),
-                    run_dir=None,
-                    use_wandb=False,
-                    use_mlflow=False,
-                    track_best_outputs=False,
-                    display_progress_bar=False,
-                    raise_on_exception=True,
-                    seed=config.seed,
-                    frontier_type=cast(
-                        Literal["instance", "objective", "hybrid"], config.frontier_type
-                    ),
-                    acceptance_criterion="strict_improvement",
-                    val_evaluation_policy="full_eval",
-                    cache_evaluation=False,
-                    callbacks=cast(Any, gepa_callbacks),
-                    stop_callbacks=cast(Any, [stopper]),
-                )
-                details = DspyGEPAResult.from_gepa_result(gepa_result, dspy_adapter)
-            else:
-                optimizer = dspy.GEPA(
-                    metric=guarded_metric,
-                    failure_score=0.0,
-                    perfect_score=1.0,
-                    warn_on_score_mismatch=True,
-                    track_stats=True,
-                    track_best_outputs=False,
-                    max_metric_calls=config.max_metric_calls,
-                    reflection_lm=context.reflection_lm,
-                    instruction_proposer=proposer,
-                    reflection_minibatch_size=config.reflection_minibatch_size,
-                    skip_perfect_score=True,
-                    add_format_failure_as_feedback=False,
-                    candidate_selection_strategy=config.candidate_selection_strategy,
-                    component_selector=config.component_selector,
-                    use_merge=config.use_merge,
-                    max_merge_invocations=config.max_merge_invocations,
-                    num_threads=context.runtime.num_threads,
-                    seed=config.seed,
-                    gepa_kwargs={
-                        "frontier_type": config.frontier_type,
-                        "acceptance_criterion": "strict_improvement",
-                        "val_evaluation_policy": "full_eval",
-                        "cache_evaluation": False,
-                        "callbacks": gepa_callbacks,
-                        "stop_callbacks": [stopper],
-                    },
-                )
-                optimized = optimizer.compile(
-                    student=student,
-                    trainset=frozen_train,
-                    valset=frozen_val,
-                )
-                details = getattr(optimized, "detailed_results", None)
+            adapter = _SearchAdapter(
+                budget=budget,
+                expected_batch=frozen_val,
+                seed_candidate=seed_candidate,
+                seed_eval_batch=seed_eval_batch,
+                student_module=student,
+                metric_fn=guarded_metric,
+                feedback_map={
+                    name: make_feedback_fn(name, pred) for name, pred in instruction_predictors
+                },
+                num_threads=context.runtime.num_threads,
+                rng=random.Random(config.seed),
+                reflection_lm=context.reflection_lm,
+                custom_instruction_proposer=proposer,
+                reflection_minibatch_size=config.reflection_minibatch_size,
+            )
+            gepa_result = run_gepa(
+                config,
+                budget=budget,
+                seed_candidate=seed_candidate,
+                trainset=frozen_train,
+                valset=frozen_val,
+                adapter=adapter,
+                logger=LoggerAdapter(logger),
+                callbacks=gepa_callbacks,
+                stopper=stopper,
+            )
+            details = DspyGEPAResult.from_gepa_result(gepa_result, adapter)
         except Exception as exc:
             _check_search_exit(error_tracker, context, cause=exc)
             raise
 
     _check_search_exit(error_tracker, context)
-    if seed_adapter is not None and seed_adapter.reused_seed_calls != 1:
-        raise ValueError(
-            "Precomputed seed validation was not consumed exactly once by GEPA: "
-            f"reused_seed_calls={seed_adapter.reused_seed_calls}"
-        )
 
     usage_fn = getattr(context, "statistics", None)
     runtime_stats = usage_fn() if callable(usage_fn) else RuntimeStatistics()
@@ -1122,7 +1058,7 @@ def search(
         stopper=stopper,
         config=config,
         runtime_statistics=runtime_stats,
-        metric_calls_offset=seed_offset,
+        budget=budget,
     )
     if capture is not None:
         result = replace(
