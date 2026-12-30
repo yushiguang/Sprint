@@ -993,7 +993,7 @@ class DatasetEvaluator:
             if item.sample_id in by_id:
                 raise ValueError(f"duplicate prediction sample_id: {item.sample_id!r}")
             status = _coerce_status(item.status)
-            self.sample_evaluator._validate_normalized_prediction(item.prediction, status)
+            self.sample_evaluator._resolve_status_and_predictions(item.prediction, status)
             _validate_signals(item.signals, self.sample_evaluator._targets_by_name)
             by_id[item.sample_id] = item
 

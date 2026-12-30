@@ -40,7 +40,7 @@ from ..storage import (
     StorageCorruptionError,
 )
 from ..tasks import RunRecord
-from ._bindings import committed_result, request_snapshot, validate_profile_binding
+from ._bindings import committed_result, request_snapshot, runtime_args, validate_profile_binding
 from ._preparation import (
     snapshot,
     validate_program_options,
@@ -143,7 +143,6 @@ def evaluate_program(
     effective_ds_ver = dataset_version or task_def.current_dataset_version
     prog, spec, model_profile = engine._load_program_bundle(start, program_id)
     runtime = pinned_runtime or engine.runtime
-    runtime_args = {"runtime": runtime} if pinned_runtime is not None else {}
     request_key = _compute_request_key(
         {
             "op": "evaluate",
@@ -160,7 +159,7 @@ def evaluate_program(
         }
     )
     if previous is not None:
-        context = engine._context(control=control, mode="evaluate", **runtime_args)
+        context = engine._context(control=control, mode="evaluate", **runtime_args(pinned_runtime))
         engine._check_or_fail(context)
         return _redeliver(engine, repo, previous, request_key, context)
 
@@ -184,7 +183,7 @@ def evaluate_program(
         replay=False,
         mode="evaluate",
         task_profile=model_profile,
-        **runtime_args,
+        **runtime_args(pinned_runtime),
     )
     run_id = _require_nonblank("context.run_id", context.run_id)
     context.profile_id = model_profile.profile_id
@@ -198,8 +197,7 @@ def evaluate_program(
 
     input_specs = (
         task_def.spec_definition.spec.inputs
-        if task_def.spec_definition is not None
-        and task_def.spec_definition.spec is not None
+        if task_def.spec_definition is not None and task_def.spec_definition.spec is not None
         else None
     )
     validate_evaluation_dataset(
@@ -361,8 +359,9 @@ def replay_predictions(
     pred_tuple = snapshot(tuple(predictions))
 
     runtime = pinned_runtime or engine.runtime
-    runtime_args = {"runtime": runtime} if pinned_runtime is not None else {}
-    context = engine._context(control=control, replay=True, mode="evaluate", **runtime_args)
+    context = engine._context(
+        control=control, replay=True, mode="evaluate", **runtime_args(pinned_runtime)
+    )
     run_id = _require_nonblank("context.run_id", context.run_id)
     engine._check_or_fail(context)
 
@@ -377,7 +376,9 @@ def replay_predictions(
             engine, start, task_def, candidate_ref
         )
     else:
-        effective_profile = resolve_replay_profile(engine, start, task_def, candidate_ref, model_profile)
+        effective_profile = resolve_replay_profile(
+            engine, start, task_def, candidate_ref, model_profile
+        )
     request_key = _compute_request_key(
         {
             "op": "replay",
@@ -427,7 +428,9 @@ def replay_predictions(
         phase="EVALUATING",
     )
     if effective_profile.profile_id not in repo.root.get("models", {}):
-        repo.root.setdefault("models", {})[effective_profile.profile_id] = repo.put(effective_profile)
+        repo.root.setdefault("models", {})[effective_profile.profile_id] = repo.put(
+            effective_profile
+        )
     repo.root["runs"][run_id] = repo.put(initial_run)
     repo.root["active"] = run_id
     repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
@@ -558,7 +561,9 @@ def prepare_comparison(
             resolved_entries.append(_extract_report_from_run(repo, ref))
 
     if not resolved_entries:
-        raise ValueError("compare_results requires at least one candidate report distinct from baseline")
+        raise ValueError(
+            "compare_results requires at least one candidate report distinct from baseline"
+        )
 
     base_report, base_records, base_meta, _ = base_entry
     if base_report.dataset_version is None:
@@ -649,7 +654,10 @@ def compare_results(
         else f"compare:{summary.ref}:{locked_revision}"
     )
     validate_publication(
-        engine._require_storage(), repo, effective_commit_id, (("comparisons", summary.ref, summary),)
+        engine._require_storage(),
+        repo,
+        effective_commit_id,
+        (("comparisons", summary.ref, summary),),
     )
     repo.root.setdefault("comparisons", {})[summary.ref] = stage(context, repo, summary)
     publish(context, repo, locked_revision, effective_commit_id)

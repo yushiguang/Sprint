@@ -22,6 +22,7 @@ from ._contracts import (
     GEPAConfig,
     ModelProfile,
     Program,
+    RuntimeConfig,
 )
 from ._evaluation import SampleEvaluator
 from ._persistence import (
@@ -151,6 +152,11 @@ class _RunMetadata:
     seen_sample_ids: frozenset[str] = frozenset()
     spec_digest: str | None = None
     validation_records_digests: Mapping[str, str] = field(default_factory=dict)
+    reflection_profile_id: str | None = None
+    reflection_profile_digest: str | None = None
+    baseline_records_digest: str | None = None
+    baseline_source_kind: str | None = None
+    baseline_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -609,7 +615,19 @@ class ManagedTasks(ABC):
         mode: str = "evaluate",
         task_profile: ModelProfile | None = None,
         reflection_profile: ModelProfile | None = None,
+        runtime: RuntimeConfig | None = None,
     ) -> Any: ...
+
+    @staticmethod
+    def _validate_optimizer(
+        task: ClassificationTask,
+        stop_condition: Any = None,
+        *,
+        reuse_seed: bool = False,
+    ) -> None:
+        """Backend preflight hook. The concrete engine supplies GEPA-specific validation."""
+        if stop_condition is not None and not callable(stop_condition):
+            raise TypeError("stop_condition must be callable or None")
 
     @abstractmethod
     def _execute(

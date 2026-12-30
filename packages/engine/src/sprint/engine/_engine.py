@@ -893,8 +893,6 @@ class SprintEngine(ManagedTasks):
                     profile,
                 )
             )
-            if profile is None:
-                validate_profile_binding(repo, resolved_profile)
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
 
