@@ -56,6 +56,19 @@ from . import validation
 from .baseline_reuse import resolve_baseline_validation
 
 
+def _check_search_keys(repo: Repository, run_id: str) -> None:
+    """Reserve the candidate namespace, without confusing run IDs containing colons."""
+    for section, prefix in (
+        ("programs", f"prog:{run_id}"),
+        ("specs", f"spec:{run_id}"),
+        ("validation_records", run_id),
+        ("records", run_id),
+    ):
+        for key in repo.root.get(section, {}):
+            if key.rpartition(":")[0] == prefix or (section == "records" and key == run_id):
+                raise CommitConflictError(repo.task_id, key, f"{section} key already bound: {key}")
+
+
 def optimize(
     engine: ManagedTasks,
     task_id: str,
@@ -255,6 +268,9 @@ def optimize(
     run_id = _require_nonblank("context.run_id", context.run_id)
     context.profile_id = task_model_profile.profile_id
     engine._check_or_fail(context)
+    _check_search_keys(repo, run_id)
+    for section in ("results", "run_metadata"):
+        validation.require_unbound(repo, section, run_id)
     baseline_program = engine._restore_and_verify(baseline_spec, task_def)
 
     evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
@@ -311,6 +327,8 @@ def optimize(
         )
         sample_set_ref = f"ss:{run_id}"
         diagnostic_ref = sample_set_ref
+        for section in ("samples", "diagnostics"):
+            validation.require_unbound(repo, section, sample_set_ref)
         published_sample_set = dataclasses.replace(diag_report.sample_sets, ref=sample_set_ref)
         summary_sample_set = dataclasses.replace(published_sample_set, members=None)
         published_diag = dataclasses.replace(diag_report, sample_sets=published_sample_set)
@@ -354,19 +372,19 @@ def optimize(
         )
     repo.root["runs"][run_id] = repo.put(initial_run)
     repo.root["active"] = run_id
-    repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
-        _RunMetadata(
-            run_id=run_id,
-            family_id=DEFAULT_EVIDENCE_FAMILY_ID,
-            dataset_version=dataset_version,
-            split="test" if mode == "run" else "validation",
-            program_id=effective_program_id,
-            spec_id=prog.spec_id,
-            model_profile_id=task_model_profile.profile_id,
-            model_profile_digest=task_model_profile.model_fingerprint,
-            baseline_evaluation_ref=reuse.source_ref,
-        )
+    run_metadata = _RunMetadata(
+        run_id=run_id,
+        family_id=DEFAULT_EVIDENCE_FAMILY_ID,
+        dataset_version=dataset_version,
+        split="test" if mode == "run" else "validation",
+        program_id=effective_program_id,
+        spec_id=prog.spec_id,
+        spec_digest=prog.spec_digest,
+        model_profile_id=task_model_profile.profile_id,
+        model_profile_digest=task_model_profile.model_fingerprint,
+        baseline_evaluation_ref=reuse.source_ref,
     )
+    repo.root.setdefault("run_metadata", {})[run_id] = repo.put(run_metadata)
     reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
     cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
 
@@ -405,8 +423,15 @@ def optimize(
 
         def _seal_search(search_res: SearchResult) -> SearchResult:
             nonlocal cur_rev, sealed_search, last_phase
+            if search_res.run_id != run_id or search_res.baseline_id != "0":
+                raise ValueError("Search result does not match the reserved run or seed")
+            _check_search_keys(repo, run_id)
             if capture:
-                validation.stage_validation(repo, search_res, dataset, run_id)
+                digests = validation.stage_validation(repo, search_res, dataset, run_id)
+                context.check()
+                repo.root["run_metadata"][run_id] = repo.put(
+                    dataclasses.replace(run_metadata, validation_records_digests=digests)
+                )
             live_cands: list[SearchCandidate] = []
             stripped_cands: list[SearchCandidate] = []
             if task_model_profile.profile_id not in repo.root.get("models", {}):
@@ -421,6 +446,8 @@ def optimize(
                     )
                 spec_id = f"spec:{run_id}:{cand.candidate_id}"
                 pid = f"prog:{run_id}:{cand.candidate_id}"
+                validation.require_unbound(repo, "specs", spec_id)
+                validation.require_unbound(repo, "programs", pid)
                 exported_spec = export_spec(
                     cand.program,
                     spec_id=spec_id,
@@ -428,6 +455,8 @@ def optimize(
                     search_run_id=run_id,
                     candidate_id=cand.candidate_id,
                 )
+                if cand.candidate_id == "0" and exported_spec.spec_digest != prog.spec_digest:
+                    raise AssetError("Search seed does not match the original ClassificationSpec")
                 bound_prog = bind_program(pid, exported_spec, task_model_profile)
                 repo.root.setdefault("specs", {})[spec_id] = repo.put(exported_spec)
                 repo.root["programs"][pid] = repo.put(bound_prog)
@@ -486,9 +515,9 @@ def optimize(
             _validate_candidate_id(report.candidate_id)
             records_sec = repo.root.setdefault("records", {})
             if report.records is not None:
-                records_sec[f"{run_id}:{report.candidate_id}"] = repo.put(
-                    tuple(report.records)
-                )
+                key = f"{run_id}:{report.candidate_id}"
+                validation.require_unbound(repo, "records", key)
+                records_sec[key] = repo.put(tuple(report.records))
             stripped_report = dataclasses.replace(report, records=None)
             updated_reports = (*sealed_reports, stripped_report)
             partial_state = PartialRunState(
@@ -580,8 +609,15 @@ def optimize(
             persisted_reports: dict[str, EvaluationReport] = {}
             for cid, rep in result.evaluation.reports.items():
                 rec_key = f"{run_id}:{rep.candidate_id}"
-                if rep.records is not None and rec_key not in records_sec:
-                    records_sec[rec_key] = repo.put(tuple(rep.records))
+                if rep.records is not None:
+                    if rec_key in records_sec:
+                        if (
+                            not any(r.candidate_id == cid for r in sealed_reports)
+                            or repo.get(records_sec[rec_key]) != tuple(rep.records)
+                        ):
+                            raise CommitConflictError(task_id, rec_key)
+                    else:
+                        records_sec[rec_key] = repo.put(tuple(rep.records))
                 persisted_reports[cid] = dataclasses.replace(rep, records=None)
             persisted_search = dataclasses.replace(
                 sealed_search,
@@ -607,6 +643,7 @@ def optimize(
                 else None
             )
 
+        validation.require_unbound(repo, "results", run_id)
         repo.root["results"][run_id] = repo.put(persisted_result)
         final_run = RunRecord(
             run_id=run_id,

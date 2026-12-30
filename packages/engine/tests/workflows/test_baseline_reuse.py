@@ -17,18 +17,24 @@ from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
+    DiagnosticPolicy,
     EndpointConfig,
     EvaluationPolicy,
+    ExecutionControl,
+    ExecutionFailed,
     GatewayConfig,
     GEPAConfig,
     ModelProfile,
+    PredictionInput,
+    PredictionStatus,
     RuntimeConfig,
+    SampleSetPlan,
     SprintEngine,
 )
 from sprint.engine._contracts import Program
 from sprint.engine._persistence import Repository
-from sprint.engine.metrics import F1, Precision, Recall
-from sprint.engine.storage import MemoryTaskStorage, ObjectNotFoundError
+from sprint.engine.metrics import F1, Precision, Recall, records_digest
+from sprint.engine.storage import CommitConflictError, MemoryTaskStorage, ObjectNotFoundError
 from sprint.engine.workflows.baseline_reuse import resolve_baseline_validation
 
 
@@ -139,6 +145,190 @@ def _build_task(*, version: str = "v1", max_metric_calls: int = 3) -> Classifica
             seed=0,
         ),
     )
+
+
+def _fixture(**ids: str) -> tuple[MemoryTaskStorage, Any, _ScriptedTransport]:
+    storage = MemoryTaskStorage()
+    # Two equally wrong seed rows (B, C); only A contributes to recall, never precision.
+    gateway, transport = _make_gateway(["B", "C", "A", "C", "A", "B"] * 3, ["change"] * 3)
+    engine = SprintEngine(
+        storage=storage, gateway=gateway,
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    engine.models.register(ModelProfile("reflection", "refl-ep", "reflection-model"))
+    task = engine.tasks.create(
+        "proof", _build_task(max_metric_calls=6),
+        model_profile=ModelProfile("task", "task-ep", "task-model"), **ids,
+    )
+    return storage, task, transport
+
+
+def _capture(task: Any, run_id: str = "s") -> Any:
+    return task.optimize(reflection_profile="reflection", baseline_evaluation=None).execute(
+        control=ExecutionControl(run_id=run_id)
+    )
+
+
+def _diagnose(task: Any, *refs: str) -> Any:
+    return task.diagnose(SampleSetPlan(
+        split="validation", policy=DiagnosticPolicy("v1"),
+        source_refs=refs, reference=("s", "0"),
+    ))
+
+
+@pytest.mark.parametrize("section", ["programs", "specs", "validation_records", "records"])
+def test_collision_rejected_before_reservation(section: str) -> None:
+    ids = {"programs": {"program_id": "prog:future:1"}, "specs": {"spec_id": "spec:future:1"}}
+    storage, task, transport = _fixture(**ids.get(section, {}))
+    repo = Repository(storage, "proof")
+    if section not in ids:
+        repo.root.setdefault(section, {})["future:1"] = repo.put(())
+        repo.commit(repo.revision, commit_id="preexisting")
+        task = task.refresh()
+    original = dict(repo.root[section])
+    with pytest.raises(CommitConflictError):
+        _capture(task, "future")
+    after = Repository(storage, "proof")
+    assert after.revision == task.revision and not after.root["runs"]
+    assert after.root[section] == original
+    assert not transport.task_requests and not transport.reflection_requests
+
+
+@pytest.mark.parametrize("field", [
+    "report_digest", "metadata_digest", "run_id", "model_profile_id", "prediction_source",
+    "spec_id", "candidate_id", "status", "predicted", "call_ids", "rationale", "custom_metrics",
+])
+def test_independent_proof_fails_closed_and_retains_auto_warnings(field: str) -> None:
+    storage, task, transport = _fixture()
+    for name in ("older", "newer"):
+        task.refresh().evaluate("prog-seed", split="validation").execute(
+            control=ExecutionControl(run_id=name)
+        )
+    repo = Repository(storage, "proof")
+    report = repo.get(repo.root["results"]["newer"])
+    meta = repo.get(repo.root["run_metadata"]["newer"])
+    if field in {"model_profile_id", "spec_id", "metadata_digest"}:
+        key = "records_digest" if field == "metadata_digest" else field
+        meta = dataclasses.replace(meta, **{key: "foreign"})
+    elif field in {"status", "predicted", "call_ids", "rationale"}:
+        rows = repo.get(repo.root["records"]["newer:0"])
+        bad_value = {"status": "VALID", "predicted": [], "call_ids": "id", "rationale": 3}[field]
+        rows = (dataclasses.replace(rows[0], **{field: bad_value}), rows[1])
+        repo.root["records"]["newer:0"] = repo.put(rows)
+        report = dataclasses.replace(report, records_digest=records_digest(rows))
+        meta = dataclasses.replace(meta, records_digest=report.records_digest)
+    else:
+        key = "records_digest" if field == "report_digest" else field
+        value = {"prediction_source": "replay", "custom_metrics": {}}.get(field, "foreign")
+        report = dataclasses.replace(report, **{key: value})
+    repo.root["results"]["newer"] = repo.put(report)
+    repo.root["run_metadata"]["newer"] = repo.put(meta)
+    repo.commit(repo.revision, commit_id="damage")
+    task = task.refresh()
+    assert not task.optimize(baseline_evaluation="newer").ok
+    plan = task.optimize()
+    assert plan.ok and plan.baseline_reuse.source_ref == "older"
+    assert any("newer" in warning for warning in plan.warnings)
+    assert len(transport.task_requests) == 4
+
+
+@pytest.mark.parametrize("damage", [
+    "equal_score_swap", "mean", "objectives", "missing_digest", "different_run", "candidate",
+    "model", "spec_provenance", "original_spec", "ambiguous",
+])
+def test_search_proof_shared_with_diagnosis(damage: str) -> None:
+    storage, task, transport = _fixture()
+    _capture(task)
+    repo = Repository(storage, "proof")
+    result = repo.get(repo.root["results"]["s"])
+    meta = repo.get(repo.root["run_metadata"]["s"])
+    seed, child = result.candidates
+    if damage == "equal_score_swap":
+        a, b = repo.get(repo.root["validation_records"]["s:0"])
+        assert a.score == b.score and a.predicted != b.predicted
+        rows = (dataclasses.replace(a, predicted=b.predicted), dataclasses.replace(b, predicted=a.predicted))
+        repo.root["validation_records"]["s:0"] = repo.put(rows)
+    elif damage in {"mean", "objectives", "candidate"}:
+        attrs = {
+            "mean": {"validation_score": 1.0},
+            "objectives": {"objective_scores": {}},
+            "candidate": {"program_id": child.program_id},
+        }[damage]
+        updated = dataclasses.replace(result, candidates=(dataclasses.replace(seed, **attrs), child))
+        repo.root["results"]["s"] = repo.put(updated)
+    elif damage in {"missing_digest", "model", "different_run"}:
+        attrs = {
+            "missing_digest": {"validation_records_digests": {}},
+            "model": {"model_profile_digest": "other"},
+            "different_run": {"run_id": "other"},
+        }[damage]
+        repo.root["run_metadata"]["s"] = repo.put(dataclasses.replace(meta, **attrs))
+    elif damage == "ambiguous":
+        repo.root["runs"]["search:s:0"] = repo.root["runs"]["s"]
+    else:
+        key = "spec-seed" if damage == "original_spec" else "spec:s:0"
+        spec = repo.get(repo.root["specs"][key])
+        repo.root["specs"][key] = repo.put(dataclasses.replace(spec, search_run_id="other"))
+    repo.commit(repo.revision, commit_id="damage")
+    task = task.refresh()
+    assert not _diagnose(task, "search:s:0", "search:s:1").ok
+    assert not task.optimize(program_id=seed.program_id, baseline_evaluation="search:s:0").ok
+    plan = task.optimize(program_id=seed.program_id)
+    assert plan.ok and not plan.baseline_reuse.reused and plan.warnings
+    assert len(transport.task_requests) == 6
+
+
+def test_seal_publishes_candidate_digests_and_independent_sources() -> None:
+    storage, task, transport = _fixture()
+    first = _capture(task)
+    _capture(task.refresh(), "second")
+    revision = storage.find_commit("proof", "seal-search:s")
+    assert revision is not None
+    repo = Repository(storage, "proof", revision)
+    meta = repo.get(repo.root["run_metadata"]["s"])
+    assert meta.spec_digest == repo.get(repo.root["specs"]["spec-seed"]).spec_digest
+    assert meta.validation_records_digests == {
+        cid: records_digest(rows) for cid, rows in first.validation_records.items()
+    }
+    assert len(first.candidates[0].objective_scores) == 1
+    diagnostic = _diagnose(task.refresh(), "search:s:0", "search:s:1", "search:second:1").execute()
+    assert len(diagnostic.source_refs) == 3
+    assert all(item.supporting_family_count <= 1 for item in diagnostic.review_items)
+    assert len(transport.task_requests) == 12
+
+
+def test_real_test_and_replay_excluded_from_reuse() -> None:
+    _, task, transport = _fixture()
+    test = task.evaluate("prog-seed", split="test").execute()
+    replay = task.refresh().replay(
+        tuple(PredictionInput(sid, dspy.Prediction(label="A"), PredictionStatus.VALID)
+              for sid in ("val-1", "val-2")),
+        split="validation",
+    ).execute()
+    task = task.refresh()
+    assert not task.optimize(baseline_evaluation=test.run_id).ok
+    assert not task.optimize(baseline_evaluation=replay.run_id).ok
+    assert not task.optimize().baseline_reuse.reused
+    assert len(transport.task_requests) == 1
+
+
+def test_failure_keeps_exception_chain_out_of_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
+    storage, task, _ = _fixture()
+    marker = "synthetic-response-body"
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        exc = RuntimeError(marker)
+        exc.request_id = marker
+        raise exc
+
+    monkeypatch.setattr(SprintEngine, "_evaluate", fail)
+    with pytest.raises(ExecutionFailed) as caught:
+        task.evaluate("prog-seed", split="validation").execute(control=ExecutionControl(run_id="err"))
+    assert str(caught.value.__cause__) == marker
+    repo = Repository(storage, "proof")
+    run = repo.get(repo.root["runs"]["err"])
+    assert run.status == "FAILED" and run.error["code"]
+    assert marker.encode() not in storage.read_object("proof", repo.root["runs"]["err"])
 
 
 def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
