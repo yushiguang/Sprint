@@ -199,6 +199,7 @@ invariants:
       - tests/unit/test_model_gateway.py::test_profile_wire_contract_and_strict_schema[openai-responses-True]
       - tests/unit/test_model_gateway.py::test_profile_wire_contract_and_strict_schema[azure-openai-False]
       - tests/unit/test_model_gateway.py::test_predictor_cannot_override_profile_on_wire
+      - tests/workflows/test_plan_preparation.py::test_creation_rejects_predictor_override_before_first_put
 
   - id: INV-008
     title: 在线评价与离线历史回放计分完全一致
@@ -344,6 +345,8 @@ invariants:
       - tests/workflows/test_execution_bindings.py::test_replay_persists_an_inline_model_and_distinguishes_equal_behavior_ids
       - tests/workflows/test_execution_bindings.py::test_auto_decision_and_roles_survive_reopening_and_redelivery[False]
       - tests/workflows/test_execution_bindings.py::test_reflection_validated_independently_before_reserve[same-endpoint]
+      - tests/workflows/test_plan_preparation.py::test_dynamic_route_resolves_once_per_endpoint_before_reserve_and_never_on_retry[run]
+      - tests/workflows/test_plan_preparation.py::test_route_drift_is_rejected_before_reserve_even_when_both_routes_are_capable[change1-evaluate]
       - tests/workflows/test_execution_bindings.py::test_report_redelivery_uses_finish_snapshot[records-evaluate]
       - tests/workflows/test_execution_bindings.py::test_search_redelivery_hydrates_only_from_finish_snapshot[run]
       - tests/workflows/test_execution_bindings.py::test_redelivery_requires_a_matching_finish_commit[missing]
