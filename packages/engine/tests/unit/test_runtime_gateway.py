@@ -6,6 +6,7 @@ import json
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 import dspy
@@ -15,6 +16,7 @@ from dspy.lm15 import Message, RateLimitError, Request, Response, Usage
 from dspy.utils.exceptions import LMError
 
 from sprint.engine._contracts import ModelProfile
+from sprint.engine._persistence import Codec
 from sprint.engine._runtime import (
     ExecutionCancelled,
     ExecutionContext,
@@ -30,6 +32,7 @@ from sprint.engine.gateway import (
     ModelGateway,
     ModelRequestCancelled,
     TokenCount,
+    _model_call_scope,
     bind_lm,
     is_bindable_engine,
     summarize_attempts,
@@ -264,6 +267,12 @@ def test_attempt_ledger_dedup_and_conflict_detection() -> None:
     assert ledger.record(a1) is False  # Identical duplicate ignored
     assert ledger.accounting_complete is True
     assert len(ledger.snapshot()) == 1
+
+    combined = AttemptLedger()
+    combined.record(a1)
+    combined.record(replace(a1, run_id="r-2"))
+    assert combined.request_count("task") == 2
+    assert combined.summarize()[("SEARCHING", "task", "m1")].lm_call_count == 2
 
     conflicting = AttemptRecord(
         run_id="r-1",
@@ -543,7 +552,13 @@ def test_builtin_gateway_metering_sanitized_trace_and_cancel() -> None:
                     ("retry-after", "0"),
                     ("set-cookie", "session=dropme"),
                 ],
-                {"error": {"message": "rate limited", "type": "rate_limit_error"}},
+                {
+                    "error": {"message": "rate limited", "type": "rate_limit_error"},
+                    "usage": {
+                        "prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3,
+                        "prompt_tokens_details": {"cached_tokens": 2},
+                    },
+                },
             ),
             # Attempt 2: 200 OK with full usage and secret response header
             (
@@ -557,7 +572,7 @@ def test_builtin_gateway_metering_sanitized_trace_and_cancel() -> None:
                 {
                     "id": "chatcmpl-200",
                     "object": "chat.completion",
-                    "model": "gpt-4o-mini",
+                    "model": "gpt-4o-mini-version",
                     "choices": [
                         {
                             "index": 0,
@@ -667,6 +682,22 @@ def test_builtin_gateway_metering_sanitized_trace_and_cancel() -> None:
     assert a2.usage.output_tokens == 5
     assert a2.usage.cache_read_tokens == 10
     assert a2.usage.reasoning_tokens == 2
+    assert a1.usage == Usage(input_tokens=3, output_tokens=0, cache_read_tokens=2)
+    assert a1.request_id == a2.request_id and a1.attempt_id != a2.attempt_id
+    assert a1.model == a2.model == profile.model
+    assert a1.response_model is None and a2.response_model == "gpt-4o-mini-version"
+    assert exchanges[1].response_model == a2.response_model
+    assert exchanges[0].usage == a1.usage
+    assert {a1.sample_id, a2.sample_id, *(ex.sample_id for ex in exchanges)} == {"s1"}
+    codec = Codec()
+    assert codec.decode(codec.encode(a2)) == a2
+    legacy = codec.encode(a1)
+    del legacy["fields"]["response_model"]
+    assert codec.decode(legacy) == a1
+    summary = summarize_attempts(stats.attempts)
+    group, = summary.values()
+    assert (group.lm_call_count, group.attempt_count, group.retry_count) == (1, 2, 1)
+    assert group.tokens["input_tokens"] == TokenCount(28, 2)
     # Ledger never stores raw prompt text
     assert "SENSITIVE_PROMPT_TEXT" not in repr(stats.attempts)
 
@@ -820,3 +851,78 @@ def test_builtin_gateway_metering_sanitized_trace_and_cancel() -> None:
     )
     with pytest.raises(TypeError, match="ModelGateway"):
         _ = legacy_ctx.task_lm
+
+
+def test_pre_send_credential_failure_records_no_http_attempt_or_exchange():
+    sent = []
+    exchanges = []
+
+    def fail_credential():
+        raise ValueError("synthetic credential provider failure")
+
+    class Transport:
+        def stream(self, request):
+            sent.append(request)
+            raise AssertionError("unexpected send")
+
+    endpoint = EndpointConfig("openai-chat", "https://proxy.example/v1", api_key=fail_credential)
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoints={"ep": endpoint}, transport=Transport()),
+        task_profile=ModelProfile("p1", "ep", "model"),
+        trace_sink=exchanges.append,
+    )
+    with pytest.raises((ValueError, LMError), match="synthetic credential provider failure"):
+        ctx.predict(dspy.Predict("review -> label"), _row("s1", "review"))
+    assert sent == []
+    assert not ctx.statistics().attempts
+    assert ctx.statistics().task_requests == 0
+    assert exchanges == []
+    with pytest.raises(ExecutionFailed):
+        ctx.check()
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_failed_responses_usage_and_scoped_exchange(trace):
+    exchanges = []
+
+    class Transport:
+        def stream(self, request):
+            body = {
+                "error": {
+                    "message": "SECRET_RESPONSE_MARKER",
+                    "type": "invalid_request_error",
+                    "usage": {
+                        "input_tokens": 6, "output_tokens": 2, "total_tokens": 8,
+                        "output_tokens_details": {"reasoning_tokens": 1},
+                    },
+                },
+            }
+            return TransportResponse(
+                status=400, reason="bad request", headers=[("X-Other", "SECRET_HEADER")],
+                http_version="HTTP/1.1", chunks=iter((json.dumps(body).encode(),)),
+                release=lambda _: None,
+            )
+
+    endpoint = EndpointConfig(
+        "openai-responses", "https://proxy.example/v1", api_key="synthetic", max_retries=0,
+    )
+    ctx = ExecutionContext(
+        gateway=GatewayConfig(endpoints={"ep": endpoint}, transport=Transport()),
+        task_profile=ModelProfile("p1", "ep", "model"),
+        trace_sink=exchanges.append if trace else None,
+    )
+    with _model_call_scope(sample_id="s", candidate_id="c"), pytest.raises(LMError):
+        ctx.task_lm("SECRET_PROMPT")
+    stats = ctx.statistics()
+    assert stats.task_requests == 1
+    attempt, = stats.attempts
+    assert (attempt.candidate_id, attempt.sample_id, attempt.http_status) == ("c", "s", 400)
+    assert attempt.usage == Usage(input_tokens=6, output_tokens=2, reasoning_tokens=1)
+    assert "SECRET_" not in repr(stats)
+    if trace:
+        exchange, = exchanges
+        assert (exchange.candidate_id, exchange.sample_id, exchange.usage) == ("c", "s", attempt.usage)
+        assert "SECRET_HEADER" not in repr(exchange)
+        assert "SECRET_RESPONSE_MARKER" in exchange.response_body
+    else:
+        assert not exchanges
