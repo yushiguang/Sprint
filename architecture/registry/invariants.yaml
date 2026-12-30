@@ -348,6 +348,7 @@ invariants:
       - tests/workflows/test_plan_preparation.py::test_dynamic_route_resolves_once_per_endpoint_before_reserve_and_never_on_retry[run]
       - tests/workflows/test_plan_preparation.py::test_route_drift_is_rejected_before_reserve_even_when_both_routes_are_capable[change1-evaluate]
       - tests/workflows/test_execution_bindings.py::test_report_redelivery_uses_finish_snapshot[records-evaluate]
+      - tests/workflows/test_execution_bindings.py::test_redelivery_rejects_forged_finish_after_failed_post_test
       - tests/workflows/test_execution_bindings.py::test_search_redelivery_hydrates_only_from_finish_snapshot[run]
       - tests/workflows/test_execution_bindings.py::test_redelivery_requires_a_matching_finish_commit[missing]
       - tests/workflows/test_plan_preparation.py::test_replay_freezes_prediction_and_signal_for_result_and_key[after-planning]
@@ -452,6 +453,9 @@ invariants:
       - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[ObserverConfig]
       - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[ModelCallExchange]
       - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[InterceptedExchange]
+      - tests/unit/test_storage_codec.py::test_explicit_policy_extension_reads_original_v2_scorer
+      - tests/unit/test_storage_codec.py::test_task_load_reads_original_v2_policy_with_explicit_scorer
+      - tests/unit/test_storage_codec.py::test_policy_protocol_cannot_override_reserved_extension_id_or_base
       - tests/unit/test_model_gateway.py::test_trace_allows_only_routing_and_known_metadata
       - tests/workflows/test_baseline_reuse.py::test_failure_keeps_exception_chain_out_of_persistence
       - tests/workflows/test_v2_program_bindings.py::test_original_v2_digest_does_not_authorize_a_different_declaration[options3]
