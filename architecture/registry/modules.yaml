@@ -5,7 +5,7 @@ modules:
     name: 契约与持久化存储
     description: >-
       共享不可变契约（含 ModelProfile 与 Program）、预测与搜索结果类型、TaskStorage /
-      ListableTaskStorage 协议、支持 CAS 提交的 Schema v2 白名单 JSON 编解码持久化，
+      ListableTaskStorage 协议、CAS 提交、Schema v2 JSON 编解码与 Harness 共用的显式类型准入表，
       以及按修订版本固定的惰性 OO Task 句柄门面。
     layer: foundation
     likec4_id: sprint_engine.storage
@@ -14,6 +14,7 @@ modules:
       - packages/engine/src/sprint/engine/results.py
       - packages/engine/src/sprint/engine/storage.py
       - packages/engine/src/sprint/engine/_persistence.py
+      - packages/engine/src/sprint/engine/_wire_types.py
       - packages/engine/src/sprint/engine/tasks.py
     public_modules:
       - sprint.engine.results
@@ -30,7 +31,7 @@ modules:
     description: >-
       单次执行的 ExecutionControl 生命周期、协作式取消、按线程隔离的 DSPy 上下文、
       基于 dspy.lm15 的内置 ModelGateway（OpenAI / Azure OpenAI 路由、去敏 trace_sink、
-      取消与按 attempt 去重记账），以及带版本号的执行事件与进度快照。
+      按候选与样本隔离、按 attempt 去重并按逻辑请求汇总），以及带版本号的执行事件与进度快照。
     layer: runtime
     likec4_id: sprint_engine.runtime
     paths:
@@ -129,14 +130,15 @@ modules:
     name: 优化器与搜索集成
     description: >-
       反馈提供者、对照样本检索及优化器内部集成层（包含提案生成、诊断隔离、回调与
-      停止控制、并发批次失败快速取消、预计算种子验证复用与 max_metric_calls 预算
-      释放、验证事件采集合并等）。当前内置 dspy.GEPA 作为默认优化器实现之一，
+      停止控制、并发批次失败快速取消、种子验证复用与验证事件采集合并）。内置适配器
+      复用官方 GEPAEngine.run，按 max_metric_calls 在分派前整批限制新增样本评分，
       领域语义本身不与 GEPA 强绑定。
     layer: integration
     likec4_id: sprint_engine.optimization
     paths:
       - packages/engine/src/sprint/engine/feedback.py
       - packages/engine/src/sprint/engine/_integrations/__init__.py
+      - packages/engine/src/sprint/engine/_integrations/budget.py
       - packages/engine/src/sprint/engine/_integrations/callbacks.py
       - packages/engine/src/sprint/engine/_integrations/capture.py
       - packages/engine/src/sprint/engine/_integrations/gepa.py
@@ -156,9 +158,9 @@ modules:
     name: 引擎入口与工作流编排
     description: >-
       sprint.engine 顶层公共门面（__init__.py）、SprintEngine（含 ModelRegistry /
-      TaskRegistry）、两阶段同步 preflight Plan -> execute()、Scope I 基线验证
-      复用解析，以及组合搜索、独立评价、离线回放、诊断、人工复核与补样工作流的
-      Schema v2 幂等持久化编排与封存验证预测存储。
+      TaskRegistry）、两阶段同步 Plan -> execute() 的只读预检与输入快照、模型与修订
+      绑定、Scope I 基线复用与诊断共用的历史证据核验、搜索候选与验证摘要封存，
+      以及评价、回放、比较、诊断、复核与补样的幂等编排和取消裁决。
     layer: workflow
     likec4_id: sprint_engine.engine
     paths:
@@ -167,6 +169,9 @@ modules:
       - packages/engine/src/sprint/engine/_managed.py
       - packages/engine/src/sprint/engine/plans.py
       - packages/engine/src/sprint/engine/workflows/__init__.py
+      - packages/engine/src/sprint/engine/workflows/_bindings.py
+      - packages/engine/src/sprint/engine/workflows/_preparation.py
+      - packages/engine/src/sprint/engine/workflows/_publication.py
       - packages/engine/src/sprint/engine/workflows/baseline_reuse.py
       - packages/engine/src/sprint/engine/workflows/evaluation.py
       - packages/engine/src/sprint/engine/workflows/optimization.py
@@ -185,5 +190,9 @@ modules:
     primary_tests:
       - packages/engine/tests/workflows/test_acceptance.py
       - packages/engine/tests/workflows/test_baseline_reuse.py
+      - packages/engine/tests/workflows/test_classification_parity.py
+      - packages/engine/tests/workflows/test_execution_bindings.py
       - packages/engine/tests/workflows/test_managed.py
+      - packages/engine/tests/workflows/test_offline_cancellation.py
       - packages/engine/tests/workflows/test_persisted.py
+      - packages/engine/tests/workflows/test_plan_preparation.py

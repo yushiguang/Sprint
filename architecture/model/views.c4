@@ -45,7 +45,7 @@ views {
   // === L3 Key Domain Component Views ===
   view domain_engine of sprint_engine.engine {
     title 'L3 引擎入口与工作流编排 (engine)'
-    description '覆盖 __init__.py、_engine.py、_managed.py、plans.py 与 workflows/ 下全部 6 个文件，负责 SprintEngine 公共门面、两阶段同步 Plan -> execute()、Scope I 基线复用与 CAS 幂等编排。'
+    description '展示 SprintEngine 公共门面、只读准备与模型绑定、同步 Plan -> execute()、Scope I 基线复用、历史证据核验与离线 CAS 取消裁决。'
 
     include
       *,
@@ -61,7 +61,7 @@ views {
 
   view domain_optimization of sprint_engine.optimization {
     title 'L3 优化器与搜索集成 (optimization)'
-    description '展示反馈检索、递归诊断隔离反思、停止与失败快速取消回调、按需 validation 捕获以及当前内置的 dspy.GEPA 适配器（领域本身不与 GEPA 强绑定）。'
+    description '展示反馈检索、反思隔离、停止与失败快速取消回调、按需 validation 捕获，以及内置 GEPA 适配器和整批评分预算。'
 
     include
       *,
@@ -88,7 +88,7 @@ views {
 
   view domain_storage of sprint_engine.storage {
     title 'L3 契约与持久化存储 (storage)'
-    description '展示共享契约（含 ModelProfile / Program）、五态结果模型、TaskStorage / ListableTaskStorage 协议、Schema v2 纯 JSON 编解码与修订固定的惰性 Task 句柄。'
+    description '展示共享契约（含 ModelProfile / Program）、五态结果模型、TaskStorage / ListableTaskStorage 协议、Schema v2 显式准入表与纯 JSON 编解码、修订固定的惰性 Task 句柄。'
 
     include
       *,
@@ -100,27 +100,29 @@ views {
   // === Interactive Dynamic Views ===
   dynamic view flow_optimize_run {
     title '动态流程 1：两阶段计划优化与基线复用 task.optimize(...).execute()'
-    description '零推理预检 Plan -> Scope I 基线验证复用解析（0 LM 调用释放预算） -> 并发 GEPA 搜索与按需 validation 捕获 -> 独立 test 集评价与原版对照 -> CAS 原子提交。'
+    description '零推理预检与基线复用决策 → 执行复核与预留 → GEPA 整批评分准入 → 搜索与验证证据一同封存 → 全部候选独立后测 → CAS 提交最终结果。'
 
     business_app -> sprint_engine.engine.entrypoint '1. task.optimize(program_id, mode="run", baseline_evaluation="auto")'
-    sprint_engine.engine.entrypoint -> sprint_engine.engine.plans '2. 零 LM 预检并返回冻结 OptimizationPlan'
-    sprint_engine.engine.plans -> sprint_engine.engine.wf_baseline_reuse '3. 解析 Scope I 基线复用（evaluate / search:<run>:<cid>）'
-    business_app -> sprint_engine.engine.plans '4. plan.execute(control=...)（自动锁定 expected_revision）'
-    sprint_engine.engine.entrypoint -> sprint_engine.engine.managed '5. 校验 run_id 幂等并预留运行状态'
-    sprint_engine.engine.managed -> sprint_engine.storage.tasks_view '6. 读取固定修订快照与程序绑定'
-    sprint_engine.engine.managed -> sprint_engine.core.quality '7. 数据质量预检门禁 & 拦截缺失 test 分区 (INV-001/002)'
-    sprint_engine.engine.managed -> sprint_engine.engine.wf_optimization '8. 执行 optimize 工作流'
-    sprint_engine.engine.wf_optimization -> sprint_engine.runtime.execution '9. 初始化 ExecutionControl 与线程隔离上下文'
-    sprint_engine.engine.wf_optimization -> sprint_engine.optimization.gepa_backend '10. 并发搜索（预计算种子跳过重评并全额释放预算）'
-    sprint_engine.optimization.gepa_backend -> gepa_optimizer '11. 启动 GEPA 0.1.4 批次（仅 train/validation，严禁 test）'
-    sprint_engine.optimization.gepa_backend -> sprint_engine.optimization.reflection '12. 递归过滤内部诊断与置信度后生成提案 (INV-006)'
-    sprint_engine.optimization.reflection -> sprint_engine.runtime.gateway '13. 经内置 ModelGateway 调用 Reflection LM 并去重记账'
-    sprint_engine.optimization.gepa_backend -> sprint_engine.optimization.capture '14. 按需采集合并 validation 预测（排除 merge 探测）'
-    sprint_engine.engine.wf_optimization -> sprint_engine.engine.wf_validation '15. 暂存并封存验证证据（取消时不发布残缺明细）'
-    sprint_engine.engine.wf_optimization -> sprint_engine.engine.wf_evaluation '16. 独立 test 集评价候选与原版基线对照'
-    sprint_engine.engine.wf_evaluation -> sprint_engine.evaluation.evaluator '17. 有界多线程批评价与摘要对比 (INV-008/014)'
-    sprint_engine.engine.managed -> sprint_engine.storage.persistence '18. CAS 提交 Schema v2 报告、资产与对比结果 (INV-004/005)'
-    sprint_engine.storage.persistence -> task_storage '19. commit_root(expected_revision)'
+    sprint_engine.engine.entrypoint -> sprint_engine.engine.wf_preparation '2. 只读预检与输入快照，检查 run 模式必需的 test 分区'
+    sprint_engine.engine.entrypoint -> sprint_engine.engine.wf_baseline_reuse '3. 核验 Scope I 来源（evaluate / search:<run>:<cid>）'
+    sprint_engine.engine.entrypoint -> sprint_engine.engine.plans '4. 固定修订、复用决策与种子、探索、后测估算'
+    business_app -> sprint_engine.engine.plans '5. plan.execute(control=...)'
+    sprint_engine.engine.managed -> sprint_engine.engine.wf_optimization '6. 进入优化工作流'
+    sprint_engine.engine.wf_optimization -> sprint_engine.engine.wf_bindings '7. 校验 run_id 与原请求；成功重送直接返回'
+    sprint_engine.engine.wf_optimization -> sprint_engine.runtime.execution '8. 初始化 ExecutionControl 与线程隔离上下文'
+    sprint_engine.engine.managed -> sprint_engine.storage.persistence '9. 复核程序绑定、复用证据与资产键后以 CAS 预留新运行'
+    sprint_engine.engine.wf_optimization -> sprint_engine.optimization.gepa_backend '10. 并发搜索（复用种子不计新增评分）'
+    sprint_engine.optimization.gepa_backend -> sprint_engine.optimization.budget '11. 分派前整批检查容量，不足即 BUDGET 停止'
+    sprint_engine.optimization.budget -> gepa_optimizer '12. 运行官方 GEPAEngine.run（仅 train/validation）'
+    sprint_engine.optimization.gepa_backend -> sprint_engine.optimization.reflection '13. 递归过滤内部诊断与置信度后生成提案 (INV-006)'
+    sprint_engine.optimization.reflection -> sprint_engine.runtime.gateway '14. 经内置 ModelGateway 调用 Reflection LM 并去重记账'
+    sprint_engine.optimization.gepa_backend -> sprint_engine.optimization.capture '15. 按需采集完整 validation 预测（排除 merge 探测）'
+    sprint_engine.engine.wf_optimization -> sprint_engine.engine.wf_validation '16. 暂存验证记录、引用与逐候选摘要'
+    sprint_engine.engine.managed -> sprint_engine.storage.persistence '17. 搜索、候选资产与验证证据同次 CAS 封存'
+    sprint_engine.engine.wf_optimization -> sprint_engine.engine.wf_evaluation '18. 全部候选独立 test 后测，不计入搜索评分上限'
+    sprint_engine.engine.wf_evaluation -> sprint_engine.evaluation.evaluator '19. 有界多线程批评价与摘要对比 (INV-008/014)'
+    sprint_engine.engine.managed -> sprint_engine.storage.persistence '20. 完成报告与对比结果提交 (INV-004/005)'
+    sprint_engine.storage.persistence -> task_storage '21. commit_root(expected_revision)'
   }
 
   dynamic view flow_diagnose_review {
@@ -129,16 +131,16 @@ views {
 
     business_app -> sprint_engine.engine.entrypoint '1. task.diagnose(plan=SampleSetPlan(...)).execute()'
     sprint_engine.engine.entrypoint -> sprint_engine.engine.wf_samples '2. 进入诊断与样本工作流'
-    sprint_engine.engine.wf_samples -> sprint_engine.engine.wf_validation '3. 读取封存证据（search:<run_id>:<candidate_id> 或报告 ID）'
-    sprint_engine.engine.wf_samples -> sprint_engine.diagnostics.evidence '4. 校验摘要、来源/金标对齐与仅 validation 约束 (INV-009/013)'
+    sprint_engine.engine.wf_samples -> sprint_engine.engine.wf_validation '3. 逐来源核对历史绑定、分区、封存摘要与重算分数'
+    sprint_engine.engine.wf_samples -> sprint_engine.diagnostics.evidence '4. 对齐记录与金标，仅搜索证据限定 validation (INV-009/013)'
     sprint_engine.engine.wf_samples -> sprint_engine.diagnostics.analyzer '5. 诊断 SUSPECTED_LABEL / LOW_MARGIN / LOW_CONFIDENCE 与对照缺口'
     sprint_engine.diagnostics.analyzer -> sprint_engine.diagnostics.sample_sets '6. 生成带优先级复核清单与补样建议（不自动改标）'
-    sprint_engine.engine.wf_samples -> sprint_engine.storage.persistence '7. 持久化样本集与诊断结果（CAS 提交）'
+    sprint_engine.engine.wf_samples -> sprint_engine.engine.wf_publication '7. 暂存样本集与诊断结果，取消裁决后 CAS 提交'
     business_app -> sprint_engine.storage.tasks_view '8. task.samples.query(...) 分页召回复核项'
     review_team -> business_app '9. 人工确认 ReviewDecision 或补充新样本'
     business_app -> sprint_engine.engine.entrypoint '10. task.datasets.apply_reviews(decisions).execute()'
     sprint_engine.engine.entrypoint -> sprint_engine.diagnostics.sample_sets '11. 校验裁决归属训练集与归一化输入防泄漏 (INV-002/009)'
-    sprint_engine.engine.wf_samples -> sprint_engine.storage.persistence '12. 生成并原子提交下一版数据集快照 (vN+1)'
+    sprint_engine.engine.wf_samples -> sprint_engine.engine.wf_publication '12. 暂存新版本，prepare_success 后 CAS 提交 (vN+1)'
   }
 
   dynamic view flow_recovery_commit {
