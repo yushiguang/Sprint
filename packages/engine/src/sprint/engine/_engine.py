@@ -17,14 +17,13 @@ from ._contracts import (
     Program,
     RuntimeConfig,
 )
-from ._evaluation import DatasetEvaluator
-from ._integrations.gepa import search
+from ._evaluation import DatasetEvaluator, SampleEvaluator
+from ._integrations.callbacks import SearchStopCondition
+from ._integrations.gepa import search, validate_gepa_preflight
 from ._managed import (
     ManagedTasks,
     _check_training_eligibility,
     _decode_evaluation_policy,
-    _extract_report_from_run,
-    _next_dataset_version,
     _require_nonblank,
     _validate_candidate_ref,
 )
@@ -32,7 +31,7 @@ from ._persistence import Repository, empty_root, paginate_items
 from ._runtime import ExecutionContext, ExecutionControl
 from .assets import SpecDefinition, bind_program
 from .data import validate_dataset, validate_evaluation_dataset
-from .diagnostics import diagnose_dataset
+from .diagnostics import DiagnosticPolicy, diagnose_dataset
 from .gateway import GatewayConfig, ModelCallExchange, ModelGateway
 from .metrics import compare_reports
 from .plans import (
@@ -53,14 +52,8 @@ from .results import (
     OptimizationResult,
     PredictionInput,
     PredictionRecord,
-    RuntimeStatistics,
 )
-from .sample_sets import (
-    ReviewDecision,
-    SampleSetPlan,
-    SampleSetResult,
-    prepare_next_snapshot,
-)
+from .sample_sets import ReviewDecision, SampleSetPlan
 from .storage import (
     CommitConflictError,
     ListableTaskStorage,
@@ -70,18 +63,18 @@ from .storage import (
     TaskStorage,
 )
 from .tasks import Page, Task
-from .workflows import validation
+from .workflows import evaluation as evaluation_flow
+from .workflows import samples
+from .workflows._bindings import MODEL_CATALOG_TASK_ID, validate_profile_binding
+from .workflows._preparation import (
+    snapshot,
+    validate_program_options,
+    validate_publication,
+    validate_replay_inputs,
+)
 from .workflows._publication import offline_execution
 from .workflows.baseline_reuse import resolve_baseline_validation
-from .workflows.evaluation import compare_results as _compare_results
-from .workflows.evaluation import evaluate_program as _evaluate_program
-from .workflows.evaluation import replay_predictions as _replay_predictions
 from .workflows.optimization import optimize as _optimize
-from .workflows.samples import add_samples as _add_samples
-from .workflows.samples import apply_reviews as _apply_reviews
-from .workflows.samples import diagnose as _diagnose
-
-MODEL_CATALOG_TASK_ID = "__sprint_models__"
 
 __all__ = [
     "MODEL_CATALOG_TASK_ID",
@@ -303,11 +296,12 @@ class SprintEngine(ManagedTasks):
         mode: str = "evaluate",
         task_profile: ModelProfile | None = None,
         reflection_profile: ModelProfile | None = None,
+        runtime: RuntimeConfig | None = None,
     ) -> ExecutionContext:
         return ExecutionContext(
             control=control,
             mode=cast(Literal["search", "run", "evaluate"], mode),
-            runtime=self.runtime,
+            runtime=runtime or self.runtime,
             event_handler=self.observer.event_handler,
             gateway=None if replay else self.gateway,
             task_profile=None if replay else task_profile,
@@ -331,28 +325,28 @@ class SprintEngine(ManagedTasks):
         evaluator = DatasetEvaluator(
             targets,
             evaluation,
-            runtime=self.runtime,
+            runtime=context.runtime,
             gateway=context.gateway,
             model_profile=context.task_profile,
             trace_sink=context.trace_sink,
         )
-        before = context.statistics()
-        report = evaluator._evaluate(
+        return evaluator._evaluate(
             dataset,
             program=program,
             predictions=predictions,
             candidate_ref=candidate_ref,
             context=context,
         )
-        after = report.runtime_statistics
-        return replace(
-            report,
-            runtime_statistics=RuntimeStatistics(
-                after.task_requests - before.task_requests,
-                after.reflection_requests - before.reflection_requests,
-                after.attempts[len(before.attempts) :],
-            ),
-        )
+
+    @staticmethod
+    def _validate_optimizer(
+        task: ClassificationTask,
+        stop_condition: SearchStopCondition | None = None,
+        *,
+        reuse_seed: bool = False,
+    ) -> None:
+        """Keep GEPA integration details out of persisted workflow modules."""
+        validate_gepa_preflight(task, stop_condition, reuse_seed=reuse_seed)
 
     def _execute(
         self,
@@ -540,99 +534,72 @@ class SprintEngine(ManagedTasks):
     ) -> EvaluationPlan:
         storage = self._require_storage()
         errors: list[str] = []
-        warnings: list[str] = []
         repo = Repository(storage, task.task_id, revision=task.revision)
         if repo.revision == 0:
             raise TaskNotFoundError(task.task_id, revision=task.revision)
         task_def = self._load_definition(repo)
-        effective_ds_ver = dataset_version or task_def.current_dataset_version
+        effective_ds_ver = (
+            task_def.current_dataset_version if dataset_version is None else dataset_version
+        )
         spec_id: str | None = None
         model_profile_id: str | None = None
         model_profile_digest: str | None = None
         sample_count = 0
 
-        if not isinstance(program_id, str) or not program_id.strip():
-            errors.append("program_id must be a nonblank string")
-        if not isinstance(split, str) or not split.strip():
-            errors.append("split must be a nonblank string")
-        if self.gateway is None:
-            errors.append("ModelGateway is required for evaluate()")
-
-        dataset: Dataset | None = None
-        eval_ds = None
-        if not errors or effective_ds_ver in repo.root.get("datasets", {}):
-            ds_ref = repo.root.get("datasets", {}).get(effective_ds_ver)
-            if ds_ref is None:
-                errors.append(f"Dataset version {effective_ds_ver!r} not found")
-            else:
-                dataset = repo.get(ds_ref)
-                if split in ("train", "validation", "test"):
-                    try:
-                        eval_ds = dataset.partition(split)
-                        sample_count = len(eval_ds.examples)
-                    except (ValueError, KeyError) as exc:
-                        errors.append(str(exc))
-                else:
-                    errors.append(f"Unsupported dataset split: {split!r}")
-
-        program_obj: dspy.Module | None = None
-        spec = None
-        model_profile: ModelProfile | None = None
-        if isinstance(program_id, str) and program_id.strip():
-            try:
-                prog, spec, model_profile = self._load_program_bundle(repo, program_id)
-                spec_id = prog.spec_id
-                model_profile_id = model_profile.profile_id
-                model_profile_digest = model_profile.model_fingerprint
-                if self.gateway is not None:
-                    errors.extend(self.gateway.validate_profile(model_profile))
-                program_obj = self._restore_and_verify(spec, task_def)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(str(exc))
-
-        if dataset is not None and eval_ds is not None and spec is not None:
+        try:
+            pinned_runtime = snapshot(self.runtime)
+            _require_nonblank("split", split)
+            _require_nonblank("dataset_version", effective_ds_ver)
+            if family_id is not None:
+                _require_nonblank("family_id", family_id)
+            _, dataset = self._snapshot(repo, effective_ds_ver)
+            eval_ds = dataset.partition(split)
+            sample_count = len(eval_ds.examples)
+            prog, spec, model_profile = self._load_program_bundle(repo, program_id)
+            spec_id = prog.spec_id
+            model_profile_id = model_profile.profile_id
+            model_profile_digest = model_profile.model_fingerprint
+            validate_profile_binding(repo, model_profile)
+            if self.gateway is None:
+                raise ValueError("ModelGateway is required for evaluate()")
+            errors.extend(self.gateway.validate_profile(model_profile))
+            program_obj = self._restore_and_verify(spec, task_def)
+            validate_program_options(program_obj)
+            SampleEvaluator(task_def.targets, _decode_evaluation_policy(task_def.evaluation))
             if split == "test":
-                try:
-                    self._check_holdout(repo, task_def, dataset, spec.search_run_id)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(str(exc))
-            try:
-                input_specs = (
-                    task_def.spec_definition.spec.inputs
-                    if task_def.spec_definition is not None
-                    and task_def.spec_definition.spec is not None
-                    else None
-                )
-                validate_evaluation_dataset(
-                    eval_ds,
-                    task_def.targets,
-                    program=program_obj,
-                    input_specs=input_specs,
-                    feature_version=task_def.feature_version,
-                )
-            except Exception as exc:  # noqa: BLE001
-                errors.append(str(exc))
+                self._check_holdout(repo, task_def, dataset, spec.search_run_id)
+            definition = task_def.spec_definition
+            validate_evaluation_dataset(
+                eval_ds,
+                task_def.targets,
+                program=program_obj,
+                input_specs=definition.spec.inputs if definition and definition.spec else None,
+                feature_version=task_def.feature_version,
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
 
         dedup_errors = tuple(dict.fromkeys(errors))
         ok = not dedup_errors
         pinned_rev = task.revision
 
         def _exec(control: ExecutionControl | None) -> Any:
-            return _evaluate_program(
+            return evaluation_flow.evaluate_program(
                 self,
                 task.task_id,
                 program_id=program_id,
                 split=split,
-                dataset_version=dataset_version,
+                dataset_version=effective_ds_ver,
                 expected_revision=pinned_rev,
                 family_id=family_id,
+                pinned_runtime=pinned_runtime,
                 control=control,
             )
 
         return EvaluationPlan(
             ok=ok,
             errors=dedup_errors,
-            warnings=tuple(warnings),
+            warnings=(),
             task_id=task.task_id,
             revision=pinned_rev,
             dataset_version=effective_ds_ver,
@@ -666,23 +633,12 @@ class SprintEngine(ManagedTasks):
             raise TaskNotFoundError(task.task_id, revision=task.revision)
         task_def = self._load_definition(repo)
         effective_ds_ver = task_def.current_dataset_version
-        effective_program_id = program_id or task_def.seed_program_id
+        effective_program_id = task_def.seed_program_id if program_id is None else program_id
         effective_optimizer = optimizer if optimizer is not None else task_def.optimizer
         normalized_mode: Literal["search", "run"] = "run" if mode == "run" else "search"
 
         if mode not in ("search", "run"):
             errors.append(f"mode must be 'search' or 'run', got {mode!r}")
-        if optimizer is not None and not isinstance(optimizer, GEPAConfig):
-            errors.append(f"optimizer must be GEPAConfig or None, got {type(optimizer).__name__}")
-        if sample_plan is not None:
-            if not isinstance(sample_plan, SampleSetPlan):
-                errors.append(
-                    f"sample_plan must be SampleSetPlan or None, got {type(sample_plan).__name__}"
-                )
-            elif sample_plan.split == "validation":
-                errors.append(
-                    "Search validation evidence is only available via explicit diagnose()"
-                )
         if self.gateway is None:
             errors.append("ModelGateway is required for optimize()")
 
@@ -698,37 +654,49 @@ class SprintEngine(ManagedTasks):
         baseline_module: dspy.Module | None = None
         model_profile: ModelProfile | None = None
         try:
+            pinned_runtime = snapshot(self.runtime)
+            effective_optimizer = snapshot(effective_optimizer)
+            sample_plan = snapshot(sample_plan)
+            if sample_plan is not None:
+                if not isinstance(sample_plan, SampleSetPlan) or not isinstance(
+                    sample_plan.policy, DiagnosticPolicy
+                ):
+                    raise TypeError("sample_plan must be a SampleSetPlan with a DiagnosticPolicy")
+                if sample_plan.split == "validation":
+                    raise ValueError(
+                        "Search validation evidence is only available via explicit diagnose()"
+                    )
             prog, spec, model_profile = self._load_program_bundle(repo, effective_program_id)
             spec_id = prog.spec_id
             model_profile_id = model_profile.profile_id
             model_profile_digest = model_profile.model_fingerprint
+            validate_profile_binding(repo, model_profile)
+            refl_profile = (
+                model_profile
+                if reflection_profile is None
+                else snapshot(self._resolve_profile_in_repo(repo, reflection_profile))
+            )
+            if refl_profile is not model_profile:
+                validate_profile_binding(repo, refl_profile)
             if self.gateway is not None:
                 errors.extend(self.gateway.validate_profile(model_profile))
-            if reflection_profile is None:
-                refl_profile = model_profile
-            else:
-                refl_profile = self._resolve_profile_in_repo(repo, reflection_profile)
-                if self.gateway is not None and refl_profile.endpoint_id != model_profile.endpoint_id:
-                    errors.extend(self.gateway.validate_profile(refl_profile))
+                errors.extend(self.gateway.validate_profile(refl_profile))
             baseline_module = self._restore_and_verify(spec, task_def)
+            validate_program_options(baseline_module)
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
 
         evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
         if dataset is not None and baseline_module is not None:
             try:
-                input_specs = (
-                    task_def.spec_definition.spec.inputs
-                    if task_def.spec_definition is not None
-                    and task_def.spec_definition.spec is not None
-                    else None
-                )
+                SampleEvaluator(task_def.targets, evaluation_policy)
+                definition = task_def.spec_definition
                 validate_dataset(
                     dataset,
                     task_def.targets,
                     require_test=(mode == "run"),
                     program=baseline_module,
-                    input_specs=input_specs,
+                    input_specs=definition.spec.inputs if definition and definition.spec else None,
                     contrast_library=task_def.contrast_library,
                     objectives=evaluation_policy.objectives,
                     feature_version=task_def.feature_version,
@@ -777,62 +745,57 @@ class SprintEngine(ManagedTasks):
             except Exception as exc:  # noqa: BLE001
                 errors.append(str(exc))
 
-        if (
-            dataset is not None
-            and sample_plan is not None
-            and isinstance(sample_plan, SampleSetPlan)
-            and sample_plan.split != "validation"
-        ):
+        if dataset is not None and baseline_module is not None:
             try:
-                diag_ds = dataset.partition(sample_plan.split)
-                evidence_sources = self._build_evidence_sources(
-                    repo, sample_plan, dataset_version=effective_ds_ver
+                self._validate_optimizer(
+                    ClassificationTask(
+                        baseline_module,
+                        task_def.targets,
+                        dataset,
+                        evaluation_policy,
+                        effective_optimizer,
+                        task_def.contrast_library,
+                    ),
+                    stop_condition,
+                    reuse_seed=reuse_plan.reused,
                 )
-                diagnose_dataset(
-                    dataset=diag_ds,
-                    targets=task_def.targets,
-                    policy=sample_plan.policy,
-                    sources=evidence_sources,
-                    contrast_library=task_def.contrast_library,
-                    reference=sample_plan.reference,
-                )
+                if sample_plan is not None:
+                    diagnose_dataset(
+                        dataset=dataset.partition(sample_plan.split),
+                        targets=task_def.targets,
+                        policy=sample_plan.policy,
+                        sources=self._build_evidence_sources(
+                            repo, sample_plan, dataset_version=effective_ds_ver
+                        ),
+                        contrast_library=task_def.contrast_library,
+                        reference=sample_plan.reference,
+                    )
             except Exception as exc:  # noqa: BLE001
                 errors.append(str(exc))
 
         validation_size = len(dataset.validation) if dataset is not None else 0
-        seed_val_calls = 0 if reuse_plan.reused else validation_size
         max_calls = (
             effective_optimizer.max_metric_calls
             if isinstance(effective_optimizer, GEPAConfig)
+            and type(effective_optimizer.max_metric_calls) is int
+            and effective_optimizer.max_metric_calls > 0
             else 0
         )
-        min_required = 1 if reuse_plan.reused else validation_size + 1
-        if isinstance(effective_optimizer, GEPAConfig) and max_calls < min_required:
-            if reuse_plan.reused:
-                errors.append("max_metric_calls must be >= 1 when baseline validation is reused")
-            else:
-                errors.append(
-                    f"max_metric_calls ({max_calls}) must exceed validation size ({validation_size}) "
-                    "when baseline validation is not reused"
-                )
         test_size = (
             len(dataset.test)
             if (mode == "run" and dataset is not None and dataset.test is not None)
             else 0
         )
-        budget = BudgetPlan(
-            validation_size=validation_size,
-            seed_val_calls=seed_val_calls,
-            search_budget_calls=max_calls,
-            max_metric_calls=max_calls,
-            estimated_min_task_calls=seed_val_calls + test_size,
-            estimated_max_task_calls=seed_val_calls + max_calls + (test_size * 2 if test_size else 0),
+        budget = BudgetPlan._estimate(
+            validation_size,
+            max_calls,
+            test_size,
+            reuse_seed=reuse_plan.reused,
         )
 
         dedup_errors = tuple(dict.fromkeys(errors))
         ok = not dedup_errors
         pinned_rev = task.revision
-        resolved_refl = refl_profile
 
         def _exec(control: ExecutionControl | None) -> Any:
             return _optimize(
@@ -844,9 +807,11 @@ class SprintEngine(ManagedTasks):
                 stop_condition=stop_condition,
                 sample_plan=sample_plan,
                 control=control,
-                optimizer=optimizer,
-                reflection_profile=resolved_refl,
+                optimizer=effective_optimizer,
+                reflection_profile=refl_profile,
                 baseline_evaluation=baseline_evaluation,
+                pinned_reuse=reuse_plan,
+                pinned_runtime=pinned_runtime,
             )
 
         return OptimizationPlan(
@@ -864,7 +829,7 @@ class SprintEngine(ManagedTasks):
             model_profile_id=model_profile_id,
             model_profile_digest=model_profile_digest or None,
             reflection_profile_id=refl_profile.profile_id if refl_profile is not None else None,
-            estimated_task_calls=(seed_val_calls + max_calls) if ok else 0,
+            estimated_task_calls=budget.estimated_max_task_calls if ok else 0,
             _executor=_exec if ok else None,
         )
 
@@ -885,61 +850,70 @@ class SprintEngine(ManagedTasks):
         if repo.revision == 0:
             raise TaskNotFoundError(task.task_id, revision=task.revision)
         task_def = self._load_definition(repo)
-        effective_ds_ver = dataset_version or task_def.current_dataset_version
-        pred_tuple = tuple(predictions)
+        effective_ds_ver = (
+            task_def.current_dataset_version if dataset_version is None else dataset_version
+        )
+        pred_tuple: tuple[PredictionInput, ...] = ()
         validated_cref: tuple[str, str] | None = None
+        resolved_profile: ModelProfile | None = None
         try:
+            pinned_runtime = snapshot(self.runtime)
+            _require_nonblank("split", split)
+            _require_nonblank("dataset_version", effective_ds_ver)
+            if family_id is not None:
+                _require_nonblank("family_id", family_id)
+            pred_tuple = snapshot(tuple(predictions))
             validated_cref = _validate_candidate_ref(candidate_ref)
+            _, dataset = self._snapshot(repo, effective_ds_ver)
+            eval_ds = dataset.partition(split)
+            if split == "test":
+                self._check_holdout(
+                    repo, task_def, dataset, validated_cref[0] if validated_cref else None
+                )
+            validate_evaluation_dataset(
+                eval_ds, task_def.targets, feature_version=task_def.feature_version
+            )
+            validate_replay_inputs(
+                eval_ds,
+                task_def.targets,
+                _decode_evaluation_policy(task_def.evaluation),
+                pred_tuple,
+            )
+            profile = (
+                self._resolve_profile_in_repo(repo, model_profile)
+                if model_profile is not None
+                else None
+            )
+            resolved_profile = snapshot(
+                evaluation_flow.resolve_replay_profile(
+                    self,
+                    repo,
+                    task_def,
+                    validated_cref,
+                    profile,
+                )
+            )
+            if profile is None:
+                validate_profile_binding(repo, resolved_profile)
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
-
-        resolved_profile: ModelProfile | None = None
-        if model_profile is not None:
-            try:
-                resolved_profile = self._resolve_profile_in_repo(repo, model_profile)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(str(exc))
-
-        ds_ref = repo.root.get("datasets", {}).get(effective_ds_ver)
-        if ds_ref is None:
-            errors.append(f"Dataset version {effective_ds_ver!r} not found")
-        else:
-            dataset: Dataset = repo.get(ds_ref)
-            if split not in ("train", "validation", "test"):
-                errors.append(f"Unsupported dataset split: {split!r}")
-            else:
-                try:
-                    eval_ds = dataset.partition(split)
-                    if split == "test":
-                        self._check_holdout(
-                            repo,
-                            task_def,
-                            dataset,
-                            validated_cref[0] if validated_cref else None,
-                        )
-                    validate_evaluation_dataset(
-                        eval_ds,
-                        task_def.targets,
-                        feature_version=task_def.feature_version,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(str(exc))
 
         dedup_errors = tuple(dict.fromkeys(errors))
         ok = not dedup_errors
         pinned_rev = task.revision
 
         def _exec(control: ExecutionControl | None) -> Any:
-            return _replay_predictions(
+            return evaluation_flow.replay_predictions(
                 self,
                 task.task_id,
                 predictions=pred_tuple,
                 split=split,
-                dataset_version=dataset_version,
+                dataset_version=effective_ds_ver,
                 candidate_ref=validated_cref,
                 expected_revision=pinned_rev,
                 family_id=family_id,
                 model_profile=resolved_profile,
+                pinned_runtime=pinned_runtime,
                 control=control,
             )
 
@@ -968,7 +942,7 @@ class SprintEngine(ManagedTasks):
     ) -> ComparisonPlan:
         storage = self._require_storage()
         errors: list[str] = []
-        refs_tuple = tuple(report_refs)
+        refs_tuple: tuple[str | tuple[str, str], ...] = ()
         repo = Repository(storage, task.task_id, revision=task.revision)
         if repo.revision == 0:
             raise TaskNotFoundError(task.task_id, revision=task.revision)
@@ -976,55 +950,25 @@ class SprintEngine(ManagedTasks):
         effective_ds_ver = task_def.current_dataset_version
         split: str | None = None
 
-        if not refs_tuple:
-            errors.append("report_refs must be a non-empty sequence")
-        elif baseline_ref is None and len(refs_tuple) < 2:
-            errors.append(
-                "compare_results requires at least two report_refs (baseline and candidate)"
+        try:
+            refs_tuple = snapshot(tuple(report_refs))
+            summary = evaluation_flow.prepare_comparison(
+                repo,
+                task_def,
+                refs_tuple,
+                baseline_ref,
+                comparison_ref,
             )
-        else:
-            try:
-                base_entry = _extract_report_from_run(
-                    repo, baseline_ref if baseline_ref is not None else refs_tuple[0]
-                )
-                split = base_entry[0].split
-                if base_entry[0].dataset_version is not None:
-                    effective_ds_ver = base_entry[0].dataset_version
-                base_key = (base_entry[0].run_id, base_entry[0].candidate_id)
-                base_digest = (
-                    base_entry[2].model_profile_digest if base_entry[2] is not None else None
-                )
-                others = refs_tuple if baseline_ref is not None else refs_tuple[1:]
-                seen_keys = {base_key}
-                distinct = 0
-                for ref in others:
-                    entry = _extract_report_from_run(repo, ref)
-                    key = (entry[0].run_id, entry[0].candidate_id)
-                    if baseline_ref is not None and key == base_key:
-                        continue
-                    if key in seen_keys:
-                        errors.append(f"Duplicate report reference: {key!r}")
-                        continue
-                    seen_keys.add(key)
-                    cand_digest = (
-                        entry[2].model_profile_digest if entry[2] is not None else None
-                    )
-                    if (
-                        base_digest is not None
-                        and cand_digest is not None
-                        and cand_digest != base_digest
-                    ):
-                        errors.append(
-                            f"Incompatible model_profile_digest between baseline "
-                            f"({base_digest!r}) and candidate {key!r} ({cand_digest!r})"
-                        )
-                    distinct += 1
-                if distinct == 0:
-                    errors.append(
-                        "compare_results requires at least one candidate report distinct from baseline"
-                    )
-            except Exception as exc:  # noqa: BLE001
-                errors.append(str(exc))
+            split = summary.split
+            effective_ds_ver = summary.dataset_version
+            validate_publication(
+                storage,
+                repo,
+                commit_id if commit_id is not None else f"compare:{summary.ref}:{repo.revision}",
+                (("comparisons", summary.ref, summary),),
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
 
         dedup_errors = tuple(dict.fromkeys(errors))
         ok = not dedup_errors
@@ -1032,7 +976,7 @@ class SprintEngine(ManagedTasks):
 
         def _exec(control: ExecutionControl | None) -> Any:
             with offline_execution(control) as context:
-                return _compare_results(
+                return evaluation_flow.compare_results(
                     self,
                     task.task_id,
                     report_refs=refs_tuple,
@@ -1072,38 +1016,28 @@ class SprintEngine(ManagedTasks):
         repo = Repository(storage, task.task_id, revision=task.revision)
         if repo.revision == 0:
             raise TaskNotFoundError(task.task_id, revision=task.revision)
-        task_def, dataset = None, None
-        effective_ds_ver = dataset_version or ""
+        effective_ds_ver = (
+            self._load_definition(repo).current_dataset_version
+            if dataset_version is None
+            else dataset_version
+        )
         split = ""
         source_refs: tuple[str, ...] = ()
 
-        if not isinstance(plan, SampleSetPlan):
-            errors.append(f"plan must be a SampleSetPlan, got {type(plan).__name__}")
-        else:
+        try:
+            plan = snapshot(plan)
+            samples._prepare_diagnosis(
+                self,
+                repo,
+                plan=plan,
+                dataset_version=effective_ds_ver,
+                ref=ref,
+                commit_id=commit_id,
+            )
             split = plan.split
             source_refs = tuple(plan.source_refs)
-            try:
-                task_def, dataset = self._snapshot(repo, dataset_version)
-                effective_ds_ver = dataset_version or task_def.current_dataset_version
-                eval_ds = dataset.partition(plan.split)
-                if plan.split == "validation":
-                    sources: Any = validation.search_evidence(
-                        repo, plan.source_refs, effective_ds_ver
-                    )
-                else:
-                    sources = self._build_evidence_sources(
-                        repo, plan, dataset_version=effective_ds_ver
-                    )
-                diagnose_dataset(
-                    dataset=eval_ds,
-                    targets=task_def.targets,
-                    policy=plan.policy,
-                    sources=sources,
-                    contrast_library=task_def.contrast_library,
-                    reference=plan.reference,
-                )
-            except Exception as exc:  # noqa: BLE001
-                errors.append(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
 
         dedup_errors = tuple(dict.fromkeys(errors))
         ok = not dedup_errors
@@ -1111,11 +1045,11 @@ class SprintEngine(ManagedTasks):
 
         def _exec(control: ExecutionControl | None) -> Any:
             with offline_execution(control) as context:
-                return _diagnose(
+                return samples.diagnose(
                     self,
                     task.task_id,
                     plan=plan,
-                    dataset_version=dataset_version,
+                    dataset_version=effective_ds_ver,
                     expected_revision=pinned_rev,
                     ref=ref,
                     commit_id=commit_id,
@@ -1147,50 +1081,24 @@ class SprintEngine(ManagedTasks):
     ) -> DatasetMutationPlan:
         storage = self._require_storage()
         errors: list[str] = []
-        decision_tuple = tuple(decisions)
+        decision_tuple: tuple[ReviewDecision, ...] = ()
         repo = Repository(storage, task.task_id, revision=task.revision)
         if repo.revision == 0:
             raise TaskNotFoundError(task.task_id, revision=task.revision)
         task_def = self._load_definition(repo)
         current_ver = task_def.current_dataset_version
-        candidate_version = new_version or _next_dataset_version(
-            current_ver, repo.root["datasets"].keys()
-        )
+        candidate_version = new_version
         try:
-            ds_ref = repo.root["datasets"].get(current_ver)
-            if ds_ref is None:
-                raise ObjectNotFoundError(task.task_id, f"datasets:{current_ver}")
-            current_dataset: Dataset = repo.get(ds_ref)
-            sample_set: SampleSetResult | None = None
-            if sample_set_ref is not None:
-                ss_ref = repo.root["samples"].get(sample_set_ref)
-                if ss_ref is None:
-                    raise ObjectNotFoundError(task.task_id, f"samples:{sample_set_ref}")
-                sample_set = repo.get(ss_ref)
-                if not isinstance(sample_set, SampleSetResult):
-                    raise StorageCorruptionError(
-                        f"Sample set {sample_set_ref!r} decoded to {type(sample_set).__name__}"
-                    )
-                if sample_set.split == "validation":
-                    raise ValueError("Search validation samples cannot be used for train reviews")
-                if sample_set.snapshot_ref != current_ver:
-                    raise ValueError(
-                        f"Sample set {sample_set_ref!r} belongs to snapshot "
-                        f"{sample_set.snapshot_ref!r}, not current dataset version {current_ver!r}"
-                    )
-            if candidate_version in repo.root["datasets"] and candidate_version != current_ver:
-                raise CommitConflictError(
-                    task.task_id,
-                    candidate_version,
-                    f"Dataset version {candidate_version!r} already exists in task {task.task_id!r}",
-                )
-            prepare_next_snapshot(
-                current_dataset,
-                task_def.targets,
-                sample_set,
-                decision_tuple,
-                version=candidate_version,
+            decision_tuple = snapshot(tuple(decisions))
+            update = samples._prepare_reviews(
+                self,
+                repo,
+                sample_set_ref=sample_set_ref,
+                decisions=decision_tuple,
+                new_version=new_version,
+                commit_id=commit_id,
             )
+            candidate_version = update.definition.current_dataset_version if update else current_ver
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
 
@@ -1200,7 +1108,7 @@ class SprintEngine(ManagedTasks):
 
         def _exec(control: ExecutionControl | None) -> Task:
             with offline_execution(control) as context:
-                return _apply_reviews(
+                return samples.apply_reviews(
                     self,
                     task.task_id,
                     sample_set_ref=sample_set_ref,
@@ -1236,34 +1144,28 @@ class SprintEngine(ManagedTasks):
     ) -> DatasetMutationPlan:
         storage = self._require_storage()
         errors: list[str] = []
-        examples_tuple = tuple(examples)
+        examples_tuple: tuple[dspy.Example, ...] = ()
         repo = Repository(storage, task.task_id, revision=task.revision)
         if repo.revision == 0:
             raise TaskNotFoundError(task.task_id, revision=task.revision)
         task_def = self._load_definition(repo)
         current_ver = task_def.current_dataset_version
-        candidate_version = new_version or _next_dataset_version(
-            current_ver, repo.root["datasets"].keys()
-        )
-        if split not in ("train", "validation"):
-            errors.append(
-                f"add_samples only accepts development splits ('train', 'validation'), got {split!r}"
+        candidate_version = new_version
+        try:
+            examples_tuple = snapshot(tuple(examples))
+            label_versions = snapshot(dict(label_versions)) if label_versions is not None else None
+            update = samples._prepare_additions(
+                self,
+                repo,
+                examples=examples_tuple,
+                split=split,
+                new_version=new_version,
+                label_versions=label_versions,
+                commit_id=commit_id,
             )
-        if not examples_tuple or not all(isinstance(ex, dspy.Example) for ex in examples_tuple):
-            errors.append("examples must be a non-empty sequence of dspy.Example")
-        if candidate_version in repo.root["datasets"]:
-            errors.append(
-                f"Dataset version {candidate_version!r} already exists in task {task.task_id!r}"
-            )
-        if (
-            label_versions is not None
-            and task_def.label_versions
-            and dict(label_versions) != dict(task_def.label_versions)
-        ):
-            errors.append(
-                f"label_versions {dict(label_versions)!r} does not match task definition "
-                f"label_versions {dict(task_def.label_versions)!r}"
-            )
+            candidate_version = update.definition.current_dataset_version
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
 
         dedup_errors = tuple(dict.fromkeys(errors))
         ok = not dedup_errors
@@ -1271,13 +1173,13 @@ class SprintEngine(ManagedTasks):
 
         def _exec(control: ExecutionControl | None) -> Task:
             with offline_execution(control) as context:
-                return _add_samples(
+                return samples.add_samples(
                     self,
                     task.task_id,
                     examples=examples_tuple,
                     split=split,
                     expected_revision=pinned_rev,
-                    new_version=new_version,
+                    new_version=candidate_version,
                     label_versions=label_versions,
                     commit_id=commit_id,
                     context=context,

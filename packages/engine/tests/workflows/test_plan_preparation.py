@@ -123,6 +123,21 @@ def test_invalid_preparation_never_writes(case: _Case, prepare: Callable[[Task],
     case.assert_invalid(prepare)
 
 
+@pytest.mark.parametrize("action", ["evaluate", "optimize"])
+def test_managed_predictor_cannot_override_profile(action: str) -> None:
+    storage = _FaultyStorage(MemoryTaskStorage())
+    gateway, transport = _make_gateway([], [])
+    engine = SprintEngine(storage=storage, gateway=gateway)
+    classification = _build_task()
+    classification.program.update_config(temperature=0.7)
+    task = engine.tasks.create("override", classification, model_profile=PROFILE)
+    case = _Case(task, storage, transport)
+    if action == "evaluate":
+        case.assert_invalid(lambda t: t.evaluate("prog-seed", split="validation"))
+    else:
+        case.assert_invalid(lambda t: t.optimize())
+
+
 @pytest.mark.parametrize("problem", ["missing", "duplicate", "status", "signal", "label"])
 def test_replay_checks_normalized_predictions_before_reserve(case: _Case, problem: str) -> None:
     first, second = _predictions()
@@ -200,6 +215,20 @@ def test_valid_review_preserves_the_original_snapshot(case: _Case) -> None:
     assert updated.datasets.get("v2").train[0].label == "C"
     assert updated.datasets.get("v1").train[0].label == "A"
     assert case.task.datasets.get("v1").train[0].label == "A"
+
+
+def test_review_redelivery_accepts_only_identical_original_commit(case: _Case) -> None:
+    def prepare(label: str):
+        return case.task.datasets.apply_reviews(
+            [replace(RELABEL, new_label=label)], commit_id="review"
+        )
+
+    committed = prepare("C").execute()
+    retry = prepare("C")
+    assert retry.ok, retry.errors
+    assert retry.execute().revision == committed.revision
+    assert case.task.refresh().revision == committed.revision
+    case.assert_invalid(lambda _: prepare("B"))
 
 
 @pytest.mark.parametrize("change", ["example", "versions"])
@@ -311,6 +340,27 @@ def _budget_case(reuse: bool) -> tuple[Task, _ScriptedTransport]:
         transport.task_requests.clear()
         task = task.refresh()
     return task, transport
+
+
+def test_optimize_freezes_nested_policy_for_diagnosis_and_redelivery() -> None:
+    task, transport = _budget_case(False)
+    support = {("completeness", "C"): 4}
+
+    def prepare(thresholds: dict[tuple[str, str], int]):
+        return task.optimize(
+            sample_plan=SampleSetPlan("train", DiagnosticPolicy("p", min_support=thresholds)),
+            stop_condition=lambda _: True,
+        )
+
+    plan = prepare(support)
+    assert plan.ok, plan.errors
+    support.clear()
+    first = plan.execute(control=ExecutionControl("frozen"))
+    diag = task.refresh().diagnostics.get(first.sample_sets.ref)
+    assert [r.suggested_count for r in diag.collection_requests] == [3]
+    retry = prepare({("completeness", "C"): 4}).execute(control=ExecutionControl("frozen"))
+    assert retry.run_id == first.run_id
+    assert len(transport.task_requests) == 2 and not transport.reflection_requests
 
 
 @pytest.mark.parametrize("reuse", [False, True], ids=["fresh", "reuse"])
