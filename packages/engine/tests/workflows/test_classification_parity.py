@@ -9,7 +9,6 @@ from typing import Any
 
 import dspy
 import pytest
-from dspy._vendor.lm15.transports import TransportResponse
 
 from sprint.engine import (
     ClassificationTarget,
@@ -22,11 +21,13 @@ from sprint.engine import (
     GatewayConfig,
     GEPAConfig,
     ModelProfile,
+    ObserverConfig,
     PredictionStatus,
     RuntimeConfig,
     SprintEngine,
 )
 from sprint.engine._evaluation import prediction_input_from_record
+from sprint.engine._lm15_gateway import _transports
 from sprint.engine._runtime import ExecutionContext
 from sprint.engine.gateway import ModelCallExchange, ModelGateway
 from sprint.engine.metrics import Precision
@@ -45,20 +46,28 @@ _ANSWERS = {
 
 def _row(key: str) -> dspy.Example:
     return dspy.Example(
-        sample_id=f"id-{key}", text=f"input-{key}", metadata="PRIVATE_NOTE",
+        sample_id=f"id-{key}",
+        text=f"input-{key}",
+        metadata="PRIVATE_NOTE",
         gold_only="invalid" if key == "literal" else "1",
     ).with_inputs("text")
 
 
 def _task() -> ClassificationTask:
     return ClassificationTask(
-        program=ClassificationProgramBuilder.build(ClassificationProgramSpec(
-            instructions="Classify text.", inputs=(InputSpec("text"),), target=_TARGET,
-            enable_confidence_output=True,
-        )),
+        program=ClassificationProgramBuilder.build(
+            ClassificationProgramSpec(
+                instructions="Classify text.",
+                inputs=(InputSpec("text"),),
+                target=_TARGET,
+                enable_confidence_output=True,
+            )
+        ),
         targets=(_TARGET,),
         dataset=Dataset(
-            train=[_row("train")], validation=[_row(k) for k in _ANSWERS], version="v1",
+            train=[_row("train")],
+            validation=[_row(k) for k in _ANSWERS],
+            version="v1",
         ),
         evaluation=EvaluationPolicy(objectives=(Precision(_TARGET, "invalid"),)),
         optimizer=GEPAConfig(max_metric_calls=5, reflection_minibatch_size=1, use_merge=False),
@@ -73,33 +82,59 @@ class _Transport:
 
     def config(self) -> GatewayConfig:
         return GatewayConfig(
-            endpoints={"mock": EndpointConfig(
-                protocol="openai-chat", base_url="https://mock.example/v1",
-                api_key="fixture", max_retries=0,
-            )},
+            endpoints={
+                "mock": EndpointConfig(
+                    protocol="openai-chat",
+                    base_url="https://mock.example/v1",
+                    api_key="fixture",
+                    max_retries=1 if self.barrier is not None else 0,
+                )
+            },
             transport=self,
         )
 
-    def stream(self, request: Any) -> TransportResponse:
+    def stream(self, request: Any) -> Any:
         body = request.body.decode()
         self.requests.append(body)
-        if self.barrier is not None:
-            self.barrier.wait()
         key = next(k for k in _ANSWERS if f"input-{k}" in body)
-        content = _ANSWERS[key] if self.barrier is None else _ANSWERS["literal"]
-        payload = {"error": {"message": "unavailable"}} if self.fail else {
-            "id": f"chatcmpl-{key}",
-            "object": "chat.completion",
-            "model": _PROFILE.model,
-            "choices": [{
-                "index": 0, "finish_reason": "stop",
-                "message": {"role": "assistant", "content": content},
-            }],
-        }
-        return TransportResponse(
-            status=503 if self.fail else 200, reason="Unavailable" if self.fail else "OK",
-            headers=[("content-type", "application/json")], http_version="HTTP/1.1",
-            chunks=iter((json.dumps(payload).encode(),)), release=lambda _done: None,
+        if self.barrier is not None:
+            # Only first sends participate; one worker retries independently.
+            limited = key == "numeric" and "candidate-0" in body
+            if not limited or self.requests.count(body) == 1:
+                self.barrier.wait()
+                if limited:
+                    return _transports.TransportResponse(
+                        status=429,
+                        reason="Busy",
+                        headers=[("content-type", "application/json"), ("retry-after", "0")],
+                        http_version="HTTP/1.1",
+                        chunks=iter((b'{"error":{"message":"busy"},"usage":{"prompt_tokens":3}}',)),
+                        release=lambda _done: None,
+                    )
+        payload = (
+            {"error": {"message": "unavailable"}}
+            if self.fail
+            else {
+                "id": f"chatcmpl-{key}",
+                "object": "chat.completion",
+                "model": "response-alias",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": _ANSWERS[key]},
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            }
+        )
+        return _transports.TransportResponse(
+            status=503 if self.fail else 200,
+            reason="Unavailable" if self.fail else "OK",
+            headers=[("content-type", "application/json")],
+            http_version="HTTP/1.1",
+            chunks=iter((json.dumps(payload).encode(),)),
+            release=lambda _done: None,
         )
 
 
@@ -107,20 +142,28 @@ def test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay()
     transport = _Transport()
     task = _task()
     storage = MemoryTaskStorage()
+    events = []
     engine = SprintEngine(
-        storage=storage, gateway=transport.config(),
+        storage=storage,
+        gateway=transport.config(),
         runtime=RuntimeConfig(capture_search_predictions=True),
+        observer=ObserverConfig(event_handler=events.append),
     )
     handle = engine.tasks.create("parity", task, model_profile=_PROFILE)
     direct = DatasetEvaluator(
-        task.targets, task.evaluation, gateway=transport.config(), model_profile=_PROFILE,
+        task.targets,
+        task.evaluation,
+        gateway=transport.config(),
+        model_profile=_PROFILE,
     ).evaluate(task.program, task.dataset.partition("validation"))
     managed = handle.evaluate("prog-seed", split="validation").execute()
     assert direct.records == managed.records
     assert managed.records is not None
     assert [r.status for r in managed.records] == [
-        PredictionStatus.INVALID_LABEL, PredictionStatus.MISSING_LABEL,
-        PredictionStatus.FORMAT_ERROR, PredictionStatus.VALID,
+        PredictionStatus.INVALID_LABEL,
+        PredictionStatus.MISSING_LABEL,
+        PredictionStatus.FORMAT_ERROR,
+        PredictionStatus.VALID,
     ]
     assert managed.total_count == 4 and managed.invalid_count == 3
     assert direct.mean_score == managed.mean_score == 0.25
@@ -128,10 +171,20 @@ def test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay()
     assert managed.records[-1].signals["kind"].confidence == 0.8
     assert len(transport.requests) == 8
 
+    snapshots = []
+
+    def stop_on_seed(snapshot: Any) -> bool:
+        snapshots.append(snapshot)
+        return snapshot.candidate_count >= 1
+
     for baseline, expected_calls in ((None, 4), (managed.run_id, 0)):
+        events.clear()
+        snapshots.clear()
         plan = handle.refresh().optimize(
-            mode="search", reflection_profile=_PROFILE, baseline_evaluation=baseline,
-            stop_condition=lambda snapshot: snapshot.candidate_count >= 1,
+            mode="search",
+            reflection_profile=_PROFILE,
+            baseline_evaluation=baseline,
+            stop_condition=stop_on_seed,
         )
         assert plan.ok, plan.errors
         result = plan.execute()
@@ -139,6 +192,15 @@ def test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay()
         assert result.runtime_statistics.task_requests == expected_calls
         assert result.runtime_statistics.reflection_requests == 0
         assert result.baseline.validation_score == managed.mean_score
+        assert snapshots[0].metric_calls == expected_calls
+        progress = [e.payload.search for e in events if e.kind == "PROGRESS" and e.payload.search]
+        assert progress[0].metric_calls == 0
+        first_seed = next(p for p in progress if p.candidate_count == 1)
+        assert (first_seed.metric_calls, first_seed.max_metric_calls) == (expected_calls, 5)
+        if baseline is None:
+            assert {(a.candidate_id, a.sample_id) for a in result.runtime_statistics.attempts} == {
+                ("0", row.sample_id) for row in task.dataset.validation
+            }
 
     assert len(transport.requests) == 12
     for body in transport.requests:
@@ -148,7 +210,8 @@ def test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay()
     offline = SprintEngine(storage=storage).tasks.get("parity")
     replay = offline.replay(
         tuple(prediction_input_from_record(r, task.targets) for r in reversed(managed.records)),
-        split="validation", model_profile=_PROFILE,
+        split="validation",
+        model_profile=_PROFILE,
     ).execute()
     assert replay.records == managed.records
     assert replay.records_digest == managed.records_digest
@@ -176,9 +239,13 @@ def test_gateway_failure_aborts_classification(managed: bool) -> None:
             handle.evaluate("prog-seed", split="validation").execute()
         else:
             DatasetEvaluator(
-                task.targets, gateway=transport.config(), model_profile=_PROFILE,
+                task.targets,
+                gateway=transport.config(),
+                model_profile=_PROFILE,
             ).evaluate(task.program, task.dataset.partition("validation"))
     assert failure.value.code == "MODEL"
+    assert failure.value.candidate_id == "0"
+    assert failure.value.sample_id == "id-numeric"
     assert failure.value.partial.completed_reports == ()
     assert len(transport.requests) == 1
 
@@ -189,32 +256,48 @@ def test_concurrent_candidate_reports_and_both_trace_sinks_match_worker_attempts
     context_trace: list[ModelCallExchange] = []
     context = ExecutionContext(
         gateway=ModelGateway(transport.config(), trace_sink=gateway_trace.append),
-        task_profile=_PROFILE, trace_sink=context_trace.append,
+        task_profile=_PROFILE,
+        trace_sink=context_trace.append,
     )
     evaluator = DatasetEvaluator((_TARGET,), runtime=RuntimeConfig(evaluation_num_threads=2))
     task = _task()
     dataset = task.dataset.partition("validation")
 
     def evaluate(candidate: str) -> Any:
+        program = task.program.deepcopy()
+        program.signature = program.signature.with_instructions(
+            f"Classify for candidate-{candidate}."
+        )
         return evaluator._evaluate(
-            dataset, program=task.program.deepcopy(),
-            candidate_ref=("search", candidate), context=context,
+            dataset,
+            program=program,
+            candidate_ref=("search", candidate),
+            context=context,
         )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         reports = list(pool.map(evaluate, ("0", "1")))
     context.finish()
     overall = context.statistics()
-    assert overall.task_requests == len(overall.attempts) == 8
+    assert overall.task_requests == 8
+    assert len(overall.attempts) == len(transport.requests) == 9
+    retry = [a for a in overall.attempts if a.candidate_id == "0" and a.sample_id == "id-numeric"]
+    assert [a.http_status for a in retry] == [429, 200]
+    assert retry[0].request_id == retry[1].request_id
+    assert retry[0].attempt_id != retry[1].attempt_id
+    assert [a.usage.input_tokens for a in retry] == [3, 5]
+    assert retry[0].model == retry[1].model == _PROFILE.model
+    assert retry[1].response_model == "response-alias"
     for report in reports:
         stats = report.runtime_statistics
-        assert stats.task_requests == len(stats.attempts) == 4
+        assert stats.task_requests == 4
+        assert len(stats.attempts) == (5 if report.candidate_id == "0" else 4)
         assert stats.attempts == tuple(
             r for r in overall.attempts if r.candidate_id == report.candidate_id
         )
         assert {a.sample_id for a in stats.attempts} == {row.sample_id for row in dataset.examples}
     for trace in (gateway_trace, context_trace):
-        assert len(trace) == 8
+        assert len(trace) == 9
         for exchange in trace:
             attempt = next(a for a in overall.attempts if a.attempt_id == exchange.attempt_id)
             assert attempt.candidate_id == exchange.candidate_id
@@ -222,4 +305,5 @@ def test_concurrent_candidate_reports_and_both_trace_sinks_match_worker_attempts
             assert attempt.phase == exchange.phase == "EVALUATING"
             assert attempt.role == exchange.role == "task"
             assert attempt.model_profile_id == exchange.model_profile_id == _PROFILE.profile_id
-            assert attempt.sample_id.replace("id-", "input-") in str(exchange.request_body)
+            assert attempt.sample_id.replace("id-", "input-") in exchange.request_body
+            assert f"candidate-{attempt.candidate_id}" in exchange.request_body

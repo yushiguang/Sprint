@@ -267,7 +267,7 @@ def test_dummy_lm_dict_mode_and_failed_engine_attempt_accounting() -> None:
                 raise RuntimeError("transient engine crash")
             return Response(
                 id="prov-2",
-                model=request.model,
+                model="response-alias",
                 message=Message.assistant('{"label": "A"}'),
                 finish_reason="stop",
                 usage=Usage(input_tokens=12, output_tokens=3),
@@ -296,6 +296,8 @@ def test_dummy_lm_dict_mode_and_failed_engine_attempt_accounting() -> None:
     assert len(stats3.attempts) == 1
     assert stats3.attempts[0].outcome == "ok"
     assert stats3.attempts[0].usage == Usage(input_tokens=12, output_tokens=3)
+    assert stats3.attempts[0].model == stats2.attempts[0].model == "offline/flaky"
+    assert stats3.attempts[0].response_model == "response-alias"
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +349,26 @@ def test_predict_uses_isolated_per_thread_dspy_context() -> None:
 # ---------------------------------------------------------------------------
 # Lifecycle, events, nonfatal event handler, fail/finish semantics
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("entered", [False, True])
+def test_optimization_started_reports_zero_new_scores_for_reused_seed(entered: bool) -> None:
+    events: list[OptimizationEvent] = []
+    ctx = ExecutionContext(mode="search", event_handler=events.append)
+    if entered:
+        ctx.enter_phase("SEARCHING")
+        assert events[-1].payload.search.metric_calls == 0
+    events.clear()
+    ctx.emit("optimization_started", metric_calls=0, max_metric_calls=6)
+    ctx.emit("candidate_validated", candidate_id="0", evaluated=10, total=10)
+    snapshots = [event.payload.search for event in events if event.kind == "PROGRESS"]
+    assert [(s.candidate_count, s.metric_calls, s.max_metric_calls) for s in snapshots] == [
+        (0, 0, 6), (1, 0, 6)
+    ]
+    ctx.emit("budget_updated", metric_calls=2)
+    ctx.finish()
+    terminal = events[-2].payload.search
+    assert (terminal.metric_calls, terminal.max_metric_calls) == (2, 6)
 
 
 def test_events_sequence_canonical_payloads_and_nonfatal_handler() -> None:

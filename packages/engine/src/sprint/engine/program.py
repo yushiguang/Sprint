@@ -12,8 +12,6 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, get_args, get_origin
 
 import dspy
-import json_repair
-import regex
 from dspy.adapters.json_adapter import JSONAdapter
 from dspy.adapters.utils import parse_value
 from dspy.clients.base_lm import BaseLM
@@ -535,6 +533,10 @@ def _is_optional_float_annotation(annotation: Any) -> bool:
     return bool(args) and float in args
 
 
+def _reject_non_json_number(value: str) -> None:
+    raise ValueError("Non-JSON numeric constant")
+
+
 class ClassificationJSONAdapter(JSONAdapter):
     """JSONAdapter subclass normalizing classification responses before trace recording.
 
@@ -687,27 +689,6 @@ class ClassificationJSONAdapter(JSONAdapter):
                 )
         return None
 
-    def _extract_raw_object(self, completion: str) -> dict[str, Any] | None:
-        if not isinstance(completion, str) or not completion.strip():
-            return None
-        try:
-            parsed = json_repair.loads(completion)
-        except (ValueError, TypeError, KeyError, IndexError):
-            parsed = None
-
-        if not isinstance(parsed, dict):
-            pattern = r"\{(?:[^{}]|(?R))*\}"
-            match = regex.search(pattern, completion, regex.DOTALL)
-            if match:
-                try:
-                    parsed = json_repair.loads(match.group(0))
-                except (ValueError, TypeError, KeyError, IndexError):
-                    parsed = None
-
-        if not isinstance(parsed, dict):
-            return None
-        return parsed
-
     def _normalize_completion(
         self,
         signature: type[dspy.Signature],
@@ -718,8 +699,13 @@ class ClassificationJSONAdapter(JSONAdapter):
         if completion is None or not isinstance(completion, str) or not completion.strip():
             return self._failure_row(signature, PredictionStatus.FORMAT_ERROR)
 
-        raw = self._extract_raw_object(completion)
-        if raw is None:
+        # Never salvage a truncated object, a nested object in an array, or prose
+        # containing a label: the complete classification must be one JSON object.
+        try:
+            raw = json.loads(completion, parse_constant=_reject_non_json_number)
+        except (ValueError, RecursionError):
+            return self._failure_row(signature, PredictionStatus.FORMAT_ERROR)
+        if not isinstance(raw, dict):
             return self._failure_row(signature, PredictionStatus.FORMAT_ERROR)
 
         raw = {k: v for k, v in raw.items() if k != RESERVED_OUTPUT_STATUS_FIELD}
