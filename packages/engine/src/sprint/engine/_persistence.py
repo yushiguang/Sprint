@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
 from types import MappingProxyType, UnionType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import dspy
 from dspy.lm15 import Usage
@@ -88,6 +88,17 @@ OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records", "validation_records", "run_m
 _WIRE_PACKAGE = "sprint.engine"
 _PACKAGE = "sprint.engine"
 _ADMITTED_TYPES = frozenset(WIRE_TYPES)
+# Method-only interfaces for EvaluationPolicy values, never wire IDs themselves.
+_POLICY_PROTOCOLS = frozenset(
+    {
+        "sprint.engine.scoring.Scorer",
+        "sprint.engine.scoring.ScoreAggregator",
+        "sprint.engine.metrics.EvaluationMetric",
+        "sprint.engine.metrics.ObjectiveMetric",
+        "sprint.engine.feedback.FeedbackProvider",
+        "sprint.engine.feedback.ContrastRetriever",
+    }
+)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ALLOWED_BUILTIN_TYPES: dict[str, Any] = {
@@ -164,6 +175,31 @@ def _require_nonblank(name: str, value: Any) -> str:
     return value
 
 
+def _check_extension_lineage(cls: type) -> None:
+    """Allow policy interfaces as bases, never reserved IDs or inherited engine state."""
+    if cls.__module__ == "builtins":
+        raise TypeError("extra_types cannot claim a builtin type ID")
+    for base in cls.__mro__:
+        path = f"{base.__module__}.{base.__qualname__}"
+        if base is not Usage and not path.startswith(
+            (f"{_PACKAGE}.", "classification_engine.", "dspy.lm15.")
+        ):
+            continue
+        # Check the actual definition without importing upper layers. A protocol
+        # alongside an unsafe second base must not exempt the rest of the MRO.
+        module = sys.modules.get(base.__module__)
+        if (
+            base is not cls
+            and path in _POLICY_PROTOCOLS
+            and Protocol in base.__bases__
+            and not dataclasses.is_dataclass(base)
+            and module is not None
+            and vars(module).get(base.__qualname__) is base
+        ):
+            continue
+        raise TypeError("extra_types cannot extend or replace reserved wire types")
+
+
 class Codec:
     """Safe allowlisted JSON codec for classification engine persistence values.
 
@@ -192,16 +228,7 @@ class Codec:
                 raise TypeError(f"extra_types entries must be types, got {type(cls).__name__}")
             if issubclass(cls, dspy.Module):
                 raise TypeError("dspy.Module subclasses cannot be allowlisted for serialization")
-            # An external subclass can inherit dataclass fields from a runtime
-            # binding. Neither it nor a shadow of a reserved wire ID is an extension.
-            if any(
-                base is Usage
-                or f"{base.__module__}.{base.__qualname__}".startswith(
-                    (f"{_PACKAGE}.", "classification_engine.", "dspy.lm15.")
-                )
-                for base in cls.__mro__
-            ):
-                raise TypeError("extra_types cannot extend or replace reserved wire types")
+            _check_extension_lineage(cls)
             if not (dataclasses.is_dataclass(cls) or issubclass(cls, StrEnum)):
                 raise TypeError(
                     f"extra_types entry {cls!r} must be a dataclass or StrEnum subclass"

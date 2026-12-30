@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import dataclass, fields
@@ -44,6 +45,7 @@ from sprint.engine.gateway import (
     AttemptRecord,
     EndpointConfig,
     GatewayConfig,
+    GatewayEngine,
     ModelCallExchange,
     summarize_attempts,
 )
@@ -59,8 +61,14 @@ from sprint.engine.results import (
     SearchResult,
     TargetSignal,
 )
-from sprint.engine.storage import CursorError, SerializationError, StorageCorruptionError
-from sprint.engine.tasks import RunRecord
+from sprint.engine.scoring import Scorer, ScoringContext
+from sprint.engine.storage import (
+    CursorError,
+    MemoryTaskStorage,
+    SerializationError,
+    StorageCorruptionError,
+)
+from sprint.engine.tasks import RunRecord, Task
 
 
 @pytest.mark.parametrize("value", [RuntimeConfig(), PredictionStatus.VALID])
@@ -239,6 +247,88 @@ class _ExplicitExtraRecord:
     tags: frozenset[str]
 
 
+@dataclass(frozen=True)
+class _LocalScorer(Scorer):
+    weight: float
+
+    def __call__(self, context: ScoringContext) -> float:
+        return 1.0 if context.gold_label == context.predicted_label else self.weight
+
+
+def _legacy_scorer_payload() -> dict[str, Any]:
+    # Original v2 extension ID and field layout, independent of today's encoder.
+    return {
+        "__sprint_type__": "dataclass",
+        "module": __name__,
+        "name": "_LocalScorer",
+        "fields": {"weight": 0.25},
+    }
+
+
+def test_explicit_policy_extension_reads_original_v2_scorer() -> None:
+    raw = _legacy_scorer_payload()
+    with pytest.raises(StorageCorruptionError):
+        Codec().decode(raw)
+    with pytest.raises(SerializationError):
+        Codec().encode(_LocalScorer(0.25))
+    codec = Codec(extra_types=(_LocalScorer,))
+    assert codec.decode(raw) == _LocalScorer(0.25)
+    assert codec.encode(_LocalScorer(0.25)) == raw
+    with pytest.raises(SerializationError):
+        codec.encode(_LocalScorer(ObserverConfig()))  # type: ignore[arg-type]
+
+
+def test_task_load_reads_original_v2_policy_with_explicit_scorer() -> None:
+    storage = MemoryTaskStorage()
+    payload = {
+        "__sprint_type__": "dataclass",
+        "module": "sprint.engine._contracts",
+        "name": "EvaluationPolicy",
+        "fields": {"scorers": {"label": _legacy_scorer_payload()}},
+    }
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    ref = f"obj:v2:{digest}"
+    envelope = {
+        "schema_version": 2,
+        "kind": "object",
+        "task_id": "task",
+        "key": ref,
+        "sha256": digest,
+        "payload": payload,
+    }
+    storage.put_object("task", ref, json.dumps(envelope).encode())
+    storage.commit_root(
+        "task",
+        expected_revision=0,
+        commit_id="first",
+        data=encode_root_envelope("task", {**empty_root(), "definition": ref}),
+    )
+    with pytest.raises(StorageCorruptionError):
+        _ = Task.load(storage, "task", revision=1).definition
+    task = Task.load(storage, "task", revision=1, extra_types=(_LocalScorer,))
+    assert task.revision == 1
+    assert task.definition == EvaluationPolicy(scorers={"label": _LocalScorer(0.25)})
+
+
+def test_policy_protocol_cannot_override_reserved_extension_id_or_base() -> None:
+    for module, name in (
+        ("builtins", "str"),
+        ("sprint.engine.scoring", "Scorer"),
+        ("sprint.engine._contracts", "RuntimeConfig"),
+        ("sprint.engine.gateway", "EndpointConfig"),
+        ("classification_engine.scoring", "LegacyScorer"),
+        ("dspy.lm15", "Usage"),
+    ):
+        shadow = type(name, (_LocalScorer,), {"__module__": module})
+        with pytest.raises(TypeError):
+            Codec(extra_types=(shadow,))
+    for base in (RuntimeConfig, GatewayEngine, Usage):
+        mixed = type("Mixed", (_LocalScorer, base), {})
+        with pytest.raises(TypeError):
+            Codec(extra_types=(mixed,))
+
+
 class _UnlistedEnum(StrEnum):
     A = "A"
 
@@ -314,6 +404,9 @@ def test_runtime_only_types_rejected_by_codec(value: Any) -> None:
         Codec(extra_types=(cls,))
     with pytest.raises(TypeError):
         Codec(extra_types=(type("ExternalSubclass", (cls,), {}),))
+    indirect = type("Indirect", (type("Intermediate", (cls,), {}), Scorer), {})
+    with pytest.raises(TypeError):
+        Codec(extra_types=(indirect,))
 
 
 def test_wire_admission_requires_canonical_identity_and_kind(
