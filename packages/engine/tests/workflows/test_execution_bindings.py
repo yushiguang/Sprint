@@ -28,7 +28,7 @@ from sprint.engine import (
 )
 from sprint.engine._persistence import Repository
 from sprint.engine.gateway import ModelGateway
-from sprint.engine.storage import CommitConflictError, MemoryTaskStorage
+from sprint.engine.storage import CommitConflictError, MemoryTaskStorage, StorageCorruptionError
 from sprint.engine.workflows._bindings import MODEL_CATALOG_TASK_ID
 from sprint.engine.workflows.evaluation import replay_predictions
 from sprint.engine.workflows.optimization import optimize
@@ -37,11 +37,15 @@ TASK = ModelProfile("task", "task-ep", "task-model")
 REFLECTION = ModelProfile("reflect", "refl-ep", "reflection-model")
 
 
-def _create() -> tuple[SprintEngine, _FaultyStorage, Task, _ScriptedTransport]:
+def _create(
+    *, program_id: str = "prog-seed",
+) -> tuple[SprintEngine, _FaultyStorage, Task, _ScriptedTransport]:
     gateway, transport = _make_gateway(["A", "B", "A", "C", "A", "B"] * 3, ["revise"] * 5)
     storage = _FaultyStorage(MemoryTaskStorage())
     engine = SprintEngine(storage=storage, gateway=gateway)
-    task = engine.tasks.create("binding", _build_task(max_metric_calls=6), model_profile=TASK)
+    task = engine.tasks.create(
+        "binding", _build_task(max_metric_calls=6), model_profile=TASK, program_id=program_id
+    )
     storage.commit_attempts.clear()
     return engine, storage, task, transport
 
@@ -82,6 +86,47 @@ def test_replay_default_follows_the_actual_candidate_program_without_a_gateway()
     ).execute(control=ExecutionControl(first.run_id))
     assert retry.records == first.records
     assert len(transport.task_requests) == calls
+
+
+@pytest.mark.parametrize("source", ["evaluate", "search"])
+def test_explicit_replay_profile_cannot_invent_a_local_candidate(source: str) -> None:
+    engine, storage, task, transport = _create()
+    if source == "evaluate":
+        task.evaluate("prog-seed", split="train").execute(control=ExecutionControl("local"))
+    else:
+        task.optimize(reflection_profile=REFLECTION, stop_condition=lambda _: True).execute(
+            control=ExecutionControl("local")
+        )
+    task = task.refresh()
+    predictions = (replace(_rows()[0], sample_id="tr-1"),)
+    candidate = ("local", "42")
+    calls = len(transport.task_requests)
+    storage.commit_attempts.clear()
+    put = Mock()
+    storage.on_put_object = put
+    plan = task.replay(predictions, split="train", candidate_ref=candidate, model_profile=TASK)
+    assert not plan.ok
+    control = ExecutionControl("invalid-candidate")
+    with pytest.raises(ValueError, match="candidate_ref"):
+        replay_predictions(
+            engine, task.task_id, split="train", predictions=predictions,
+            candidate_ref=candidate, model_profile=TASK, control=control,
+        )
+    put.assert_not_called()
+    assert not control.request_cancel()
+    assert not storage.commit_attempts and len(transport.task_requests) == calls
+    assert not transport.reflection_requests
+    assert "invalid-candidate" not in Repository(storage, task.task_id).root["runs"]
+
+
+def test_external_candidate_still_accepts_an_explicit_replay_profile() -> None:
+    _, _, task, transport = _create()
+    plan = task.replay(
+        _rows(), split="validation", candidate_ref=("external", "42"), model_profile=TASK
+    )
+    report = plan.execute(control=ExecutionControl("external-replay"))
+    assert (report.search_run_id, report.candidate_id) == ("external", "42")
+    assert not transport.task_requests
 
 
 def test_replay_persists_an_inline_model_and_distinguishes_equal_behavior_ids() -> None:
@@ -174,6 +219,28 @@ def test_matching_embedded_replay_status_preserves_invalid_rows(status: Predicti
     assert not transport.task_requests
 
 
+@pytest.mark.parametrize("operation", ["evaluate", "run"])
+def test_only_new_runs_bind_and_execute_on_the_selected_gateway(operation: str) -> None:
+    engine, storage, task, original = _create()
+    gateway, selected = _make_gateway(["A", "B", "A"], [])
+    bound = SprintEngine(storage=storage, gateway=gateway)
+    if operation == "evaluate":
+        plan = task.evaluate("prog-seed", split="validation")
+        profiles = (TASK,)
+    else:
+        plan = task.optimize(mode="run", reflection_profile=REFLECTION, stop_condition=lambda _: True)
+        profiles = (TASK, REFLECTION)
+    assert plan.ok
+    with patch.object(engine, "_for_run", return_value=bound) as bind:
+        plan.execute(control=ExecutionControl("gateway"))
+        storage.commit_attempts.clear()
+        plan.execute(control=ExecutionControl("gateway"))
+        bind.assert_called_once_with(*profiles)
+    assert not original.task_requests and not original.reflection_requests
+    assert len(selected.task_requests) == (2 if operation == "evaluate" else 3)
+    assert not storage.commit_attempts
+
+
 @pytest.mark.parametrize("operation", ["evaluate", "replay"])
 def test_runtime_pinned_for_execution_and_redelivery(operation: str) -> None:
     engine, storage, task, transport = _create()
@@ -192,9 +259,87 @@ def test_runtime_pinned_for_execution_and_redelivery(operation: str) -> None:
     calls = len(transport.task_requests)
     storage.commit_attempts.clear()
     assert plan.execute(control=ExecutionControl("runtime")).records == report.records
+    conflict = ExecutionControl("runtime")
     with pytest.raises(CommitConflictError):
-        prepare().execute(control=ExecutionControl("runtime"))
+        prepare().execute(control=conflict)
+    assert not conflict.request_cancel()
     assert len(transport.task_requests) == calls and not storage.commit_attempts
+
+
+@pytest.mark.parametrize("operation", ["evaluate", "replay"])
+@pytest.mark.parametrize("section", ["records", "results"])
+def test_report_redelivery_uses_finish_snapshot(operation: str, section: str) -> None:
+    _, storage, task, transport = _create()
+    plan = (
+        task.evaluate("prog-seed", split="validation")
+        if operation == "evaluate"
+        else task.replay(_rows(), split="validation")
+    )
+    original = plan.execute(control=ExecutionControl("report"))
+    calls = len(transport.task_requests)
+    repo = Repository(storage, task.task_id)
+    if section == "records":
+        first, second = original.records
+        repo.root["records"]["report:0"] = repo.put((replace(first, rationale="changed"), second))
+    else:
+        repo.root["results"]["report"] = repo.put(replace(original, records=None, mean_score=0.1))
+    repo.commit(repo.revision, commit_id="rebind-report")
+    storage.commit_attempts.clear()
+    retry = plan.execute(control=ExecutionControl("report"))
+    assert retry == original
+    assert not storage.commit_attempts and len(transport.task_requests) == calls
+
+
+@pytest.mark.parametrize("mode", ["search", "run"])
+def test_search_redelivery_hydrates_only_from_finish_snapshot(mode: str) -> None:
+    engine, storage, task, transport = _create()
+    engine.runtime = RuntimeConfig(capture_search_predictions=True)
+    plan = task.optimize(mode=mode, reflection_profile=REFLECTION, stop_condition=lambda _: True)
+    original = plan.execute(control=ExecutionControl("s"))
+    search = original if mode == "search" else original.search
+    calls = len(transport.task_requests)
+    repo = Repository(storage, task.task_id)
+    rows = search.validation_records["0"]
+    assert len(rows) == 2 and rows[0].score == rows[1].score
+    repo.root["validation_records"]["s:0"] = repo.put(rows[::-1])
+    if mode == "run":
+        (row,) = original.evaluation.reports["0"].records
+        repo.root["records"]["s:0"] = repo.put((replace(row, rationale="changed"),))
+    repo.commit(repo.revision, commit_id="rebind-search")
+    storage.commit_attempts.clear()
+    with patch("sprint.engine.workflows.optimization.resolve_baseline_validation") as resolver:
+        retry = plan.execute(control=ExecutionControl("s"))
+        resolver.assert_not_called()
+    retried_search = retry if mode == "search" else retry.search
+    assert retried_search.validation_records == search.validation_records
+    if mode == "run":
+        assert retry.evaluation.reports == original.evaluation.reports
+    assert len(transport.task_requests) == calls and not transport.reflection_requests
+    assert not storage.commit_attempts
+
+
+@pytest.mark.parametrize("problem", ["missing", "reserve", "identity"])
+def test_redelivery_requires_a_matching_finish_commit(problem: str) -> None:
+    _, storage, task, transport = _create()
+    plan = task.replay(_rows(), split="validation")
+    plan.execute(control=ExecutionControl("report"))
+    repo = Repository(storage, task.task_id)
+    finish = storage.find_commit(task.task_id, "finish:report")
+    if problem == "identity":
+        run = repo.get(repo.root["runs"]["report"])
+        repo.root["runs"]["report"] = repo.put(replace(run, dataset_version="different"))
+        repo.commit(repo.revision, commit_id="rebind-run")
+    elif problem == "reserve":
+        finish -= 1
+    else:
+        finish = None
+    storage.commit_attempts.clear()
+    with (
+        patch.object(storage, "find_commit", return_value=finish),
+        pytest.raises(StorageCorruptionError),
+    ):
+        plan.execute(control=ExecutionControl("report"))
+    assert not storage.commit_attempts and not transport.task_requests
 
 
 @pytest.mark.parametrize("operation", ["evaluate", "replay"])
@@ -214,10 +359,34 @@ def test_existing_evaluation_key_rejected_before_writes(operation: str, section:
     put = Mock()
     storage.on_put_object = put
     storage.commit_attempts.clear()
-    with pytest.raises(CommitConflictError):
-        plan.execute(control=ExecutionControl("future"))
+    control = ExecutionControl("future")
+    with pytest.raises(CommitConflictError) as error:
+        plan.execute(control=control)
+    assert error.value.identifier == key
     put.assert_not_called()
     assert not storage.commit_attempts and not transport.task_requests
+    assert not control.request_cancel()
+    assert "future" not in Repository(storage, task.task_id).root["runs"]
+
+
+@pytest.mark.parametrize("mode", ["search", "run"])
+def test_rejected_search_key_closes_control_without_publishing_failure(mode: str) -> None:
+    _, storage, task, transport = _create(program_id="prog:future:1")
+    plan = task.optimize(mode=mode, reflection_profile=REFLECTION)
+    assert plan.ok
+    put = Mock()
+    storage.on_put_object = put
+    control = ExecutionControl("future")
+    with pytest.raises(CommitConflictError) as error:
+        plan.execute(control=control)
+    assert error.value.identifier == "prog:future:1"
+    put.assert_not_called()
+    assert not storage.commit_attempts and not Repository(storage, task.task_id).root["runs"]
+    assert not transport.task_requests and not transport.reflection_requests
+    assert not control.request_stop_search()
+    assert not control.request_cancel()
+    with pytest.raises(ValueError, match="already bound"):
+        plan.execute(control=control)
 
 
 @pytest.mark.parametrize("conflict", ["same-endpoint", "same-id"])
@@ -278,11 +447,16 @@ def test_selected_auto_source_cannot_fall_back_when_unreadable_once() -> None:
     put = Mock()
     storage.on_put_object = put
     storage.commit_attempts.clear()
-    with _unavailable_once(storage, key), pytest.raises(ValueError, match="replan"):
-        plan.execute(control=ExecutionControl("unreadable"))
+    control = ExecutionControl("unreadable")
+    with _unavailable_once(storage, key), pytest.raises(ValueError, match="replan") as error:
+        plan.execute(control=control)
+    assert isinstance(error.value.__cause__, TimeoutError)
     put.assert_not_called()
     assert not storage.commit_attempts
     assert len(transport.task_requests) == 4 and not transport.reflection_requests
+    assert "unreadable" not in Repository(storage, task.task_id).root["runs"]
+    assert not control.request_stop_search()
+    assert not control.request_cancel()
 
 
 def test_selected_digest_is_checked_before_reserve_and_on_retry() -> None:
@@ -360,8 +534,11 @@ def test_auto_decision_and_roles_survive_reopening_and_redelivery(readable: bool
     with patch("sprint.engine.workflows.optimization.resolve_baseline_validation") as resolver:
         retry = plan.execute(control=ExecutionControl("opt"))
         assert retry.validation_records == result.validation_records
+        conflict = ExecutionControl("opt")
         with pytest.raises(CommitConflictError):
-            other.execute(control=ExecutionControl("opt"))
+            other.execute(control=conflict)
+        assert not conflict.request_stop_search()
+        assert not conflict.request_cancel()
         if alternate is not None:
             with pytest.raises(CommitConflictError):
                 alternate.execute(control=ExecutionControl("opt"))

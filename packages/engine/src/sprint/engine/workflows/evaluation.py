@@ -27,12 +27,7 @@ from .._persistence import Repository
 from .._runtime import ExecutionContext
 from ..data import validate_evaluation_dataset
 from ..metrics import EvaluationComparison, EvaluationReport, compare_reports
-from ..results import (
-    OptimizationResult,
-    PredictionInput,
-    PredictionRecord,
-    SearchResult,
-)
+from ..results import PredictionInput, PredictionRecord, SearchResult
 from ..storage import (
     CommitUnconfirmed,
     ObjectNotFoundError,
@@ -40,7 +35,13 @@ from ..storage import (
     StorageCorruptionError,
 )
 from ..tasks import RunRecord
-from ._bindings import committed_result, request_snapshot, runtime_args, validate_profile_binding
+from ._bindings import (
+    CommittedRun,
+    before_reservation,
+    request_snapshot,
+    runtime_args,
+    validate_profile_binding,
+)
 from ._preparation import (
     snapshot,
     validate_program_options,
@@ -48,7 +49,7 @@ from ._preparation import (
     validate_replay_inputs,
 )
 from ._publication import publish, stage
-from .validation import require_unbound
+from .validation import load_program_bundle, require_unbound
 
 
 def resolve_replay_profile(
@@ -59,43 +60,68 @@ def resolve_replay_profile(
     model_profile: ModelProfile | None,
 ) -> ModelProfile:
     """Resolve replay metadata offline. External references have no local candidate bundle."""
-    profile = model_profile or _default_replay_profile(engine, repo, task_def, candidate_ref)
+    profile = _replay_profile(engine, repo, task_def, candidate_ref, model_profile)
     validate_profile_binding(repo, profile)
     return profile
 
 
-def _default_replay_profile(
+def _replay_profile(
     engine: ManagedTasks,
     repo: Repository,
     task_def: TaskDefinition,
     candidate_ref: tuple[str, str] | None,
+    model_profile: ModelProfile | None,
 ) -> ModelProfile:
     if candidate_ref is None or candidate_ref[0] not in repo.root["runs"]:
-        return engine._load_program_bundle(repo, task_def.seed_program_id)[2]
+        return model_profile or engine._load_program_bundle(repo, task_def.seed_program_id)[2]
 
+    # An explicit model overrides the default, never the provenance of a local candidate.
+    # The search seal also covers runs whose subsequent test phase did not succeed.
     run_id, candidate_id = candidate_ref
     run = repo.get(repo.root["runs"][run_id])
-    result_ref = repo.root["results"].get(run_id)
-    result = repo.get(result_ref) if result_ref else getattr(run.partial, "search", None)
-    search = result.search if isinstance(result, OptimizationResult) else result
+    revision = repo._storage.find_commit(repo.task_id, f"seal-search:{run_id}")
+    if (
+        not isinstance(run, RunRecord)
+        or run.run_id != run_id
+        or run.mode not in ("search", "run")
+        or type(run.revision) is not int
+        or type(revision) is not int
+        or not 0 < run.revision < revision <= repo.revision
+    ):
+        raise ValueError("candidate_ref does not identify a sealed search")
+    sealed = Repository(repo._storage, repo.task_id, revision)
+    ref = sealed.root["runs"].get(run_id)
+    source = sealed.get(ref) if ref else None
+    if (
+        not isinstance(source, RunRecord)
+        or source.run_id != run_id
+        or source.mode != run.mode
+        or source.revision != run.revision
+        or source.request_key != run.request_key
+        or source.dataset_version != run.dataset_version
+        or source.program_id != run.program_id
+    ):
+        raise StorageCorruptionError("Replay candidate_ref disagrees with its search seal")
+    search = getattr(source.partial, "search", None)
     if not isinstance(search, SearchResult) or search.run_id != run_id:
         raise ValueError("candidate_ref does not identify a sealed search")
     matches = [c for c in search.candidates if c.candidate_id == candidate_id]
     if len(matches) != 1 or not matches[0].program_id:
         raise ValueError("Missing or ambiguous candidate_ref program")
-    _, spec, profile = engine._load_program_bundle(repo, matches[0].program_id)
+    _, spec, profile = load_program_bundle(repo, matches[0].program_id, original=sealed)
     if (spec.search_run_id, spec.candidate_id) != candidate_ref:
         raise StorageCorruptionError("Replay candidate and program binding disagree")
-    return profile
+    return model_profile or profile
 
 
 def _redeliver(
-    engine: ManagedTasks, repo: Repository, run: RunRecord, request_key: str, context: Any
+    engine: ManagedTasks, previous: CommittedRun, request_key: str, context: Any
 ) -> EvaluationReport:
-    report = committed_result(repo, run, request_key)
-    if not isinstance(report, EvaluationReport) or report.run_id != run.run_id:
-        raise StorageCorruptionError(f"Invalid committed report for run {run.run_id!r}")
-    hydrated = engine._hydrate_report_records(repo, run.run_id, report)
+    report = previous.result(request_key)
+    run_id = previous.run.run_id
+    if not isinstance(report, EvaluationReport) or report.run_id != run_id:
+        raise StorageCorruptionError(f"Invalid committed report for run {run_id!r}")
+    hydrated = engine._hydrate_report_records(previous.finish, run_id, report)
     engine._prepare_success(context, committed=True)
     context.finish()
     return hydrated
@@ -161,8 +187,10 @@ def evaluate_program(
     if previous is not None:
         context = engine._context(control=control, mode="evaluate", **runtime_args(pinned_runtime))
         engine._check_or_fail(context)
-        return _redeliver(engine, repo, previous, request_key, context)
+        with before_reservation(context):
+            return _redeliver(engine, previous, request_key, context)
 
+    engine = engine._for_run(model_profile)
     gateway = getattr(engine, "gateway", None)
     if gateway is None:
         raise ValueError("ModelGateway is required for evaluate()")
@@ -185,65 +213,66 @@ def evaluate_program(
         task_profile=model_profile,
         **runtime_args(pinned_runtime),
     )
-    run_id = _require_nonblank("context.run_id", context.run_id)
-    context.profile_id = model_profile.profile_id
     engine._check_or_fail(context)
-    if split == "test":
-        engine._check_holdout(repo, task_def, dataset, spec.search_run_id)
-    program = engine._restore_and_verify(spec, task_def)
-    validate_program_options(program)
-    evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
-    SampleEvaluator(task_def.targets, evaluation_policy)
+    with before_reservation(context):
+        run_id = _require_nonblank("context.run_id", context.run_id)
+        context.profile_id = model_profile.profile_id
+        if split == "test":
+            engine._check_holdout(repo, task_def, dataset, spec.search_run_id)
+        program = engine._restore_and_verify(spec, task_def)
+        validate_program_options(program)
+        evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
+        SampleEvaluator(task_def.targets, evaluation_policy)
 
-    input_specs = (
-        task_def.spec_definition.spec.inputs
-        if task_def.spec_definition is not None and task_def.spec_definition.spec is not None
-        else None
-    )
-    validate_evaluation_dataset(
-        eval_ds,
-        task_def.targets,
-        program=program,
-        input_specs=input_specs,
-        feature_version=task_def.feature_version,
-    )
-
-    candidate_ref: tuple[str | None, str] = (
-        spec.search_run_id,
-        _validate_candidate_id(spec.candidate_id),
-    )
-    seen_ids = engine._compute_seen_sample_ids(repo, spec, dataset, split)
-    _check_evaluation_keys(repo, run_id, candidate_ref[1])
-    engine._check_or_fail(context)
-
-    initial_run = RunRecord(
-        run_id=run_id,
-        mode="evaluate",
-        status="RUNNING",
-        dataset_version=effective_ds_ver,
-        program_id=program_id,
-        request_key=request_key,
-        revision=locked_revision,
-        phase="EVALUATING",
-    )
-    repo.root["runs"][run_id] = repo.put(initial_run)
-    repo.root["active"] = run_id
-    repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
-        _RunMetadata(
-            run_id=run_id,
-            family_id=resolved_family_id,
-            dataset_version=effective_ds_ver,
-            split=split,
-            program_id=program_id,
-            spec_id=prog.spec_id,
-            spec_digest=prog.spec_digest,
-            model_profile_id=model_profile.profile_id,
-            model_profile_digest=model_profile.model_fingerprint,
-            seen_sample_ids=seen_ids,
+        input_specs = (
+            task_def.spec_definition.spec.inputs
+            if task_def.spec_definition is not None and task_def.spec_definition.spec is not None
+            else None
         )
-    )
-    reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
-    cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
+        validate_evaluation_dataset(
+            eval_ds,
+            task_def.targets,
+            program=program,
+            input_specs=input_specs,
+            feature_version=task_def.feature_version,
+        )
+
+        candidate_ref: tuple[str | None, str] = (
+            spec.search_run_id,
+            _validate_candidate_id(spec.candidate_id),
+        )
+        seen_ids = engine._compute_seen_sample_ids(repo, spec, dataset, split)
+        _check_evaluation_keys(repo, run_id, candidate_ref[1])
+        context.check()
+
+        initial_run = RunRecord(
+            run_id=run_id,
+            mode="evaluate",
+            status="RUNNING",
+            dataset_version=effective_ds_ver,
+            program_id=program_id,
+            request_key=request_key,
+            revision=locked_revision,
+            phase="EVALUATING",
+        )
+        repo.root["runs"][run_id] = repo.put(initial_run)
+        repo.root["active"] = run_id
+        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
+            _RunMetadata(
+                run_id=run_id,
+                family_id=resolved_family_id,
+                dataset_version=effective_ds_ver,
+                split=split,
+                program_id=program_id,
+                spec_id=prog.spec_id,
+                spec_digest=prog.spec_digest,
+                model_profile_id=model_profile.profile_id,
+                model_profile_digest=model_profile.model_fingerprint,
+                seen_sample_ids=seen_ids,
+            )
+        )
+        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
+        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
 
     try:
         context.check()
@@ -362,90 +391,86 @@ def replay_predictions(
     context = engine._context(
         control=control, replay=True, mode="evaluate", **runtime_args(pinned_runtime)
     )
-    run_id = _require_nonblank("context.run_id", context.run_id)
     engine._check_or_fail(context)
-
-    repo = Repository(storage, task_id)
-    start, previous = request_snapshot(repo, run_id, expected_revision, "replay")
-    locked_revision = start.revision
-    task_def = engine._load_definition(start)
-    effective_ds_ver = dataset_version or task_def.current_dataset_version
-    # A committed retry must not consult a newer global model catalog.
-    if previous is not None:
-        effective_profile = model_profile or _default_replay_profile(
-            engine, start, task_def, candidate_ref
-        )
-    else:
-        effective_profile = resolve_replay_profile(
+    with before_reservation(context):
+        run_id = _require_nonblank("context.run_id", context.run_id)
+        repo = Repository(storage, task_id)
+        start, previous = request_snapshot(repo, run_id, expected_revision, "replay")
+        locked_revision = start.revision
+        task_def = engine._load_definition(start)
+        effective_ds_ver = dataset_version or task_def.current_dataset_version
+        # A committed retry must not consult a newer global model catalog.
+        effective_profile = _replay_profile(
             engine, start, task_def, candidate_ref, model_profile
         )
-    request_key = _compute_request_key(
-        {
-            "op": "replay",
-            "revision": locked_revision,
-            "dataset_version": effective_ds_ver,
-            "split": split,
-            "candidate_ref": candidate_ref,
-            "family_id": resolved_family_id,
-            "model_profile_id": effective_profile.profile_id,
-            "model_profile_digest": effective_profile.model_fingerprint,
-            "predictions": pred_tuple,
-            "runtime": runtime,
-        }
-    )
-    if previous is not None:
-        return _redeliver(engine, repo, previous, request_key, context)
-
-    ds_ref = repo.root["datasets"].get(effective_ds_ver)
-    if ds_ref is None:
-        raise ObjectNotFoundError(task_id, f"datasets:{effective_ds_ver}")
-    dataset: Dataset = repo.get(ds_ref)
-    eval_ds = dataset.partition(split)
-
-    context.profile_id = effective_profile.profile_id
-    evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
-
-    if split == "test":
-        engine._check_holdout(repo, task_def, dataset, candidate_ref[0] if candidate_ref else None)
-    validate_evaluation_dataset(
-        eval_ds,
-        task_def.targets,
-        feature_version=task_def.feature_version,
-    )
-
-    validate_replay_inputs(eval_ds, task_def.targets, evaluation_policy, pred_tuple)
-    _check_evaluation_keys(repo, run_id, candidate_ref[1] if candidate_ref else "0")
-    engine._check_or_fail(context)
-
-    initial_run = RunRecord(
-        run_id=run_id,
-        mode="replay",
-        status="RUNNING",
-        dataset_version=effective_ds_ver,
-        program_id=None,
-        request_key=request_key,
-        revision=locked_revision,
-        phase="EVALUATING",
-    )
-    if effective_profile.profile_id not in repo.root.get("models", {}):
-        repo.root.setdefault("models", {})[effective_profile.profile_id] = repo.put(
-            effective_profile
+        request_key = _compute_request_key(
+            {
+                "op": "replay",
+                "revision": locked_revision,
+                "dataset_version": effective_ds_ver,
+                "split": split,
+                "candidate_ref": candidate_ref,
+                "family_id": resolved_family_id,
+                "model_profile_id": effective_profile.profile_id,
+                "model_profile_digest": effective_profile.model_fingerprint,
+                "predictions": pred_tuple,
+                "runtime": runtime,
+            }
         )
-    repo.root["runs"][run_id] = repo.put(initial_run)
-    repo.root["active"] = run_id
-    repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
-        _RunMetadata(
+        if previous is not None:
+            return _redeliver(engine, previous, request_key, context)
+        validate_profile_binding(repo, effective_profile)
+
+        ds_ref = repo.root["datasets"].get(effective_ds_ver)
+        if ds_ref is None:
+            raise ObjectNotFoundError(task_id, f"datasets:{effective_ds_ver}")
+        dataset: Dataset = repo.get(ds_ref)
+        eval_ds = dataset.partition(split)
+
+        context.profile_id = effective_profile.profile_id
+        evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
+
+        if split == "test":
+            engine._check_holdout(repo, task_def, dataset, candidate_ref[0] if candidate_ref else None)
+        validate_evaluation_dataset(
+            eval_ds,
+            task_def.targets,
+            feature_version=task_def.feature_version,
+        )
+
+        validate_replay_inputs(eval_ds, task_def.targets, evaluation_policy, pred_tuple)
+        _check_evaluation_keys(repo, run_id, candidate_ref[1] if candidate_ref else "0")
+        context.check()
+
+        initial_run = RunRecord(
             run_id=run_id,
-            family_id=resolved_family_id,
+            mode="replay",
+            status="RUNNING",
             dataset_version=effective_ds_ver,
-            split=split,
             program_id=None,
-            model_profile_id=effective_profile.profile_id,
-            model_profile_digest=effective_profile.model_fingerprint,
+            request_key=request_key,
+            revision=locked_revision,
+            phase="EVALUATING",
         )
-    )
-    reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
-    cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
+        if effective_profile.profile_id not in repo.root.get("models", {}):
+            repo.root.setdefault("models", {})[effective_profile.profile_id] = repo.put(
+                effective_profile
+            )
+        repo.root["runs"][run_id] = repo.put(initial_run)
+        repo.root["active"] = run_id
+        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(
+            _RunMetadata(
+                run_id=run_id,
+                family_id=resolved_family_id,
+                dataset_version=effective_ds_ver,
+                split=split,
+                program_id=None,
+                model_profile_id=effective_profile.profile_id,
+                model_profile_digest=effective_profile.model_fingerprint,
+            )
+        )
+        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
+        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
 
     try:
         context.check()

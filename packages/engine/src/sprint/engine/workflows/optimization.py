@@ -53,7 +53,7 @@ from ..storage import (
 )
 from ..tasks import RunRecord
 from . import validation
-from ._bindings import committed_result, request_snapshot, runtime_args, validate_profile_binding
+from ._bindings import before_reservation, request_snapshot, runtime_args, validate_profile_binding
 from ._preparation import validate_program_options
 from .baseline_reuse import resolve_baseline_validation
 
@@ -225,40 +225,40 @@ def optimize(
     # A redelivery uses its original decision even when the source is no longer readable.
     if previous is not None:
         probe_context = engine._context(control=control, mode=mode, **runtime_args(pinned_runtime))
-        run_id = _require_nonblank("context.run_id", probe_context.run_id)
         engine._check_or_fail(probe_context)
-        decision = pinned_reuse or repo.get(repo.root["run_metadata"][run_id])
-        committed = committed_result(repo, previous, key_for(decision))
-        if isinstance(committed, SearchResult) and mode == "search" and committed.run_id == run_id:
-            hydrated: SearchResult | OptimizationResult = engine._hydrate_search_result(
-                repo, task_def, committed
-            )
-        elif (
-            isinstance(committed, OptimizationResult)
-            and mode == "run"
-            and committed.search.run_id == run_id
-        ):
-            hydrated_search = engine._hydrate_search_result(repo, task_def, committed.search)
-            hydrated_reports = {
-                cid: engine._hydrate_report_records(repo, run_id, rep)
-                for cid, rep in committed.evaluation.reports.items()
-            }
-            hydrated = OptimizationResult(
-                search=hydrated_search,
-                evaluation=EvaluationResult(
-                    reports=hydrated_reports,
-                    comparisons=dict(committed.evaluation.comparisons),
-                ),
-                runtime_statistics=committed.runtime_statistics,
-            )
-        else:
-            raise StorageCorruptionError(
-                f"Unexpected committed result type for run {run_id!r}: {type(committed).__name__}"
-            )
-        engine._prepare_success(probe_context, committed=True)
-        probe_context.finish()
-        return hydrated
+        with before_reservation(probe_context):
+            run_id = previous.run.run_id
+            finish = previous.finish
+            decision = pinned_reuse or finish.get(finish.root["run_metadata"][run_id])
+            committed = previous.result(key_for(decision))
+            if isinstance(committed, SearchResult) and mode == "search" and committed.run_id == run_id:
+                hydrated: SearchResult | OptimizationResult = engine._hydrate_search_result(
+                    finish, task_def, committed
+                )
+            elif (
+                isinstance(committed, OptimizationResult)
+                and mode == "run"
+                and committed.search.run_id == run_id
+            ):
+                hydrated_reports = {}
+                for cid, report in committed.evaluation.reports.items():
+                    if report.run_id != run_id or report.candidate_id != cid:
+                        raise StorageCorruptionError(f"Invalid committed report for {run_id!r}")
+                    hydrated_reports[cid] = engine._hydrate_report_records(finish, run_id, report)
+                hydrated = dataclasses.replace(
+                    committed,
+                    search=engine._hydrate_search_result(finish, task_def, committed.search),
+                    evaluation=dataclasses.replace(committed.evaluation, reports=hydrated_reports),
+                )
+            else:
+                raise StorageCorruptionError(
+                    f"Unexpected committed result for run {run_id!r}: {type(committed).__name__}"
+                )
+            engine._prepare_success(probe_context, committed=True)
+            probe_context.finish()
+            return hydrated
 
+    engine = engine._for_run(task_model_profile, effective_reflection_profile)
     gateway = getattr(engine, "gateway", None)
     if gateway is None:
         raise ValueError("ModelGateway is required for optimize()")
@@ -283,140 +283,140 @@ def optimize(
         reflection_profile=effective_reflection_profile,
         **runtime_args(pinned_runtime),
     )
-    run_id = _require_nonblank("context.run_id", context.run_id)
-    context.profile_id = task_model_profile.profile_id
     engine._check_or_fail(context)
-    _check_search_keys(repo, run_id)
-    for section in ("results", "run_metadata"):
-        validation.require_unbound(repo, section, run_id)
-    baseline_program = engine._restore_and_verify(baseline_spec, task_def)
-    validate_program_options(baseline_program)
+    with before_reservation(context):
+        run_id = _require_nonblank("context.run_id", context.run_id)
+        context.profile_id = task_model_profile.profile_id
+        _check_search_keys(repo, run_id)
+        for section in ("results", "run_metadata"):
+            validation.require_unbound(repo, section, run_id)
+        baseline_program = engine._restore_and_verify(baseline_spec, task_def)
+        validate_program_options(baseline_program)
 
-    evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
-    SampleEvaluator(task_def.targets, evaluation_policy)
+        evaluation_policy = _decode_evaluation_policy(task_def.evaluation)
+        SampleEvaluator(task_def.targets, evaluation_policy)
 
-    input_specs = (
-        task_def.spec_definition.spec.inputs
-        if task_def.spec_definition is not None and task_def.spec_definition.spec is not None
-        else None
-    )
-    validate_dataset(
-        dataset,
-        task_def.targets,
-        require_test=(mode == "run"),
-        program=baseline_program,
-        input_specs=input_specs,
-        contrast_library=task_def.contrast_library,
-        objectives=evaluation_policy.objectives,
-        feature_version=task_def.feature_version,
-    )
-    _check_training_eligibility(dataset, task_def.targets)
-
-    # A planned miss is a decision too. Never rescan "auto" during a Plan execution.
-    selected = baseline_evaluation if pinned_reuse is None else pinned_reuse.source_ref
-    try:
-        reuse = resolve_baseline_validation(
-            repo,
-            dataset=dataset,
-            targets=task_def.targets,
-            evaluation_policy=evaluation_policy,
-            program_id=effective_program_id,
-            model_profile_digest=task_model_profile.model_fingerprint,
-            baseline_evaluation=selected,
+        input_specs = (
+            task_def.spec_definition.spec.inputs
+            if task_def.spec_definition is not None and task_def.spec_definition.spec is not None
+            else None
         )
-    except Exception as exc:
-        if pinned_reuse is None:
-            raise
-        raise ValueError(
-            "Selected baseline unavailable or invalid; replan before executing"
-        ) from exc
-    if pinned_reuse is not None and (
-        reuse.reused != pinned_reuse.reused
-        or reuse.dataset_version != pinned_reuse.dataset_version
-        or reuse.program_id != pinned_reuse.program_id
-        or reuse.model_profile_digest != pinned_reuse.model_profile_digest
-        or _proof_binding(reuse) != _proof_binding(pinned_reuse)
-    ):
-        raise ValueError("Selected baseline changed; replan before executing")
-    runtime_task = ClassificationTask(
-        program=baseline_program,
-        targets=task_def.targets,
-        dataset=dataset,
-        evaluation=evaluation_policy,
-        optimizer=effective_optimizer,
-        contrast_library=task_def.contrast_library,
-    )
-    engine._validate_optimizer(runtime_task, stop_condition, reuse_seed=reuse.reused)
-
-    # Precompute sample sets during VALIDATING before reserving / calling models.
-    published_sample_set: SampleSetResult | None = None
-    summary_sample_set: SampleSetResult | None = None
-    published_diag: DiagnosticReport | None = None
-    sample_set_ref: str | None = None
-    diagnostic_ref: str | None = None
-    if sample_plan is not None:
-        diag_ds = dataset.partition(sample_plan.split)
-        evidence_sources = engine._build_evidence_sources(
-            repo, sample_plan, dataset_version=dataset_version
-        )
-        diag_report = diagnose_dataset(
-            dataset=diag_ds,
-            targets=task_def.targets,
-            policy=sample_plan.policy,
-            sources=evidence_sources,
+        validate_dataset(
+            dataset,
+            task_def.targets,
+            require_test=(mode == "run"),
+            program=baseline_program,
+            input_specs=input_specs,
             contrast_library=task_def.contrast_library,
-            reference=sample_plan.reference,
+            objectives=evaluation_policy.objectives,
+            feature_version=task_def.feature_version,
         )
-        sample_set_ref = f"ss:{run_id}"
-        diagnostic_ref = sample_set_ref
-        for section in ("samples", "diagnostics"):
-            validation.require_unbound(repo, section, sample_set_ref)
-        published_sample_set = dataclasses.replace(diag_report.sample_sets, ref=sample_set_ref)
-        summary_sample_set = dataclasses.replace(published_sample_set, members=None)
-        published_diag = dataclasses.replace(diag_report, sample_sets=published_sample_set)
+        _check_training_eligibility(dataset, task_def.targets)
 
-    request_key = key_for(reuse)
-
-    engine._check_or_fail(context)
-
-    # Commit 1: Reserve active run atomically BEFORE any model call.
-    initial_run = RunRecord(
-        run_id=run_id,
-        mode=mode,
-        status="RUNNING",
-        dataset_version=dataset_version,
-        program_id=effective_program_id,
-        has_sample_sets=False,
-        request_key=request_key,
-        revision=locked_revision,
-        phase="VALIDATING",
-    )
-    if effective_reflection_profile.profile_id not in repo.root.get("models", {}):
-        repo.root.setdefault("models", {})[effective_reflection_profile.profile_id] = repo.put(
-            effective_reflection_profile
+        # A planned miss is a decision too. Never rescan "auto" during a Plan execution.
+        selected = baseline_evaluation if pinned_reuse is None else pinned_reuse.source_ref
+        try:
+            reuse = resolve_baseline_validation(
+                repo,
+                dataset=dataset,
+                targets=task_def.targets,
+                evaluation_policy=evaluation_policy,
+                program_id=effective_program_id,
+                model_profile_digest=task_model_profile.model_fingerprint,
+                baseline_evaluation=selected,
+            )
+        except Exception as exc:
+            if pinned_reuse is None:
+                raise
+            raise ValueError(
+                "Selected baseline unavailable or invalid; replan before executing"
+            ) from exc
+        if pinned_reuse is not None and (
+            reuse.reused != pinned_reuse.reused
+            or reuse.dataset_version != pinned_reuse.dataset_version
+            or reuse.program_id != pinned_reuse.program_id
+            or reuse.model_profile_digest != pinned_reuse.model_profile_digest
+            or _proof_binding(reuse) != _proof_binding(pinned_reuse)
+        ):
+            raise ValueError("Selected baseline changed; replan before executing")
+        runtime_task = ClassificationTask(
+            program=baseline_program,
+            targets=task_def.targets,
+            dataset=dataset,
+            evaluation=evaluation_policy,
+            optimizer=effective_optimizer,
+            contrast_library=task_def.contrast_library,
         )
-    repo.root["runs"][run_id] = repo.put(initial_run)
-    repo.root["active"] = run_id
-    run_metadata = _RunMetadata(
-        run_id=run_id,
-        family_id=DEFAULT_EVIDENCE_FAMILY_ID,
-        dataset_version=dataset_version,
-        split="test" if mode == "run" else "validation",
-        program_id=effective_program_id,
-        spec_id=prog.spec_id,
-        spec_digest=prog.spec_digest,
-        model_profile_id=task_model_profile.profile_id,
-        model_profile_digest=task_model_profile.model_fingerprint,
-        reflection_profile_id=effective_reflection_profile.profile_id,
-        reflection_profile_digest=effective_reflection_profile.model_fingerprint,
-        baseline_evaluation_ref=reuse.source_ref,
-        baseline_records_digest=reuse.records_digest,
-        baseline_source_kind=reuse.source_kind,
-        baseline_score=reuse.baseline_score,
-    )
-    repo.root.setdefault("run_metadata", {})[run_id] = repo.put(run_metadata)
-    reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
-    cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
+        engine._validate_optimizer(runtime_task, stop_condition, reuse_seed=reuse.reused)
+
+        # Precompute sample sets during VALIDATING before reserving / calling models.
+        published_sample_set: SampleSetResult | None = None
+        summary_sample_set: SampleSetResult | None = None
+        published_diag: DiagnosticReport | None = None
+        sample_set_ref: str | None = None
+        diagnostic_ref: str | None = None
+        if sample_plan is not None:
+            diag_ds = dataset.partition(sample_plan.split)
+            evidence_sources = engine._build_evidence_sources(
+                repo, sample_plan, dataset_version=dataset_version
+            )
+            diag_report = diagnose_dataset(
+                dataset=diag_ds,
+                targets=task_def.targets,
+                policy=sample_plan.policy,
+                sources=evidence_sources,
+                contrast_library=task_def.contrast_library,
+                reference=sample_plan.reference,
+            )
+            sample_set_ref = f"ss:{run_id}"
+            diagnostic_ref = sample_set_ref
+            for section in ("samples", "diagnostics"):
+                validation.require_unbound(repo, section, sample_set_ref)
+            published_sample_set = dataclasses.replace(diag_report.sample_sets, ref=sample_set_ref)
+            summary_sample_set = dataclasses.replace(published_sample_set, members=None)
+            published_diag = dataclasses.replace(diag_report, sample_sets=published_sample_set)
+
+        request_key = key_for(reuse)
+        context.check()
+
+        # Commit 1: Reserve active run atomically BEFORE any model call.
+        initial_run = RunRecord(
+            run_id=run_id,
+            mode=mode,
+            status="RUNNING",
+            dataset_version=dataset_version,
+            program_id=effective_program_id,
+            has_sample_sets=False,
+            request_key=request_key,
+            revision=locked_revision,
+            phase="VALIDATING",
+        )
+        if effective_reflection_profile.profile_id not in repo.root.get("models", {}):
+            repo.root.setdefault("models", {})[effective_reflection_profile.profile_id] = repo.put(
+                effective_reflection_profile
+            )
+        repo.root["runs"][run_id] = repo.put(initial_run)
+        repo.root["active"] = run_id
+        run_metadata = _RunMetadata(
+            run_id=run_id,
+            family_id=DEFAULT_EVIDENCE_FAMILY_ID,
+            dataset_version=dataset_version,
+            split="test" if mode == "run" else "validation",
+            program_id=effective_program_id,
+            spec_id=prog.spec_id,
+            spec_digest=prog.spec_digest,
+            model_profile_id=task_model_profile.profile_id,
+            model_profile_digest=task_model_profile.model_fingerprint,
+            reflection_profile_id=effective_reflection_profile.profile_id,
+            reflection_profile_digest=effective_reflection_profile.model_fingerprint,
+            baseline_evaluation_ref=reuse.source_ref,
+            baseline_records_digest=reuse.records_digest,
+            baseline_source_kind=reuse.source_kind,
+            baseline_score=reuse.baseline_score,
+        )
+        repo.root.setdefault("run_metadata", {})[run_id] = repo.put(run_metadata)
+        reserve_commit_id = f"reserve:{run_id}:{uuid.uuid4().hex}"
+        cur_rev = repo.commit(locked_revision, commit_id=reserve_commit_id, run_id=run_id)
 
     last_phase = "VALIDATING"
     sample_sets_committed = False
