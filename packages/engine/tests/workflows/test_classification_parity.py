@@ -210,12 +210,13 @@ def test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay()
         assert "PRIVATE_NOTE" not in body and "gold_only" not in body and "id-" not in body
         schema = json.loads(body)["response_format"]["json_schema"]["schema"]
         assert "default" not in schema["properties"]["confidence"]
-    offline = SprintEngine(storage=storage).tasks.get("parity")
-    replay = offline.replay(
-        tuple(prediction_input_from_record(r, task.targets) for r in reversed(managed.records)),
-        split="validation",
-        model_profile=_PROFILE,
-    ).execute()
+    replay = DatasetEvaluator(task.targets, task.evaluation).evaluate_predictions(
+        task.dataset.partition("validation"),
+        predictions=tuple(
+            prediction_input_from_record(r, task.targets) for r in reversed(managed.records)
+        ),
+        candidate_ref=(managed.run_id, managed.candidate_id),
+    )
     assert replay.records == managed.records
     assert replay.records_digest == managed.records_digest
     assert replay.runtime_statistics.task_requests == 0

@@ -1157,24 +1157,6 @@
       "module": "sprint.engine.plans",
       "name": "OptimizationPlan"
     },
-    "sprint.engine.plans.ReplayPlan": {
-      "fields": [
-        "_executor",
-        "candidate_ref",
-        "dataset_version",
-        "errors",
-        "estimated_task_calls",
-        "ok",
-        "prediction_count",
-        "revision",
-        "split",
-        "task_id",
-        "warnings"
-      ],
-      "kind": "dataclass",
-      "module": "sprint.engine.plans",
-      "name": "ReplayPlan"
-    },
     "sprint.engine.program.AuxiliaryDiagnostic": {
       "fields": [
         "field_name",

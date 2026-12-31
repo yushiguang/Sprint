@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from threading import Event
 from unittest.mock import Mock
 
-import dspy
 import pytest
+from test_baseline_reuse import _make_gateway
 from test_managed import _FaultyStorage, _make_standard_task, _row
 
 from sprint.engine import (
@@ -20,8 +20,6 @@ from sprint.engine import (
     ExecutionCancelled,
     ExecutionControl,
     ModelProfile,
-    PredictionInput,
-    PredictionStatus,
     ReviewDecision,
     SampleSetPlan,
     SprintEngine,
@@ -53,13 +51,14 @@ class OfflineCase:
 @pytest.fixture
 def local_task() -> tuple[_FaultyStorage, Task]:
     storage = _FaultyStorage(MemoryTaskStorage())
-    engine = SprintEngine(storage=storage)
+    gateway, _ = _make_gateway(["C", "B", "C", "C", "B", "C"], [])
+    engine = SprintEngine(storage=storage, gateway=gateway)
     classification, definition = _make_standard_task(with_rich_policy=False)
     task = engine.tasks.create(
         "offline",
         classification,
         definition=definition,
-        model_profile=ModelProfile(profile_id="local", endpoint_id="stub", model="stub"),
+        model_profile=ModelProfile(profile_id="local", endpoint_id="task-ep", model="stub"),
     )
     return storage, task
 
@@ -75,14 +74,9 @@ def offline(request: pytest.FixtureRequest, local_task: tuple[_FaultyStorage, Ta
         decision = ReviewDecision("tr-1", "completeness", ReviewOutcome.RELABEL, new_label="C")
         plan = task.datasets.apply_reviews([decision], commit_id=COMMIT_ID)
     else:
-        predictions = (
-            PredictionInput("tr-1", dspy.Prediction(label="C"), PredictionStatus.VALID),
-            PredictionInput("tr-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-            PredictionInput("tr-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-        )
-        first = task.replay(predictions, split="train", family_id="one").execute()
+        first = task.evaluate("prog-seed", split="train", family_id="one").execute()
         task = task.refresh()
-        second = task.replay(predictions, split="train", family_id="two").execute()
+        second = task.evaluate("prog-seed", split="train", family_id="two").execute()
         task = task.refresh()
         refs = (first.run_id, second.run_id)
         if request.param == "compare":

@@ -23,13 +23,10 @@ from sprint.engine import (
     GEPAConfig,
     ModelProfile,
     ObserverConfig,
-    PredictionInput,
-    PredictionStatus,
     ReviewDecision,
     RuntimeConfig,
     SampleSetPlan,
     SprintEngine,
-    TargetSignal,
     validate_dataset,
 )
 
@@ -70,7 +67,7 @@ def _chat_response(content: dict[str, Any], model: str = "demo-model") -> dict[s
 
 
 def _build_gateway() -> GatewayConfig:
-    task_answers = iter([{"label": label} for label in "AACA" + "AAC" + "ABC"])
+    task_answers = iter([{"label": label} for label in "BB" + "AACA" + "AAC" + "ABC"])
     reflection_answers = iter([{"new_instruction": "先判断评论是否可以独立理解。"}])
 
     def _respond(request: Any) -> dict[str, Any]:
@@ -146,21 +143,16 @@ def main(path: Path) -> None:
         engine.models.register(reflection_profile)
         task = engine.tasks.create("reviews", classification, model_profile="task-v1")
 
-        prediction = PredictionInput(
-            "t",
-            dspy.Prediction(label="B"),
-            PredictionStatus.VALID,
-            signals={"quality": TargetSignal("teacher", {"A": 0.1, "B": 0.46, "C": 0.44})},
-        )
         reports = []
         for family in ("family-one", "family-two"):
-            reports.append(task.replay([prediction], split="train", family_id=family).execute())
+            reports.append(
+                task.evaluate("prog-seed", split="train", family_id=family).execute()
+            )
             task = task.refresh()
         plan = SampleSetPlan(
             "train",
             DiagnosticPolicy(
                 "review-v1",
-                max_margin={("quality", "teacher"): 0.1},
                 min_support={("quality", "A"): 2},
             ),
             source_refs=tuple(r.run_id for r in reports),

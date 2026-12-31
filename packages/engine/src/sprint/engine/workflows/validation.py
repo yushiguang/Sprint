@@ -65,11 +65,11 @@ def load_program_bundle(
 
 def _history(
     repo: Repository, run_id: str, version: str, *, search: bool
-) -> tuple[RunRecord, Any, ClassificationSpec | None, Repository]:
+) -> tuple[RunRecord, Any, ClassificationSpec, Repository]:
     """Check provenance against immutable roots, not just self-consistent current aliases."""
     run = _entry(repo, "runs", run_id)
     meta = _entry(repo, "run_metadata", run_id)
-    modes = ("search", "run") if search else ("evaluate", "replay")
+    modes = ("search", "run") if search else ("evaluate",)
     if (
         not isinstance(run, RunRecord)
         or run.run_id != run_id or meta.run_id != run_id
@@ -110,16 +110,6 @@ def _history(
         or sealed_run.partial.search.run_id != run_id
     ):
         raise ValueError("Invalid historical search seal")
-    if run.mode == "replay":
-        profile = _entry(repo, "models", meta.model_profile_id)
-        if (
-            run.program_id is not None or meta.spec_id is not None
-            or not isinstance(profile, ModelProfile) or profile.profile_id != meta.model_profile_id
-            or profile.model_fingerprint != meta.model_profile_digest
-        ):
-            raise ValueError("Invalid replay profile binding")
-        _unchanged(repo, sealed, "models", profile.profile_id)
-        return run, meta, None, sealed
 
     if not run.program_id:
         raise ValueError("Missing historical program_id")
@@ -201,7 +191,7 @@ def _score_rows(
     *,
     profile_id: str | None,
 ) -> tuple[PredictionRecord, ...]:
-    """Offline replay using the real split, normalized fields and the original sample policy."""
+    """Offline rescoring using the real split, normalized fields and the original sample policy."""
     if not isinstance(rows, tuple) or not rows or len(rows) != len(partition.examples):
         raise ValueError("Incomplete evidence rows")
     by_id = {}
@@ -332,7 +322,7 @@ def report_evidence(
     dataset: Dataset | None = None, evaluator: SampleEvaluator | None = None,
     baseline: bool = False,
 ) -> EvidenceSource:
-    """Resolve independent reports only. Replay may inform diagnostics, never a seed."""
+    """Resolve verified independent evaluation reports only (no persisted replay)."""
     run_id = ref
     cid = None
     prefix, _, suffix = ref.rpartition(":")
@@ -349,15 +339,12 @@ def report_evidence(
         not isinstance(report, EvaluationReport)
         or report.run_id != run_id or report.dataset_version != version
         or report.split != split or meta.split != split
-        or report.prediction_source != ("program" if run.mode == "evaluate" else "replay")
+        or report.prediction_source != "program"
         or cid is not None and report.candidate_id != cid
-        or spec is not None and (
-            report.candidate_id != spec.candidate_id or report.search_run_id != spec.search_run_id
-        )
+        or report.candidate_id != spec.candidate_id
+        or report.search_run_id != spec.search_run_id
     ):
         raise ValueError("Evidence report run, candidate, prediction_source, split or version mismatch")
-    if run.mode == "replay" and report.search_run_id is not None:
-        _verify_replay_candidate(repo, run, report.search_run_id, report.candidate_id)
     key = f"{run_id}:{report.candidate_id}"
     rows = _entry(repo, "records", key)
     if report.records is not None and report.records != rows:
@@ -368,7 +355,7 @@ def report_evidence(
     dataset, evaluator = _inputs(repo, version, dataset, evaluator)
     checked = _score_rows(
         rows, report.candidate_id, dataset.partition(split), evaluator,
-        profile_id=meta.model_profile_id if spec is not None else None,
+        profile_id=meta.model_profile_id,
     )
     accumulator = EvaluationAccumulator(evaluator.targets)
     accumulator.update(checked)
@@ -418,20 +405,6 @@ def _candidate(search: SearchResult, cid: str) -> SearchCandidate:
     if len(matches) != 1:
         raise ValueError("Missing or ambiguous search candidate")
     return matches[0]
-
-
-def _verify_replay_candidate(
-    repo: Repository, run: RunRecord, source_id: str, cid: str,
-) -> None:
-    # A previously external reference must not become local if that ID is later registered.
-    original = Repository(repo._storage, repo.task_id, run.revision)
-    if source_id not in original.root["runs"]:
-        return
-    source = _entry(original, "runs", source_id)
-    search, meta, sealed = _sealed_search(
-        original, source_id, source.dataset_version, require_success=False, capture=False,
-    )
-    _candidate_bundle(original, sealed, _candidate(search, cid), source_id, meta)
 
 
 def _candidate_bundle(

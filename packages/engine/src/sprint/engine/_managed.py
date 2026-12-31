@@ -139,7 +139,7 @@ class _FeedbackSpec:
 
 @dataclass(frozen=True)
 class _RunMetadata:
-    """Internal persisted provenance for evaluation, replay, and search runs."""
+    """Internal persisted provenance for evaluation and search runs."""
 
     run_id: str
     family_id: str
@@ -613,7 +613,6 @@ class ManagedTasks(ABC):
         self,
         control: Any = None,
         *,
-        replay: bool = False,
         mode: str = "evaluate",
         task_profile: ModelProfile | None = None,
         reflection_profile: ModelProfile | None = None,

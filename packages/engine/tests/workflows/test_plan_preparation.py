@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from threading import Event
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -58,6 +56,8 @@ class _Case:
         put = Mock()
         self.storage.on_put_object = put
         self.storage.commit_attempts.clear()
+        calls_before = len(self.transport.task_requests)
+        refl_before = len(self.transport.reflection_requests)
         plan = prepare(task)
         assert not plan.ok and plan.errors
         with pytest.raises(ValueError):
@@ -65,13 +65,14 @@ class _Case:
         put.assert_not_called()
         assert self.storage.commit_attempts == []  # includes reserve CAS
         assert task.refresh().revision == task.revision
-        assert not self.transport.task_requests and not self.transport.reflection_requests
+        assert len(self.transport.task_requests) == calls_before
+        assert len(self.transport.reflection_requests) == refl_before
 
 
 @pytest.fixture
 def case() -> _Case:
     storage = _FaultyStorage(MemoryTaskStorage())
-    gateway, transport = _make_gateway([], [])
+    gateway, transport = _make_gateway(["A", "B"] * 6, [])
     engine = SprintEngine(storage=storage, gateway=gateway)
     classification, definition = _make_standard_task(include_test=False, with_rich_policy=False)
     classification.dataset.train.pop()  # two rows, so a minibatch of three is invalid
@@ -130,28 +131,25 @@ def _create_twin(engine: SprintEngine, profile: ModelProfile, *, compare: bool) 
     task = engine.tasks.create("twin", _build_task(), model_profile=profile)
     if compare:
         for run in ("one", "two"):
-            task.replay(_twin_rows(), split="validation").execute(control=ExecutionControl(run))
+            task.evaluate("prog-seed", split="validation").execute(control=ExecutionControl(run))
             task = task.refresh()
     return task
 
 
-def _twin_rows() -> tuple[PredictionInput, ...]:
-    return tuple(replace(row, sample_id=f"val-{i}") for i, row in enumerate(_predictions(), 1))
-
-
 @pytest.mark.parametrize("switch_at", ["before-plan", "after-plan"])
 @pytest.mark.parametrize(
-    "action", ["evaluate", "optimize", "replay", "compare", "diagnose", "reviews", "append"]
+    "action", ["evaluate", "optimize", "compare", "diagnose", "reviews", "append"]
 )
 def test_plans_keep_the_task_storage_even_when_revision_and_keys_match(
     action: str, switch_at: str
 ) -> None:
     first, second = _FaultyStorage(MemoryTaskStorage()), _FaultyStorage(MemoryTaskStorage())
-    gateway, transport = _make_gateway(["A", "B"], [])
+    gateway, transport = _make_gateway(["A", "B"] * 4, [])
+    other_gateway, _ = _make_gateway(["A", "B"] * 4, [])
     engine = SprintEngine(storage=first, gateway=gateway)
     original = _create_twin(engine, PROFILE, compare=action == "compare")
     other = _create_twin(
-        SprintEngine(storage=second),
+        SprintEngine(storage=second, gateway=other_gateway),
         replace(PROFILE, model="other-model"),
         compare=action == "compare",
     )
@@ -165,8 +163,6 @@ def test_plans_keep_the_task_storage_even_when_revision_and_keys_match(
         plan = original.evaluate("prog-seed", split="validation")
     elif action == "optimize":
         plan = original.optimize(stop_condition=lambda _: True)
-    elif action == "replay":
-        plan = original.replay(_twin_rows(), split="validation")
     elif action == "compare":
         plan = original.compare(["one", "two"])
     elif action == "diagnose":
@@ -181,6 +177,8 @@ def test_plans_keep_the_task_storage_even_when_revision_and_keys_match(
     if action in ("evaluate", "optimize"):
         assert [r["model"] for r in transport.task_requests] == [PROFILE.model] * 2
         assert plan.model_profile_digest == PROFILE.model_fingerprint
+    elif action == "compare":
+        assert [r["model"] for r in transport.task_requests] == [PROFILE.model] * 4
     else:
         assert not transport.task_requests
     put.assert_not_called()
@@ -382,22 +380,6 @@ def test_route_drift_is_rejected_before_reserve_even_when_both_routes_are_capabl
     assert not storage.commit_attempts and not transport.task_requests
 
 
-@pytest.mark.parametrize("problem", ["missing", "duplicate", "status", "signal", "label"])
-def test_replay_checks_normalized_predictions_before_reserve(case: _Case, problem: str) -> None:
-    first, second = _predictions()
-    rows = {
-        "missing": (first,),
-        "duplicate": (first, second, first),
-        "status": (replace(first, status=PredictionStatus.INVALID_LABEL), second),
-        "signal": (
-            replace(first, signals={"unknown": TargetSignal("task", confidence=0.5)}),
-            second,
-        ),
-        "label": (replace(first, prediction=dspy.Prediction(label="unknown")), second),
-    }[problem]
-    case.assert_invalid(lambda t: t.replay(iter(rows), split="validation"))
-
-
 @pytest.mark.parametrize(
     "example",
     [
@@ -418,9 +400,8 @@ def test_add_samples_validates_the_proposed_snapshot(case: _Case, example: dspy.
 
 
 def test_compare_rejects_different_splits_during_preparation(case: _Case) -> None:
-    validation = case.task.replay(_predictions(), split="validation").execute()
-    train_rows = tuple(replace(p, sample_id=f"tr-{i}") for i, p in enumerate(_predictions(), 1))
-    train = case.task.refresh().replay(train_rows, split="train").execute()
+    validation = case.task.evaluate("prog-seed", split="validation").execute()
+    train = case.task.refresh().evaluate("prog-seed", split="train").execute()
     case.assert_invalid(lambda t: t.compare([validation.run_id, train.run_id]))
 
 
@@ -438,7 +419,7 @@ def test_offline_commit_identity_checked_before_staging(
 ) -> None:
     if action == "compare":
         refs = [
-            case.task.refresh().replay(_predictions(), split="validation").execute().run_id
+            case.task.refresh().evaluate("prog-seed", split="validation").execute().run_id
             for _ in range(2)
         ]
         case.assert_invalid(lambda t: t.compare(refs, commit_id=commit_id))
@@ -508,62 +489,6 @@ def _with_probabilities(probabilities: dict[str, float]) -> tuple[PredictionInpu
     first, second = _predictions()
     signal = TargetSignal("task", probabilities=probabilities)
     return replace(first, signals={"completeness": signal}), second
-
-
-@pytest.mark.parametrize("change_at", ["never", "after-planning", "after-reserve"])
-def test_replay_freezes_prediction_and_signal_for_result_and_key(
-    case: _Case, change_at: str
-) -> None:
-    original = {"A": 0.7, "B": 0.2, "C": 0.1}
-    probabilities = original.copy()
-    rows = _with_probabilities(probabilities)
-    plan = case.task.replay(iter(rows), split="validation")
-    assert plan.ok, plan.errors
-    control = ExecutionControl("replay-snapshot")
-
-    def mutate() -> None:
-        rows[0].prediction.label = "B"
-        probabilities.update(A=0.2, B=0.7)
-
-    if change_at == "after-reserve":
-        reserved, resume = Event(), Event()
-        commit = case.storage.inner.commit_root
-
-        def pause_after_commit(*args: Any, **kwargs: Any) -> int:
-            revision = commit(*args, **kwargs)
-            if kwargs["commit_id"].startswith("reserve:"):
-                reserved.set()
-                assert resume.wait(10), "caller did not release reservation"
-            return revision
-
-        with (
-            patch.object(case.storage.inner, "commit_root", pause_after_commit),
-            ThreadPoolExecutor(max_workers=1) as pool,
-        ):
-            future = pool.submit(plan.execute, control=control)
-            try:
-                assert reserved.wait(10), "worker did not reserve"
-                mutate()
-            finally:
-                resume.set()
-            report = future.result(timeout=10)
-    else:
-        if change_at == "after-planning":
-            mutate()
-        report = plan.execute(control=control)
-
-    first = report.records[0]
-    assert first.predicted == {"completeness": "A"} and report.mean_score == 1.0
-    assert first.signals["completeness"].probabilities == original
-    assert case.task.refresh().results.get(control.run_id).records().items[0] == first
-    # A new request with the original values at the original revision must match the stored key.
-    retry = case.task.replay(_with_probabilities(original), split="validation")
-    case.storage.commit_attempts.clear()
-    assert (
-        retry.execute(control=ExecutionControl(control.run_id)).records_digest
-        == report.records_digest
-    )
-    assert not case.storage.commit_attempts and not case.transport.task_requests
 
 
 def _budget_case(reuse: bool) -> tuple[Task, _ScriptedTransport]:

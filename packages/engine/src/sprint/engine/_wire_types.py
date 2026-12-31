@@ -85,7 +85,6 @@ WIRE_TYPES = (
     ("sprint.engine.plans", "DiagnosticPlan", "dataclass"),
     ("sprint.engine.plans", "EvaluationPlan", "dataclass"),
     ("sprint.engine.plans", "OptimizationPlan", "dataclass"),
-    ("sprint.engine.plans", "ReplayPlan", "dataclass"),
     ("sprint.engine.program", "AuxiliaryDiagnostic", "dataclass"),
     ("sprint.engine.program", "ClassificationProgramSpec", "dataclass"),
     ("sprint.engine.program", "InputSpec", "dataclass"),

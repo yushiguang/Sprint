@@ -26,7 +26,6 @@ from .plans import (
     DiagnosticPlan,
     EvaluationPlan,
     OptimizationPlan,
-    ReplayPlan,
 )
 from .quality import DataQualityReport, validate_dataset
 from .results import PredictionInput, PredictionStatus, TargetSignal
@@ -68,7 +67,6 @@ __all__ = [
     "PredictionInput",
     "PredictionStatus",
     "Program",
-    "ReplayPlan",
     "ReviewDecision",
     "RuntimeConfig",
     "SampleSetPlan",

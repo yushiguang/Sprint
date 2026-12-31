@@ -22,7 +22,7 @@ invariants:
       - tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation
       - tests/workflows/test_plan_preparation.py::test_invalid_preparation_never_writes[no-test]
       - tests/workflows/test_plan_preparation.py::test_run_charges_seed_once_and_tests_all_three_candidates[reuse]
-      - tests/workflows/test_baseline_reuse.py::test_real_test_and_replay_excluded_from_reuse
+      - tests/workflows/test_baseline_reuse.py::test_real_test_excluded_from_reuse
 
   - id: INV-002
     title: 金标与保留字段严禁进入模型输入且强制分组隔离
@@ -54,9 +54,10 @@ invariants:
     statement: >-
       Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = "sprint.engine"、
       SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = "obj:v2:"、TYPE_TAG = "__sprint_type__"）
-      并显式拒绝历史 v1 载荷。编解码器与 Harness 共用显式准入表，ADR-0003 仅批准
-      排除五个误收的运行时类型。其余白名单内建/数据类/枚举的 Schema v2 线协议类型标识
-      必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。
+      并显式拒绝历史 v1 载荷。编解码器与 Harness 共用显式准入表，ADR-0003 批准排除五个
+      误收的运行时类型，ADR-0004 批准移除 ReplayPlan。其余白名单内建/数据类/枚举的
+      Schema v2 线协议类型标识必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change
+      不得删除或重命名。
     rationale: >-
       Schema v2 类型标识直接参与记录摘要、对象信封和幂等性校验；静默重命名或删除会
       破坏持久化任务的可读性与完整性校验。
@@ -226,9 +227,7 @@ invariants:
       - tests/workflows/test_baseline_reuse.py::test_independent_proof_fails_closed_and_retains_auto_warnings[metadata_digest]
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[objectives]
       - tests/workflows/test_classification_parity.py::test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay
-      - tests/workflows/test_plan_preparation.py::test_replay_freezes_prediction_and_signal_for_result_and_key[after-reserve]
       - tests/workflows/test_v2_program_bindings.py::test_new_evidence_from_original_program_requires_current_fingerprint
-      - tests/workflows/test_execution_bindings.py::test_explicit_replay_profile_cannot_invent_a_local_candidate[search]
 
   - id: INV-009
     title: 诊断证据摘要校验与人工裁决成员归属约束
@@ -256,7 +255,6 @@ invariants:
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[equal_score_swap]
       - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[ambiguous]
       - tests/workflows/test_baseline_reuse.py::test_search_requires_original_finish_and_both_sealed_roles[swapped_roles]
-      - tests/workflows/test_baseline_reuse.py::test_diagnostic_rechecks_replay_local_candidate_at_original_revision[s-missing-False]
       - tests/workflows/test_plan_preparation.py::test_invalid_preparation_never_writes[held-out-review]
       - tests/workflows/test_plan_preparation.py::test_valid_review_preserves_the_original_snapshot
 
@@ -281,8 +279,6 @@ invariants:
       - tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration
       - tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance
       - tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow
-      - tests/workflows/test_execution_bindings.py::test_replay_default_follows_the_actual_candidate_program_without_a_gateway
-      - tests/workflows/test_execution_bindings.py::test_replay_persists_an_inline_model_and_distinguishes_equal_behavior_ids
       - tests/workflows/test_execution_bindings.py::test_auto_decision_and_roles_survive_reopening_and_redelivery[True]
       - tests/workflows/test_execution_bindings.py::test_role_snapshots_resolve_in_a_fresh_process_without_catalog_or_gateway
       - tests/workflows/test_v2_program_bindings.py::test_original_v2_digest_does_not_authorize_a_different_declaration[options0]
@@ -322,7 +318,7 @@ invariants:
     title: run_id 幂等执行与并发竞争单次计费
     severity: critical
     statement: >-
-      在 search、run、evaluate 或 replay 工作流中对同一逻辑 run_id 进行重试或并发
+      在 search、run 或 evaluate 工作流中对同一逻辑 run_id 进行重试或并发
       竞争时，只有一次执行可触发模型工作。请求键必须绑定原修订、输入与配置快照、
       角色模型 ID 与摘要及复用决策；同一 run_id 携带冲突参数必须被拒绝。网关
       必须按逻辑请求汇总重试，对 attempt 去重并检测冲突。
@@ -337,12 +333,10 @@ invariants:
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[search]
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]
-      - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]
       - tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection
       - tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel
       - tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation
       - tests/workflows/test_execution_bindings.py::test_runtime_pinned_for_execution_and_redelivery[evaluate]
-      - tests/workflows/test_execution_bindings.py::test_replay_persists_an_inline_model_and_distinguishes_equal_behavior_ids
       - tests/workflows/test_execution_bindings.py::test_auto_decision_and_roles_survive_reopening_and_redelivery[False]
       - tests/workflows/test_execution_bindings.py::test_reflection_validated_independently_before_reserve[same-endpoint]
       - tests/workflows/test_plan_preparation.py::test_dynamic_route_resolves_once_per_endpoint_before_reserve_and_never_on_retry[run]
@@ -351,7 +345,6 @@ invariants:
       - tests/workflows/test_execution_bindings.py::test_redelivery_rejects_forged_finish_after_failed_post_test
       - tests/workflows/test_execution_bindings.py::test_search_redelivery_hydrates_only_from_finish_snapshot[run]
       - tests/workflows/test_execution_bindings.py::test_redelivery_requires_a_matching_finish_commit[missing]
-      - tests/workflows/test_plan_preparation.py::test_replay_freezes_prediction_and_signal_for_result_and_key[after-planning]
       - tests/workflows/test_classification_parity.py::test_concurrent_candidate_reports_and_both_trace_sinks_match_worker_attempts
       - tests/unit/test_runtime_gateway.py::test_pre_send_credential_failure_records_no_http_attempt_or_exchange
 
@@ -453,6 +446,7 @@ invariants:
       - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[ObserverConfig]
       - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[ModelCallExchange]
       - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[InterceptedExchange]
+      - tests/unit/test_storage_codec.py::test_removed_replay_plan_wire_envelope_fails_closed_and_stateless_eval_preserved
       - tests/unit/test_storage_codec.py::test_explicit_policy_extension_reads_original_v2_scorer
       - tests/unit/test_storage_codec.py::test_task_load_reads_original_v2_policy_with_explicit_scorer
       - tests/unit/test_storage_codec.py::test_policy_protocol_cannot_override_reserved_extension_id_or_base

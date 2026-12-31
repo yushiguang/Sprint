@@ -68,7 +68,6 @@ from sprint.engine.results import (
     EvaluationResult,
     OptimizationResult,
     PredictionInput,
-    PredictionStatus,
     RuntimeStatistics,
     SearchCandidate,
     SearchIterationRecord,
@@ -141,18 +140,16 @@ class FakeControl:
 
 
 class FakeContext:
-    """Test double matching the _context(control=None, *, replay=False, mode='evaluate') protocol."""
+    """Test double matching the _context(control=None, *, mode='evaluate') protocol."""
 
     def __init__(
         self,
         *,
         control: FakeControl | None = None,
-        replay: bool = False,
         predict_fn: Callable[[dspy.Module, dspy.Example], dspy.Prediction] | None = None,
     ) -> None:
         self.control = control or FakeControl()
         self.run_id = self.control.run_id
-        self.replay = replay
         self._predict_fn = predict_fn
         self.task_requests = 0
         self.reflection_requests = 0
@@ -238,12 +235,11 @@ class HarnessEngine(ManagedTasks):
         self,
         control: Any = None,
         *,
-        replay: bool = False,
         mode: str = "evaluate",
         task_profile: ModelProfile | None = None,
         reflection_profile: ModelProfile | None = None,
     ) -> FakeContext:
-        ctx = FakeContext(control=control, replay=replay, predict_fn=self._predict_fn)
+        ctx = FakeContext(control=control, predict_fn=self._predict_fn)
         self.contexts.append(ctx)
         return ctx
 
@@ -315,32 +311,6 @@ class HarnessEngine(ManagedTasks):
             program_id=program_id,
             split=split,
             dataset_version=dataset_version,
-            expected_revision=expected_revision,
-            family_id=family_id,
-            control=control,
-        )
-
-    def replay_predictions(
-        self,
-        task_id: str,
-        *,
-        predictions: Iterable[PredictionInput],
-        split: str,
-        dataset_version: str | None = None,
-        candidate_ref: tuple[str, str] | None = None,
-        expected_revision: int | None = None,
-        family_id: str | None = None,
-        control: Any = None,
-    ) -> EvaluationReport:
-        from sprint.engine.workflows.evaluation import replay_predictions as _wf_replay
-
-        return _wf_replay(
-            self,
-            task_id,
-            predictions=predictions,
-            split=split,
-            dataset_version=dataset_version,
-            candidate_ref=candidate_ref,
             expected_revision=expected_revision,
             family_id=family_id,
             control=control,
@@ -940,11 +910,6 @@ def test_holdout_rejects_rows_used_in_earlier_search() -> None:
         engine.evaluate_program(
             "holdout", program_id=search.baseline.program_id, split="test", dataset_version="v2"
         )
-    with pytest.raises(DatasetValidationError):
-        engine.replay_predictions(
-            "holdout", split="test", dataset_version="v2", candidate_ref=(search.run_id, "0"),
-            predictions=[PredictionInput("tr-1", dspy.Prediction(label="A"), PredictionStatus.VALID)],
-        )
     assert engine.load_task("holdout").revision == repo.revision
 
 
@@ -1295,53 +1260,44 @@ def test_eval_replay_family_id_default_diagnose_and_sample_plan() -> None:
     assert eval_rep.records is not None
     assert len(eval_rep.records) == 3
 
-    # 2. replay_predictions works with NO LMs and defaults to the same conservative family_id.
-    replay_engine = HarnessEngine(storage=storage, task_lm=None, reflection_lm=None)
-    replay_preds = (
-        PredictionInput("tr-1", dspy.Prediction(label="C"), PredictionStatus.VALID),
-        PredictionInput("tr-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-        PredictionInput("tr-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
-    replay_same_fam = replay_engine.replay_predictions(
-        "diag-task", predictions=replay_preds, split="train"
-    )
-    assert replay_engine.contexts[-1].replay is True
-    assert replay_same_fam.prediction_source == "replay"
+    # 2. evaluate_program with default family_id (same conservative family) -> 1 family only.
+    eval_same_fam = engine.evaluate_program("diag-task", program_id="prog-seed", split="train")
+    assert eval_same_fam.prediction_source == "program"
 
     # Diagnose with the two default-family runs: must NOT trigger CONSISTENT_DISAGREEMENT!
     diag_policy = DiagnosticPolicy(version="diag-v1", min_sources=2)
     plan_same = SampleSetPlan(
         split="train",
         policy=diag_policy,
-        source_refs=(eval_rep.run_id, replay_same_fam.run_id),
+        source_refs=(eval_rep.run_id, eval_same_fam.run_id),
         reference=(eval_rep.run_id, eval_rep.candidate_id),
     )
-    diag_same = replay_engine.diagnose("diag-task", plan=plan_same)
+    diag_same = engine.diagnose("diag-task", plan=plan_same)
     assert diag_same.sample_sets.ref is not None
     assert diag_same.review_items[0].supporting_family_count == 1
     assert diag_same.review_items[0].reasons == ("DISAGREEMENT",)
     assert diag_same.sample_sets.counts.get(("completeness", "SUSPECTED_LABEL"), 0) == 0
 
-    # 3. Replay with a DISTINCT explicit family_id -> 2 independent families -> SUSPECTED_LABEL!
-    replay_other_fam = replay_engine.replay_predictions(
+    # 3. evaluate_program with a DISTINCT explicit family_id -> 2 independent families -> SUSPECTED_LABEL!
+    eval_other_fam = engine.evaluate_program(
         "diag-task",
-        predictions=replay_preds,
+        program_id="prog-seed",
         split="train",
         family_id="independent-family-b",
     )
     plan_two_fam = SampleSetPlan(
         split="train",
         policy=diag_policy,
-        source_refs=(eval_rep.run_id, replay_other_fam.run_id),
+        source_refs=(eval_rep.run_id, eval_other_fam.run_id),
         reference=(eval_rep.run_id, eval_rep.candidate_id),
     )
-    diag_two = replay_engine.diagnose("diag-task", plan=plan_two_fam)
+    diag_two = engine.diagnose("diag-task", plan=plan_two_fam)
     assert diag_two.review_items[0].supporting_family_count == 2
     assert diag_two.review_items[0].reasons == ("CONSISTENT_DISAGREEMENT",)
     assert diag_two.sample_sets.counts[("completeness", "SUSPECTED_LABEL")] == 1
 
     # Query via TaskView.samples and TaskView.diagnostics using the published ref.
-    view = replay_engine.load_task("diag-task")
+    view = engine.load_task("diag-task")
     ss_ref = diag_two.sample_sets.ref
     assert ss_ref is not None
     suspected = view.samples.query(
@@ -1356,7 +1312,7 @@ def test_eval_replay_family_id_default_diagnose_and_sample_plan() -> None:
     assert opt_search.sample_sets is not None
     assert opt_search.sample_sets.members is None
     assert opt_search.sample_sets.ref is not None
-    view_after = replay_engine.load_task("diag-task")
+    view_after = engine.load_task("diag-task")
     assert view_after.runs.get(opt_search.run_id).has_sample_sets is True
     queried = view_after.samples.query(
         ref=opt_search.sample_sets.ref,
@@ -1375,17 +1331,23 @@ def test_eval_replay_family_id_default_diagnose_and_sample_plan() -> None:
 def test_apply_reviews_and_add_samples_workflow() -> None:
     storage = MemoryTaskStorage()
     task, definition = _make_standard_task(trust="TRUSTED")
-    engine = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=object())
+
+    def _disagree_on_tr1(program: dspy.Module, example: dspy.Example) -> dspy.Prediction:
+        if example["sample_id"] == "tr-1":
+            return dspy.Prediction(label="C")
+        return dspy.Prediction(label=example["label"])
+
+    engine = HarnessEngine(
+        storage=storage,
+        task_lm=object(),
+        reflection_lm=object(),
+        predict_fn=_disagree_on_tr1,
+    )
     engine.create_task("snap-task", task, definition=definition)
 
     # Create two-family disagreement on tr-1 so tr-1 gets SUSPECTED_LABEL.
-    preds = (
-        PredictionInput("tr-1", dspy.Prediction(label="C"), PredictionStatus.VALID),
-        PredictionInput("tr-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-        PredictionInput("tr-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
-    r1 = engine.replay_predictions("snap-task", predictions=preds, split="train", family_id="fam-1")
-    r2 = engine.replay_predictions("snap-task", predictions=preds, split="train", family_id="fam-2")
+    r1 = engine.evaluate_program("snap-task", program_id="prog-seed", split="train", family_id="fam-1")
+    r2 = engine.evaluate_program("snap-task", program_id="prog-seed", split="train", family_id="fam-2")
     plan = SampleSetPlan(
         split="train",
         policy=DiagnosticPolicy(version="d1", min_sources=2),
@@ -1687,38 +1649,22 @@ def test_evaluate_and_replay_idempotency_conflict_and_unconfirmed_commit() -> No
         )
     assert engine.evaluate_calls == 1
 
-    # Replay idempotency & conflict detection.
-    preds = (
-        PredictionInput("te-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
-        PredictionInput("te-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-        PredictionInput("te-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
-    r1 = engine.replay_predictions(
-        "eval-idem", predictions=preds, split="test", control=FakeControl(run_id="rep-1")
-    )
-    calls_after_r1 = engine.evaluate_calls
-    r2 = engine.replay_predictions(
-        "eval-idem", predictions=preds, split="test", control=FakeControl(run_id="rep-1")
-    )
-    assert r2.exact_match_accuracy == r1.exact_match_accuracy
-    assert r2.records is not None and len(r2.records) == 3
-    assert engine.evaluate_calls == calls_after_r1
-
-    with pytest.raises(CommitConflictError):
-        engine.replay_predictions(
-            "eval-idem",
-            predictions=preds,
-            split="test",
-            family_id="other-fam",
-            control=FakeControl(run_id="rep-1"),
-        )
-    assert engine.evaluate_calls == calls_after_r1
-
 
 def test_apply_reviews_noop_isolation_contrast_groups_and_idempotent_commit_id() -> None:
     storage = MemoryTaskStorage()
     task, definition = _make_standard_task(trust="TRUSTED")
-    engine = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=object())
+
+    def _disagree_on_tr1(program: dspy.Module, example: dspy.Example) -> dspy.Prediction:
+        if example["sample_id"] == "tr-1":
+            return dspy.Prediction(label="C")
+        return dspy.Prediction(label=example["label"])
+
+    engine = HarnessEngine(
+        storage=storage,
+        task_lm=object(),
+        reflection_lm=object(),
+        predict_fn=_disagree_on_tr1,
+    )
     created = engine.create_task("iso-task", task, definition=definition)
 
     # No-op apply_reviews (no decisions, no sample_set_ref) reuses snapshot without bumping revision.
@@ -1730,13 +1676,8 @@ def test_apply_reviews_noop_isolation_contrast_groups_and_idempotent_commit_id()
 
     # Two distinct families disagree on tr-1 -> tr-1 gets SUSPECTED_LABEL.
     # Contrast group cg-1 references (tr-1, tr-2); isolating tr-1 must drop incomplete cg-1!
-    preds = (
-        PredictionInput("tr-1", dspy.Prediction(label="C"), PredictionStatus.VALID),
-        PredictionInput("tr-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-        PredictionInput("tr-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
-    r1 = engine.replay_predictions("iso-task", predictions=preds, split="train", family_id="f1")
-    r2 = engine.replay_predictions("iso-task", predictions=preds, split="train", family_id="f2")
+    r1 = engine.evaluate_program("iso-task", program_id="prog-seed", split="train", family_id="f1")
+    r2 = engine.evaluate_program("iso-task", program_id="prog-seed", split="train", family_id="f2")
     plan = SampleSetPlan(
         split="train",
         policy=DiagnosticPolicy(version="d1", min_sources=2),
@@ -1899,7 +1840,7 @@ def test_optimize_invalid_sample_plan_prevents_search() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("op", ["search", "run", "evaluate", "replay"])
+@pytest.mark.parametrize("op", ["search", "run", "evaluate"])
 def test_concurrent_same_run_id_barrier_race_bills_once(op: str) -> None:
     inner = MemoryTaskStorage()
     barrier = threading.Barrier(2, timeout=5.0)
@@ -1923,11 +1864,6 @@ def test_concurrent_same_run_id_barrier_race_bills_once(op: str) -> None:
         )
         for _ in range(2)
     ]
-    preds = (
-        PredictionInput("te-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
-        PredictionInput("te-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-        PredictionInput("te-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
 
     outcomes: list[tuple[str, Any]] = []
     lock = threading.Lock()
@@ -1942,18 +1878,10 @@ def test_concurrent_same_run_id_barrier_race_bills_once(op: str) -> None:
                     expected_revision=created.revision,
                     control=ctrl,
                 )
-            elif op == "evaluate":
+            else:
                 res = eng.evaluate_program(
                     f"race-{op}",
                     program_id="prog-seed",
-                    split="test",
-                    expected_revision=created.revision,
-                    control=ctrl,
-                )
-            else:
-                res = eng.replay_predictions(
-                    f"race-{op}",
-                    predictions=preds,
                     split="test",
                     expected_revision=created.revision,
                     control=ctrl,
@@ -2050,113 +1978,6 @@ def test_prepare_success_bars_cancel_during_commit_and_idempotent_committed() ->
     assert view_pre.runs.get("run-cancel-pre-prep").status == "CANCELLED"
     with pytest.raises(ObjectNotFoundError):
         view_pre.results.get("run-cancel-pre-prep")
-
-
-def test_replay_failure_writing_success_run_record_resets_mutated_root() -> None:
-    inner = MemoryTaskStorage()
-    task, definition = _make_standard_task()
-    HarnessEngine(storage=inner).create_task("reset-task", task, definition=definition)
-
-    run_id = "replay-fail-runrec"
-    injected = {"raised": False}
-
-    def _fail_on_success_run_record(task_id: str, key: str, data: bytes) -> None:
-        if (
-            not injected["raised"]
-            and b'"RunRecord"' in data
-            and b'"SUCCEEDED"' in data
-            and run_id.encode() in data
-        ):
-            injected["raised"] = True
-            raise RuntimeError("simulated disk error writing SUCCEEDED RunRecord")
-
-    faulty = _FaultyStorage(inner, on_put_object=_fail_on_success_run_record)
-    engine = HarnessEngine(storage=faulty)
-    preds = (
-        PredictionInput("te-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
-        PredictionInput("te-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-        PredictionInput("te-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
-
-    with pytest.raises(ExecutionFailed):
-        engine.replay_predictions(
-            "reset-task",
-            predictions=preds,
-            split="test",
-            control=FakeControl(run_id=run_id),
-        )
-    assert injected["raised"] is True
-
-    # Verify root was reset to last committed revision before staging terminal FAILED:
-    # neither unconfirmed result nor unconfirmed prediction records were published!
-    view = engine.load_task("reset-task")
-    assert view.active_run_id is None
-    assert view.runs.get(run_id).status == "FAILED"
-    with pytest.raises(ObjectNotFoundError):
-        view.results.get(run_id)
-
-    raw_row = inner.read_root("reset-task")
-    assert raw_row is not None
-    raw_root = json.loads(raw_row[1].decode("utf-8"))["root"]
-    assert run_id not in raw_root["results"]
-    assert f"{run_id}:0" not in raw_root.get("records", {})
-
-
-def test_replay_candidate_ref_colon_collision_rejected_before_registration() -> None:
-    storage = MemoryTaskStorage()
-    task, definition = _make_standard_task()
-    engine = HarnessEngine(storage=storage)
-    engine.create_task("delim-task", task, definition=definition)
-
-    preds_a = (
-        PredictionInput("te-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
-        PredictionInput("te-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-        PredictionInput("te-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
-    # run_id MAY contain ':'; simple non-colon candidate_id '0' succeeds.
-    rep_a = engine.replay_predictions(
-        "delim-task",
-        predictions=preds_a,
-        split="test",
-        candidate_ref=("search:with:colons", "0"),
-        control=FakeControl(run_id="run:a"),
-    )
-    assert rep_a.run_id == "run:a"
-    assert rep_a.candidate_id == "0"
-    assert rep_a.exact_match_accuracy == 1.0
-    rev_after_a = engine.load_task("delim-task").revision
-
-    # Attempt record key collision: run_id="run" + candidate_id="a:0" would collide on "run:a:0"!
-    preds_bad = (
-        PredictionInput("te-1", dspy.Prediction(label="C"), PredictionStatus.VALID),
-        PredictionInput("te-2", dspy.Prediction(label="C"), PredictionStatus.VALID),
-        PredictionInput("te-3", dspy.Prediction(label="A"), PredictionStatus.VALID),
-    )
-    with pytest.raises(ValueError, match="':'"):
-        engine.replay_predictions(
-            "delim-task",
-            predictions=preds_bad,
-            split="test",
-            candidate_ref=("search:with:colons", "a:0"),
-            control=FakeControl(run_id="run"),
-        )
-
-    # Rejected BEFORE replay registration: revision unchanged, 'run' not registered, 'run:a' intact!
-    view = engine.load_task("delim-task")
-    assert view.revision == rev_after_a
-    with pytest.raises(ObjectNotFoundError):
-        view.runs.get("run")
-    recs = view.results.get("run:a").records().items
-    assert len(recs) == 3
-    assert all(r.score == 1.0 for r in recs)
-
-    # Metadata for "0" must not shadow candidate "0" of run "meta".
-    for run_id, preds in (("meta", preds_a), ("0", preds_bad)):
-        engine.replay_predictions(
-            "delim-task", predictions=preds, split="test", control=FakeControl(run_id=run_id)
-        )
-    first = engine.load_task("delim-task").results.get("meta")
-    assert first.records().items == recs
 
 
 # ---------------------------------------------------------------------------

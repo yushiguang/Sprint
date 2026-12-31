@@ -23,7 +23,6 @@ __all__ = [
     "DiagnosticPlan",
     "EvaluationPlan",
     "OptimizationPlan",
-    "ReplayPlan",
 ]
 
 
@@ -135,30 +134,6 @@ class OptimizationPlan:
     def execute(
         self, *, control: ExecutionControl | None = None
     ) -> SearchResult | OptimizationResult:
-        _ensure_executable(self.ok, self.errors)
-        assert self._executor is not None
-        return self._executor(control)
-
-
-@dataclass(frozen=True)
-class ReplayPlan:
-    """Preflight plan for ``task.replay(...)`` executed synchronously via ``.execute()``."""
-
-    ok: bool
-    errors: tuple[str, ...]
-    warnings: tuple[str, ...]
-    task_id: str
-    revision: int
-    dataset_version: str
-    split: str
-    prediction_count: int = 0
-    candidate_ref: tuple[str, str] | None = None
-    estimated_task_calls: int = 0
-    _executor: Callable[[ExecutionControl | None], Any] | None = field(
-        default=None, repr=False, compare=False
-    )
-
-    def execute(self, *, control: ExecutionControl | None = None) -> EvaluationReport:
         _ensure_executable(self.ok, self.errors)
         assert self._executor is not None
         return self._executor(control)

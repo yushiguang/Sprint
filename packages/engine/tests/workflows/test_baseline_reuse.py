@@ -25,8 +25,6 @@ from sprint.engine import (
     GatewayConfig,
     GEPAConfig,
     ModelProfile,
-    PredictionInput,
-    PredictionStatus,
     RuntimeConfig,
     SampleSetPlan,
     SprintEngine,
@@ -383,54 +381,36 @@ def test_search_requires_original_finish_and_both_sealed_roles(damage: str) -> N
     assert len(transport.task_requests) == 6
 
 
-@pytest.mark.parametrize(("source", "candidate", "valid"), [
-    ("s", "0", True), ("s", "missing", False), ("independent", "0", False),
-    ("external", "42", True),
-])
-def test_diagnostic_rechecks_replay_local_candidate_at_original_revision(
-    monkeypatch: pytest.MonkeyPatch, source: str, candidate: str, valid: bool,
-) -> None:
-    _, task, transport = _fixture()
-    _capture(task)
-    task.refresh().evaluate("prog-seed", split="train").execute(
-        control=ExecutionControl("independent")
-    )
-    original = SprintEngine._evaluate
-
-    # Simulate historical output from a writer that skipped local candidate validation.
-    def legacy_replay(*args: Any, **kwargs: Any) -> Any:
-        kwargs["candidate_ref"] = (source, candidate)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(SprintEngine, "_evaluate", legacy_replay)
-    report = task.refresh().replay(
-        (PredictionInput("tr-1", dspy.Prediction(label="A"), PredictionStatus.VALID),),
-        split="train", candidate_ref=("s", "0"),
-    ).execute()
-    monkeypatch.setattr(SprintEngine, "_evaluate", original)
-    if source == "external":
-        # A later local run with this ID must not retroactively change the source.
-        task.refresh().evaluate("prog-seed", split="train").execute(control=ExecutionControl(source))
-    plan = task.refresh().diagnose(SampleSetPlan(
-        split="train", policy=DiagnosticPolicy("v1"), source_refs=(report.run_id,),
-    ))
-    assert plan.ok is valid
-    assert len(transport.task_requests) == (8 if source == "external" else 7)
-
-
-def test_real_test_and_replay_excluded_from_reuse() -> None:
+def test_real_test_excluded_from_reuse() -> None:
     _, task, transport = _fixture()
     test = task.evaluate("prog-seed", split="test").execute()
-    replay = task.refresh().replay(
-        tuple(PredictionInput(sid, dspy.Prediction(label="A"), PredictionStatus.VALID)
-              for sid in ("val-1", "val-2")),
-        split="validation",
-    ).execute()
     task = task.refresh()
     assert not task.optimize(baseline_evaluation=test.run_id).ok
-    assert not task.optimize(baseline_evaluation=replay.run_id).ok
     assert not task.optimize().baseline_reuse.reused
     assert len(transport.task_requests) == 1
+
+
+def test_persisted_replay_mode_rejected_by_diagnosis_and_reuse() -> None:
+    storage, task, transport = _fixture()
+    report = task.evaluate("prog-seed", split="train").execute()
+    val_report = task.refresh().evaluate("prog-seed", split="validation").execute()
+    calls = len(transport.task_requests)
+    repo = Repository(storage, "proof")
+    for rep in (report, val_report):
+        run = repo.get(repo.root["runs"][rep.run_id])
+        stored = repo.get(repo.root["results"][rep.run_id])
+        repo.root["runs"][rep.run_id] = repo.put(dataclasses.replace(run, mode="replay"))
+        repo.root["results"][rep.run_id] = repo.put(
+            dataclasses.replace(stored, prediction_source="replay")
+        )
+    repo.commit(repo.revision, commit_id="craft-replay")
+    task = task.refresh()
+    plan = task.diagnose(
+        SampleSetPlan(split="train", policy=DiagnosticPolicy("v1"), source_refs=(report.run_id,))
+    )
+    assert not plan.ok
+    assert not task.optimize(baseline_evaluation=val_report.run_id).ok
+    assert len(transport.task_requests) == calls
 
 
 def test_failure_keeps_exception_chain_out_of_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
