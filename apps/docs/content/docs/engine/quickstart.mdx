@@ -7,7 +7,7 @@ description: sprint-engine v0.2.0 的安装方式、v0.1→v0.2 迁移说明与�
 
 ## 安装方式
 
-`sprint-engine` 仅声明 `dspy==3.5.1` 与 `gepa==0.1.4` 两个运行期依赖（内置 `ModelGateway` 复用 `dspy.lm15`，零新增依赖），要求 **CPython 3.12**（`>=3.12,<3.13`），尚未发布到公共包索引。
+`sprint-engine` 仅声明 `dspy==3.5.1` 与 `gepa==0.1.4` 两个运行期依赖（采用宿主注入 `ModelGateway` 端口，内部薄桥复用 `dspy.lm15`，零新增依赖），要求 **CPython 3.12**（`>=3.12,<3.13`），尚未发布到公共包索引。
 
 ### 1. 同仓本地联调（Editable）
 
@@ -45,21 +45,22 @@ python -m pip install 'sprint-engine @ git+https://github.com/yushiguang/Sprint.
 
 ### 从 v0.1 / 旧版迁移
 
-- **入口与网关**：`OptimizationEngine(..., task_lm=..., reflection_lm=...)` 已替换为 `SprintEngine(storage=..., gateway=GatewayConfig(...), runtime=..., observer=...)`；外部 `dspy.LM` 注入已移除。
-- **三层领域模型**：原规则概念 `ProgramAsset` 拆分为 `ClassificationSpec`（不可变规则与签名契约）、`ModelProfile`（纯 JSON 模型行为配置，不含密钥与 URL）与 `Program`（可执行绑定 `ClassificationSpec × ModelProfile`）。
+- **入口与网关（ADR-0006）**：`OptimizationEngine(..., task_lm=..., reflection_lm=...)` 已替换为 `SprintEngine(storage=..., gateway=host_gateway, runtime=..., observer=...)`。引擎不再内置 OpenAI/Azure HTTP 网关、重试循环或 `engine.models` 目录；调用方需实现 2 方法 `ModelGateway` 协议（`describe(model_id) -> ModelCapabilities` 与 `complete(request: ModelRequest) -> ModelResponse`）。
+- **模型无关建档与引擎生成 ID（ADR-0005 / ADR-0006）**：原规则概念 `ProgramAsset` 拆分为 `ClassificationSpec`（不可变规则与签名契约）与 `Program`（内嵌 `(model_id, InferenceSpec)`）。`engine.tasks.create(classification_task)` 不再接收模型或主键参数，由引擎生成并返回 `task.task_id` 与 `task.definition.seed_spec_id`；`task.programs.create(spec_id, model_id, inference=InferenceSpec(...))` 生成并返回 `prog.program_id`。
+- **移除持久化回放（ADR-0004）**：持久化 `task.replay(...)` 与 `ReplayPlan` 已移除；外部预测离线评分与诊断请改用无状态、零 LM、不写存储的 `DatasetEvaluator.evaluate_predictions(...)` 与 `diagnose_dataset(...)`。
 - **两阶段执行**：所有写操作与执行方法均挂载在面向对象 `Task` 句柄上，默认返回只读 `Plan`，必须显式调用同步的 `.execute(control=...)`（`v0.2` 不内置异步 `.submit()`）。
 - **Schema v2 净升级**：`SCHEMA_VERSION` 升级至 `2`（`OBJECT_REF_PREFIX = "obj:v2:"`、`TYPE_TAG = "__sprint_type__"`、`_WIRE_PACKAGE = "sprint.engine"`），按 ADR-0002 不提供 v1 持久化数据兼容或迁移工具。
 - **PEP 420 命名空间**：发行包名仍为 `sprint-engine`，导入前缀为 `sprint.engine`，`src/sprint/` 下严禁添加 `__init__.py`。
 
 ## 五步接入流程
 
-### 第 1 步：实现存储、配置内置 `ModelGateway` 与注册 `ModelProfile`
+### 第 1 步：实现存储与宿主 2 方法 `ModelGateway` 端口
 
-业务侧实现 `TaskStorage` 的五个原子操作（可选实现 `ListableTaskStorage.list_tasks(cursor, limit)` 以支持 `engine.tasks.list()`，示例见 `packages/engine/examples/sqlite_storage.py`）。通过 `GatewayConfig` 在运行时注入端点路由与凭据（支持静态 `endpoints` 或按需解密 KMS 凭据的 `endpoint_resolver`）：
+业务侧实现 `TaskStorage` 的五个原子操作（可选实现 `ListableTaskStorage.list_tasks(cursor, limit)` 以支持 `engine.tasks.list()`，示例见 `packages/engine/examples/sqlite_storage.py`），并注入实现 `ModelGateway` 协议的宿主网关（零网络示例见 `packages/engine/examples/offline.py`）：
 
-- `EndpointConfig` 支持 `protocol`（`"openai-chat"` / `"openai-responses"` / `"azure-openai"`）、`path_mode`（`"direct"` 或 `"azure-deployment"`）、`auth_header`（`"bearer"` 或 `"api-key"`）、可选 `api_version`、`default_headers` 与可注入 `SyncTransport`。
-- `engine.models.register(ModelProfile(...))` 仅持久化模型行为参数与指纹（`INV-015` 禁止在 `ModelProfile` 中写入 `api_key`、`base_url`、`headers` 或 `token`）。
-- 通过 `observer=ObserverConfig(trace_sink=...)` 可选挂载内存级脱敏交换追踪回调（自动剥离 `Authorization`、`api-key`、`cookie` 等敏感请求头）；存储默认不落盘完整请求/响应正文。
+- `describe(model_id: str) -> ModelCapabilities`：返回纯数据能力声明（`supports_response_schema`、`revision`、可选 `param_specs` 边界），线程安全、零网络 I/O。
+- `complete(request: ModelRequest) -> ModelResponse`：宿主侧自管鉴权、重试、限流、超时与原始 HTTP 日志；基础设施错误抛 `ModelGatewayError`，取消抛 `ModelRequestCancelled`。
+- `InferenceSpec` 仅保存纯 JSON 解码参数（如 `temperature`、`top_p`、`max_tokens`、`reasoning_effort`、`seed`、`stop` 等），不含密钥、URL 或请求头。引擎按 `AttemptRecord` 仅落盘逻辑请求数、`attempt_count` 与 `TokenUsage`（`INV-014` / `INV-015`）。
 
 ### 第 2 步：建档与零推理数据预检（`validate_dataset`）
 
@@ -69,10 +70,11 @@ python -m pip install 'sprint-engine @ git+https://github.com/yushiguang/Sprint.
 
 ### 第 3 步：两阶段同步执行（`Plan -> execute()`）与基线验证复用
 
-调用 `task.evaluate(...)`、`task.optimize(...)`、`task.replay(...)`、`task.compare(...)` 或 `task.diagnose(...)` 均先执行零推理只读预检，返回冻结的 `Plan` 对象（`EvaluationPlan`、`OptimizationPlan` 等，含 `ok`、`errors`、`warnings`、`revision`、复用与预算明细）。确认无误后调用**同步**方法 `plan.execute(control=...)`：
+调用 `task.evaluate(prog.program_id, split=...)`、`task.optimize(prog.program_id, mode=..., reflection_model_id=..., reflection_inference=...)`、`task.compare(...)` 或 `task.diagnose(...)` 均先执行零推理只读预检（含 `validate_inference` 参数边界校验），返回冻结的 `Plan` 对象（`EvaluationPlan`、`OptimizationPlan` 等，含 `ok`、`errors`、`warnings`、`revision`、复用与预算明细）。外部预测离线评分请直接调用无状态的 `DatasetEvaluator.evaluate_predictions(...)`。确认无误后调用**同步**方法 `plan.execute(control=...)`：
 
 - **强制修订绑定**：`plan.execute()` 自动携带 `expected_revision = plan.revision`；若规划与执行之间任务发生并发修改，`Commit 1 (reserve)` 会在任何模型调用前以 `RevisionConflictError` 快速失败（`INV-004`）。
-- **Scope I 基线验证复用**：`task.optimize(..., baseline_evaluation="auto" | "<ref>" | None)` 默认（`"auto"`）扫描固定修订快照内匹配 `(program_id, model_profile_digest, dataset_version)` 的最新 `SUCCEEDED` 验证记录（独立 `evaluate` 报告或 `search:<run_id>:<cid>`）。
+- **反思隔离（`INV-006`）**：`reflection_model_id` 与 `reflection_inference` 仅用于反思请求（`response_format="text"`），反思模型不会看到或修改 `Program` 内嵌的 `(model_id, inference)`。
+- **Scope I 基线验证复用**：`task.optimize(..., baseline_evaluation="auto" | "<ref>" | None)` 默认（`"auto"`）扫描固定修订快照内匹配 `(program_id, model_fingerprint, dataset_version)` 的最新 `SUCCEEDED` 验证记录（独立 `evaluate` 报告或 `search:<run_id>:<cid>`）。
   - 复用前经 `SampleEvaluator` 离线复算（0 LM 调用，`INV-008` / `INV-013`），并通过 GEPA 适配器拦截跳过种子候选的首次全量验证。
   - **预算释放**：复用的种子验证不计入 `max_metric_calls`，引擎内部对停止器与统计值扣除偏移量，将 100% 搜索预算留给探索。
 - **并发与按需采集**：使用 `RuntimeConfig(num_threads=4, evaluation_num_threads=8, capture_search_predictions=True)` 分别控制搜索与独立评价并发度，并按需采集 `validation` 全验预测。
@@ -91,7 +93,7 @@ python -m pip install 'sprint-engine @ git+https://github.com/yushiguang/Sprint.
 
 #### 真实试验（Pilot）前检查清单
 
-- 冻结授权数据、实体分组隔离规则、`ClassificationSpec`、`ModelProfile`、`Program`、评价指标与预算，分别为搜索和独立评价配置网关硬限额。
+- 冻结授权数据、实体分组隔离规则、`ClassificationSpec`、`(model_id, InferenceSpec)`、`Program`、评价指标与预算，分别为搜索和独立评价在宿主 `ModelGateway` 上配置硬限额。
 - 使用**同一待验 wheel** 核对真实请求、计费对账、取消响应、存储事务、对照组复核与候选退化情况。
 - 严禁将真实业务样本、内部真实域名、凭据或原始模型调用日志提交到仓库。
 - 离线单测与合成示例通过**不等于**业务验收或上线批准（追踪见 Issue `#15`）。
@@ -109,14 +111,17 @@ uv run python examples/offline.py
 
 ```python
 from sprint.engine import (
-    EndpointConfig,
-    GatewayConfig,
-    ModelProfile,
+    DiagnosticPolicy,
+    InferenceSpec,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResponse,
     ObserverConfig,
     ReviewDecision,
     RuntimeConfig,
     SampleSetPlan,
     SprintEngine,
+    TokenUsage,
     validate_dataset,
 )
 
@@ -130,40 +135,49 @@ quality = validate_dataset(
 if not quality.ok:
     raise ValueError(quality.errors)
 
-# 2. 通过 GatewayConfig 注入运行时端点与脱敏 transport，注册 ModelProfile
-gateway = GatewayConfig(
-    endpoints={
-        "task-ep": EndpointConfig(
-            protocol="openai-chat",
-            base_url="https://task-gateway.example/v1",
-            api_key="demo-key-not-persisted",
-        ),
-        "reflection-ep": EndpointConfig(
-            protocol="openai-chat",
-            base_url="https://reflection-gateway.example/reflection/v1",
-            api_key="demo-key-not-persisted",
-        ),
-    },
-    transport=scripted_transport,
-)
+# 2. 实现宿主 2 方法 ModelGateway 端口（describe + complete）
+class StubModelGateway:
+    def describe(self, model_id: str) -> ModelCapabilities:
+        return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="demo")
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        return ModelResponse(
+            text=scripted_response(request),
+            usage=TokenUsage(input_tokens=10, output_tokens=5),
+            provider_request_id="offline-req",
+            response_model=request.model_id,
+            http_status=200,
+        )
+
 engine = SprintEngine(
     storage=storage,
-    gateway=gateway,
+    gateway=StubModelGateway(),
     runtime=RuntimeConfig(capture_search_predictions=True),
     observer=ObserverConfig(),
 )
-engine.models.register(ModelProfile(profile_id="task-v1", endpoint_id="task-ep", model="task-model"))
-engine.models.register(ModelProfile(profile_id="refl-v1", endpoint_id="reflection-ep", model="reflection-model"))
 
-# 3. 创建 Task 句柄并执行两阶段同步 Plan -> execute()
-task = engine.tasks.create("reviews", classification, model_profile="task-v1")
-opt_plan = task.optimize(mode="run", reflection_profile="refl-v1", sample_plan=plan)
+# 3. 模型无关建档（引擎生成 task_id / seed_spec_id），显式绑定 Program（生成 program_id）
+task = engine.tasks.create(classification)
+task_id = task.task_id
+seed_program = task.programs.create(
+    task.definition.seed_spec_id,
+    "task-model",
+    inference=InferenceSpec(),
+)
+task = task.refresh()
+
+opt_plan = task.optimize(
+    seed_program.program_id,
+    mode="run",
+    reflection_model_id="reflection-model",
+    sample_plan=plan,
+)
 assert opt_plan.ok, opt_plan.errors
 result = opt_plan.execute()
 
 # 4. 跨进程恢复固定修订句柄，读取验证明细并执行离线诊断与人工复核
 reader = SprintEngine(storage=storage)
-task = reader.tasks.get("reviews")
+task = reader.tasks.get(task_id)
 run_id = result.search.run_id
 search = task.results.get(run_id)
 records = search.records(source="search", candidate_id=result.search.baseline_id).items

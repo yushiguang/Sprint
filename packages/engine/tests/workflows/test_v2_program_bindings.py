@@ -1,145 +1,151 @@
-"""Read original v2 program bindings without treating legacy digests as evidence."""
+"""InferenceSpec and ModelCapabilities fingerprint isolation and cross-process reopening."""
 
-import hashlib
+from __future__ import annotations
+
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import pytest
 from test_baseline_reuse import _build_task, _make_gateway
 
-from sprint.engine import ExecutionControl, GatewayConfig, ModelProfile, SprintEngine
-from sprint.engine._persistence import Repository, encode_object_envelope
-from sprint.engine.storage import MemoryTaskStorage, StorageCorruptionError
-from sprint.engine.workflows.validation import load_program_bundle, report_evidence
-
-# Frozen from 24971855, independent of the current ModelProfile constructor and fingerprint.
-_COMBINED = {
-    "adapter_strategy": "json",
-    "reasoning_effort": "none",
-    "extra_options": {"presence_penalty": 1, "stop": "END"},
-}
-_COMBINED_DIGEST = "97f6589dfab433981499e1310d779988280b92e46588d24e9d207e6dbd2fd917"
-
-
-def _put_v2(storage, task_id, name, fields):
-    def canonical(value):
-        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-
-    payload = {
-        "__sprint_type__": "dataclass", "module": "sprint.engine._contracts",
-        "name": name, "fields": fields,
-    }
-    digest = hashlib.sha256(canonical(payload)).hexdigest()
-    key = "obj:v2:" + digest
-    storage.put_object(task_id, key, canonical({
-        "schema_version": 2, "kind": "object", "task_id": task_id,
-        "key": key, "sha256": digest, "payload": payload,
-    }))
-    return key
+from sprint.engine import (
+    ExecutionControl,
+    InferenceSpec,
+    ModelCapabilities,
+    NumericRange,
+    SprintEngine,
+)
+from sprint.engine._persistence import Repository
+from sprint.engine.gateway import compute_model_fingerprint
+from sprint.engine.storage import MemoryTaskStorage
+from sprint.engine.workflows.validation import report_evidence
 
 
-def _original_binding(options, digest):
+def test_fingerprint_isolates_inference_revision_and_response_schema() -> None:
     storage = MemoryTaskStorage()
-    task = SprintEngine(storage=storage).tasks.create(_build_task())
-    spec_id = task.definition.seed_spec_id
-    prog = task.programs.create(spec_id, ModelProfile("p", "ep", "m"))
-    repo = Repository(storage, task.task_id)
-    fields = {
-        "profile_id": "p", "endpoint_id": "ep", "model": "m",
-        "temperature": None, "top_p": None, "max_tokens": None,
-        "reasoning_effort": None, "seed": None, "adapter_strategy": None, "extra_options": {},
-        **options,
-    }
-    repo.root["models"]["p"] = _put_v2(storage, task.task_id, "ModelProfile", fields)
-    repo.root["programs"][prog.program_id] = _put_v2(storage, task.task_id, "Program", {
-        "program_id": prog.program_id, "spec_id": spec_id, "model_profile_id": "p",
-        "spec_digest": repo.get(repo.root["specs"][spec_id]).spec_digest,
-        "model_profile_digest": digest,
-    })
-    repo.commit(repo.revision, commit_id="original-v2")
-    return storage, task.task_id, prog.program_id
+    caps_v1 = ModelCapabilities(
+        model_id="task-model",
+        supports_response_schema=True,
+        revision="r1",
+        param_specs={"temperature": NumericRange(0.0, 1.0)},
+    )
+    caps_rev = ModelCapabilities(
+        model_id="task-model",
+        supports_response_schema=True,
+        revision="r2",
+        param_specs={"temperature": NumericRange(0.0, 1.0)},
+    )
+    caps_noschema = ModelCapabilities(
+        model_id="task-model",
+        supports_response_schema=False,
+        revision="r1",
+        param_specs={"temperature": NumericRange(0.0, 1.0)},
+    )
 
+    inf_a = InferenceSpec(temperature=0.0)
+    inf_b = InferenceSpec(temperature=0.5)
 
-@pytest.mark.parametrize(("declaration", "digest", "effective"), [
-    (
-        {"adapter_strategy": "json"},
-        "06a5d4cb6440b626dca21acc9407b22928b2486bace7426cfc42fbf86d6c42f1",
-        {},
-    ),
-    (
-        {"reasoning_effort": "none"},
-        "c15fa53b8ee5151c91308415eddb1d44c686d924f8b22af220c565cb0a80b8d6",
-        {"reasoning_effort": "off"},
-    ),
-    (
-        {"extra_options": {"stop": "END"}},
-        "55080c528575ef85336f6e9cbfbbb14e7decfffc4a5c333d6521064dee80e8cc",
-        {"extra_options": {"stop": ("END",)}},
-    ),
-    (
-        {"extra_options": {"presence_penalty": 1}},
-        "669c820420664959590c29de446b418cadb0e073f5a67462627768e1a1a0ac9c",
-        {"extra_options": {"presence_penalty": 1.0}},
-    ),
-    (
-        {"temperature": -0.0, "top_p": -0.0, "extra_options": {"frequency_penalty": -0.0}},
-        "8f9da9c55e9f7b5fd00f8386da0057995865800ae8d21e0de60c50209698b551",
-        {"temperature": 0.0, "top_p": 0.0, "extra_options": {"frequency_penalty": 0.0}},
-    ),
-])
-def test_original_v2_program_preserves_declaration_and_uses_current_behavior(
-    declaration, digest, effective,
-):
-    storage, task_id, prog_id = _original_binding(declaration, digest)
-    repo = Repository(storage, task_id)
-    program, _, profile = load_program_bundle(repo, prog_id)
-    assert program.model_profile_digest == digest
-    current = ModelProfile("p", "ep", "m", **effective)
-    assert digest != profile.model_fingerprint == current.model_fingerprint
-    assert profile._generation_options() == current._generation_options()
-    for section, key, value in (("models", "p", profile), ("programs", prog_id, program)):
-        ref = repo.root[section][key]
-        assert encode_object_envelope(task_id, value) == (ref, storage.read_object(task_id, ref))
+    fp_base = compute_model_fingerprint("task-model", caps_v1, inf_a)
+    assert fp_base != compute_model_fingerprint("task-model", caps_v1, inf_b)
+    assert fp_base != compute_model_fingerprint("task-model", caps_rev, inf_a)
+    assert fp_base != compute_model_fingerprint("task-model", caps_noschema, inf_a)
+    # Canonical normalization (-0.0 == 0.0, reasoning_effort "none" == "off").
+    assert fp_base == compute_model_fingerprint("task-model", caps_v1, InferenceSpec(temperature=-0.0))
+    assert compute_model_fingerprint(
+        "task-model",
+        ModelCapabilities(model_id="task-model", revision="r1"),
+        InferenceSpec(reasoning_effort="none"),
+    ) == compute_model_fingerprint(
+        "task-model",
+        ModelCapabilities(model_id="task-model", revision="r1"),
+        InferenceSpec(reasoning_effort="off"),
+    )
 
-
-@pytest.mark.parametrize("options", [
-    # Even an equivalent declaration cannot borrow a different legacy digest.
-    {**_COMBINED, "extra_options": {"presence_penalty": 1.0, "stop": "END"}},
-    {**_COMBINED, "seed": 42},
-    {**_COMBINED, "adapter_strategy": "invalid"},
-    {**_COMBINED, "extra_options": {"unknown": 1}},
-])
-def test_original_v2_digest_does_not_authorize_a_different_declaration(options):
-    storage, task_id, prog_id = _original_binding(options, _COMBINED_DIGEST)
-    with pytest.raises(StorageCorruptionError):
-        load_program_bundle(Repository(storage, task_id), prog_id)
-
-
-def test_new_evidence_from_original_program_requires_current_fingerprint():
-    storage, task_id, prog_id = _original_binding(_COMBINED, _COMBINED_DIGEST)
-    gateway, transport = _make_gateway(["A", "B"], [])
-    engine = SprintEngine(storage=storage, gateway=GatewayConfig(
-        endpoints={"ep": gateway.endpoints["task-ep"]}, transport=transport,
-    ))
-    task = engine.tasks.get(task_id)
-    task.evaluate(prog_id, split="validation").execute(control=ExecutionControl("fresh"))
+    gateway, transport = _make_gateway(["A", "B"], [], capabilities={"task-model": caps_v1})
+    engine = SprintEngine(storage=storage, gateway=gateway)
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(task.definition.seed_spec_id, "task-model", inference=inf_a)
+    task = task.refresh()
+    task.evaluate(prog.program_id, split="validation").execute(control=ExecutionControl("fresh"))
     assert len(transport.task_requests) == 2
-    for body in transport.task_requests:
-        assert body["reasoning_effort"] == "none" and body["stop"] == ["END"]
-        assert type(body["presence_penalty"]) is float
-    plan = task.refresh().optimize(prog_id, baseline_evaluation="fresh")
+
+    # Same capabilities + InferenceSpec reuses validation evidence.
+    plan = task.refresh().optimize(prog.program_id, baseline_evaluation="fresh")
     assert plan.ok and plan.baseline_reuse.reused
-    repo = Repository(storage, task_id)
+    assert plan.model_fingerprint == fp_base
+
+    # Tampered model_fingerprint fails closed on report_evidence and baseline reuse.
+    repo = Repository(storage, task.task_id)
     meta = repo.get(repo.root["run_metadata"]["fresh"])
-    assert meta.model_profile_digest == (
-        "5baa4ac67e5b6489f79a620316fbf48cb23d642e57c8a15888fd874cc002e676"
-    )
-    repo.root["run_metadata"]["fresh"] = repo.put(
-        replace(meta, model_profile_digest=_COMBINED_DIGEST)
-    )
-    repo.commit(repo.revision, commit_id="unverified")
-    with pytest.raises(ValueError, match="model_profile_digest mismatch"):
-        report_evidence(Repository(storage, task_id), "fresh", "v1", "validation", baseline=True)
-    assert not task.refresh().optimize(prog_id, baseline_evaluation="fresh").ok
-    assert not task.refresh().optimize(prog_id).baseline_reuse.reused
+    assert meta.model_id == "task-model"
+    assert meta.model_fingerprint == fp_base
+    other_fp = compute_model_fingerprint("task-model", caps_rev, inf_a)
+    repo.root["run_metadata"]["fresh"] = repo.put(replace(meta, model_fingerprint=other_fp))
+    repo.commit(repo.revision, commit_id="tamper")
+    with pytest.raises(
+        ValueError, match="Historical run_metadata binding changed|model_fingerprint mismatch"
+    ):
+        report_evidence(Repository(storage, task.task_id), "fresh", "v1", "validation", baseline=True)
+    assert not task.refresh().optimize(prog.program_id, baseline_evaluation="fresh").ok
+    assert not task.refresh().optimize(prog.program_id).baseline_reuse.reused
     assert len(transport.task_requests) == 2
+
+
+def test_program_with_embedded_inference_reopens_across_subprocess_without_gateway(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+
+    storage_path = Path(__file__).resolve().parents[2] / "examples" / "sqlite_storage.py"
+    spec = importlib.util.spec_from_file_location("example_sqlite_storage", storage_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    db_path = tmp_path / "embedded_inference.db"
+    inf = InferenceSpec(temperature=0.25, max_tokens=128, reasoning_effort="low")
+    with mod.SQLiteStorage(db_path) as storage:
+        task = SprintEngine(storage=storage).tasks.create(_build_task())
+        prog = task.programs.create(task.definition.seed_spec_id, "task-model", inference=inf)
+        task_id, prog_id = task.task_id, prog.program_id
+
+    code = f"""
+import importlib.util, json
+from pathlib import Path
+from sprint.engine import SprintEngine
+spec = importlib.util.spec_from_file_location("s", {str(storage_path)!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+with mod.SQLiteStorage(Path({str(db_path)!r})) as storage:
+    engine = SprintEngine(storage=storage, gateway=None)
+    p = engine.tasks.get({task_id!r}).programs.get({prog_id!r})
+    print(json.dumps({{
+        "model_id": p.model_id,
+        "temperature": p.inference.temperature,
+        "max_tokens": p.inference.max_tokens,
+        "reasoning_effort": p.inference.reasoning_effort,
+    }}))
+"""
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    out: dict[str, Any] = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out == {
+        "model_id": "task-model",
+        "temperature": 0.25,
+        "max_tokens": 128,
+        "reasoning_effort": "low",
+    }

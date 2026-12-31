@@ -706,11 +706,11 @@ def test_evidence_source_provenance_alignment() -> None:
 
     with pytest.raises(ValueError, match="program_id"):
         EvidenceSource(rep1, "f1", program_id="   ")
-    with pytest.raises(ValueError, match="model_profile_digest"):
-        EvidenceSource(rep1, "f1", model_profile_digest="")
+    with pytest.raises(ValueError, match="model_fingerprint"):
+        EvidenceSource(rep1, "f1", model_fingerprint="")
 
-    s1 = EvidenceSource(rep1, "f1", program_id="prog-1", model_profile_digest="digest-1")
-    s2 = EvidenceSource(rep2, "f2", program_id="prog-2", model_profile_digest="digest-2")
+    s1 = EvidenceSource(rep1, "f1", program_id="prog-1", model_fingerprint="digest-1")
+    s2 = EvidenceSource(rep2, "f2", program_id="prog-2", model_fingerprint="digest-2")
 
     # Without expected provenance, multi-family diagnostics accepts distinct programs.
     mixed = diagnose_dataset(
@@ -729,7 +729,7 @@ def test_evidence_source_provenance_alignment() -> None:
         DiagnosticPolicy("p1"),
         sources=(s1,),
         expected_program_id="prog-1",
-        expected_model_profile_digest="digest-1",
+        expected_model_fingerprint="digest-1",
     )
     assert matched.source_refs == ("r1:c1",)
 
@@ -742,12 +742,12 @@ def test_evidence_source_provenance_alignment() -> None:
             reference=("r1", "c1"),
             expected_program_id="prog-1",
         )
-    with pytest.raises(ValueError, match="model_profile_digest"):
+    with pytest.raises(ValueError, match="model_fingerprint"):
         diagnose_dataset(
             dataset,
             (TARGET,),
             DiagnosticPolicy("p1"),
             sources=(EvidenceSource(rep1, "f1", program_id="prog-1"),),
             expected_program_id="prog-1",
-            expected_model_profile_digest="digest-1",
+            expected_model_fingerprint="digest-1",
         )

@@ -30,7 +30,6 @@
     "datasets",
     "definition",
     "diagnostics",
-    "models",
     "programs",
     "results",
     "runs",
@@ -40,7 +39,6 @@
   "root_map_keys": [
     "datasets",
     "diagnostics",
-    "models",
     "programs",
     "results",
     "runs",
@@ -136,27 +134,25 @@
       "module": "sprint.engine._contracts",
       "name": "GEPAConfig"
     },
-    "sprint.engine._contracts.ModelProfile": {
+    "sprint.engine._contracts.InferenceSpec": {
       "fields": [
-        "adapter_strategy",
-        "endpoint_id",
-        "extra_options",
+        "frequency_penalty",
         "max_tokens",
-        "model",
-        "profile_id",
+        "presence_penalty",
         "reasoning_effort",
         "seed",
+        "stop",
         "temperature",
         "top_p"
       ],
       "kind": "dataclass",
       "module": "sprint.engine._contracts",
-      "name": "ModelProfile"
+      "name": "InferenceSpec"
     },
     "sprint.engine._contracts.Program": {
       "fields": [
-        "model_profile_digest",
-        "model_profile_id",
+        "inference",
+        "model_id",
         "program_id",
         "spec_digest",
         "spec_id"
@@ -264,8 +260,8 @@
         "baseline",
         "comparisons",
         "dataset_version",
-        "model_profile_digest",
-        "model_profile_id",
+        "model_fingerprint",
+        "model_id",
         "ref",
         "report_refs",
         "split"
@@ -320,12 +316,12 @@
         "baseline_source_kind",
         "dataset_version",
         "family_id",
-        "model_profile_digest",
-        "model_profile_id",
+        "model_fingerprint",
+        "model_id",
         "program_id",
         "records_digest",
-        "reflection_profile_digest",
-        "reflection_profile_id",
+        "reflection_model_fingerprint",
+        "reflection_model_id",
         "run_id",
         "seen_sample_ids",
         "spec_digest",
@@ -566,7 +562,7 @@
     "sprint.engine.diagnostics.EvidenceSource": {
       "fields": [
         "family_id",
-        "model_profile_digest",
+        "model_fingerprint",
         "program_id",
         "records",
         "report",
@@ -771,7 +767,7 @@
       "fields": [
         "candidate_id",
         "dataset_version",
-        "model_profile_digest",
+        "model_fingerprint",
         "program_id",
         "records",
         "run_id",
@@ -809,6 +805,7 @@
     },
     "sprint.engine.gateway.AttemptRecord": {
       "fields": [
+        "attempt_count",
         "attempt_id",
         "attempt_no",
         "call_id",
@@ -817,7 +814,7 @@
         "error_code",
         "http_status",
         "model",
-        "model_profile_id",
+        "model_id",
         "outcome",
         "phase",
         "provider_request_id",
@@ -856,6 +853,21 @@
       "kind": "dataclass",
       "module": "sprint.engine.gateway",
       "name": "TokenCount"
+    },
+    "sprint.engine.gateway.TokenUsage": {
+      "fields": [
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "input_audio_tokens",
+        "input_tokens",
+        "output_audio_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens"
+      ],
+      "kind": "dataclass",
+      "module": "sprint.engine.gateway",
+      "name": "TokenUsage"
     },
     "sprint.engine.metrics.Accuracy": {
       "fields": [
@@ -1034,7 +1046,8 @@
         "baseline_score",
         "dataset_version",
         "mode",
-        "model_profile_digest",
+        "model_fingerprint",
+        "model_id",
         "program_id",
         "reason",
         "records_digest",
@@ -1119,8 +1132,8 @@
         "dataset_version",
         "errors",
         "estimated_task_calls",
-        "model_profile_digest",
-        "model_profile_id",
+        "model_fingerprint",
+        "model_id",
         "ok",
         "program_id",
         "revision",
@@ -1143,11 +1156,12 @@
         "errors",
         "estimated_task_calls",
         "mode",
-        "model_profile_digest",
-        "model_profile_id",
+        "model_fingerprint",
+        "model_id",
         "ok",
         "program_id",
-        "reflection_profile_id",
+        "reflection_model_fingerprint",
+        "reflection_model_id",
         "revision",
         "spec_id",
         "task_id",
@@ -1575,7 +1589,8 @@
         "baseline_score",
         "dataset_version",
         "mode",
-        "model_profile_digest",
+        "model_fingerprint",
+        "model_id",
         "program_id",
         "reason",
         "records",

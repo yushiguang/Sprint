@@ -15,7 +15,7 @@ import dspy
 from dspy.utils import DummyLM
 from pydantic_core import PydanticUndefined
 
-from ._contracts import ClassificationTarget, ModelProfile, Program
+from ._contracts import ClassificationTarget, InferenceSpec, Program
 from .program import (
     RESERVED_OUTPUT_STATUS_FIELD,
     ClassificationProgramBuilder,
@@ -224,7 +224,7 @@ def _contract_to_dict(contract: SpecContract) -> dict[str, Any]:
 class ClassificationSpec:
     """Immutable pure-JSON rule asset (instructions, demos, and structural contract).
 
-    Orthogonal to ModelProfile: combine with a ModelProfile via ``bind_program``
+    Orthogonal to model bindings: combine with ``(model_id, InferenceSpec)`` via ``bind_program``
     to construct an executable ``Program``.
     """
 
@@ -771,7 +771,7 @@ def export_spec(
 ) -> ClassificationSpec:
     """Export a dspy.Module into a pure-JSON, model-independent ClassificationSpec.
 
-    Never exports ModelProfile, credentials, URLs, pickle, source code, bound LMs,
+    Never exports InferenceSpec, credentials, URLs, pickle, source code, bound LMs,
     traces, or training rows.
     """
     if not isinstance(spec_id, str) or not spec_id.strip():
@@ -822,14 +822,16 @@ def export_spec_candidate(
 def bind_program(
     program_id: str,
     spec: ClassificationSpec,
-    model_profile: ModelProfile,
+    model_id: str,
+    inference: InferenceSpec | None = None,
 ) -> Program:
-    """Bind an immutable ClassificationSpec and ModelProfile into an executable Program."""
+    """Bind an immutable ClassificationSpec, model_id, and InferenceSpec into a Program."""
     if not isinstance(spec, ClassificationSpec):
         raise AssetError(f"spec must be a ClassificationSpec, got {type(spec).__name__}")
-    if not isinstance(model_profile, ModelProfile):
+    resolved_inference = InferenceSpec() if inference is None else inference
+    if not isinstance(resolved_inference, InferenceSpec):
         raise AssetError(
-            f"model_profile must be a ModelProfile, got {type(model_profile).__name__}"
+            f"inference must be an InferenceSpec, got {type(resolved_inference).__name__}"
         )
     if type(spec.schema_version) is not int or spec.schema_version != SCHEMA_VERSION:
         raise AssetCompatibilityError(
@@ -839,9 +841,9 @@ def bind_program(
     return Program(
         program_id=program_id,
         spec_id=spec.spec_id,
-        model_profile_id=model_profile.profile_id,
         spec_digest=spec.spec_digest,
-        model_profile_digest=model_profile.model_fingerprint,
+        model_id=model_id,
+        inference=resolved_inference,
     )
 
 

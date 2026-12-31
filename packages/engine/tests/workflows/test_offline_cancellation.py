@@ -19,7 +19,6 @@ from sprint.engine import (
     DiagnosticPolicy,
     ExecutionCancelled,
     ExecutionControl,
-    ModelProfile,
     ReviewDecision,
     SampleSetPlan,
     SprintEngine,
@@ -55,10 +54,7 @@ def local_task() -> tuple[_FaultyStorage, Task]:
     engine = SprintEngine(storage=storage, gateway=gateway)
     classification, definition = _make_standard_task(with_rich_policy=False)
     task = engine.tasks.create(classification, definition=definition)
-    task.programs.create(
-        task.definition.seed_spec_id,
-        ModelProfile(profile_id="local", endpoint_id="task-ep", model="stub"),
-    )
+    task.programs.create(task.definition.seed_spec_id, "task-model")
     return storage, task.refresh()
 
 

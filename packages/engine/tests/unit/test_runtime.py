@@ -286,7 +286,9 @@ def test_dummy_lm_dict_mode_and_failed_engine_attempt_accounting() -> None:
     assert stats2.task_requests == 1
     assert len(stats2.attempts) == 1
     assert stats2.attempts[0].outcome == "error"
-    assert stats2.attempts[0].usage == Usage()
+    from sprint.engine.gateway import TokenUsage
+
+    assert stats2.attempts[0].usage == TokenUsage()
 
     # Second run using the same template LM succeeds cleanly with isolated context
     ctx3 = ExecutionContext(task_lm=flaky_lm, task_adapter=dspy.JSONAdapter())
@@ -295,7 +297,7 @@ def test_dummy_lm_dict_mode_and_failed_engine_attempt_accounting() -> None:
     assert stats3.task_requests == 1
     assert len(stats3.attempts) == 1
     assert stats3.attempts[0].outcome == "ok"
-    assert stats3.attempts[0].usage == Usage(input_tokens=12, output_tokens=3)
+    assert stats3.attempts[0].usage == TokenUsage(input_tokens=12, output_tokens=3)
     assert stats3.attempts[0].model == stats2.attempts[0].model == "offline/flaky"
     assert stats3.attempts[0].response_model == "response-alias"
 

@@ -7,7 +7,7 @@ description: 两阶段 Plan → execute()、Scope I 基线验证复用、离线�
 
 ## 1. 一站式优化与测试：`task.optimize(mode="run").execute()`
 
-完整生命周期依次经过：固定修订 `Task` 句柄 → 只读预检生成 `OptimizationPlan`（零推理、`test` 拦截 `INV-001`、Scope I 基线验证复用匹配）→ 同步调用 `plan.execute(control=...)` → `Commit 1 (reserve)` 校验 `expected_revision = plan.revision` → 内置 `ModelGateway` 并发搜索（若命中基线复用则 0 task-LM 调用跳过种子全验并释放 `max_metric_calls` 预算）→ 暂存并封存验证证据 → 独立 `test` 集评价与原版对照 → CAS 原子提交。
+完整生命周期依次经过：固定修订 `Task` 句柄 → 只读预检生成 `OptimizationPlan`（零推理、`test` 拦截 `INV-001`、Scope I 基线验证复用匹配）→ 同步调用 `plan.execute(control=...)` → `Commit 1 (reserve)` 校验 `expected_revision = plan.revision` → 宿主注入 `ModelGateway` 并发搜索（若命中基线复用则 0 task-LM 调用跳过种子全验并释放 `max_metric_calls` 预算）→ 暂存并封存验证证据 → 独立 `test` 集评价与原版对照 → CAS 原子提交。
 
 <LikeC4Embed
   viewId="flow_optimize_run"
@@ -17,11 +17,11 @@ description: 两阶段 Plan → execute()、Scope I 基线验证复用、离线�
   caption="搜索阶段严禁传入 test 分区，且排除 merge 探测；取消发生时按 INV-005 封存并拒绝发布残缺明细。"
 />
 
-### 基线验证复用（Scope I）与内置网关围栏
+### 基线验证复用（Scope I）与宿主网关端口围栏
 
-- **Scope I 基线复用（`baseline_evaluation="auto" | "<ref>" | None`）**：默认 `"auto"` 在 `plan.revision` 快照中按最新优先匹配 `(program_id, model_profile_digest, dataset_version, split="validation")` 的独立 `evaluate` 报告或 `search:<run_id>:<cid>` 验证明细；显式引用不匹配时 fail-closed；`None` 强制重新验证。
+- **Scope I 基线复用（`baseline_evaluation="auto" | "<ref>" | None`）**：默认 `"auto"` 在 `plan.revision` 快照中按最新优先匹配 `(program_id, model_fingerprint, dataset_version, split="validation")` 的独立 `evaluate` 报告或 `search:<run_id>:<cid>` 验证明细；显式引用不匹配时 fail-closed；`None` 强制重新验证。
 - **离线复算与预算释放**：采用前通过 `SampleEvaluator` 校验摘要、样本集与金标并离线复算分数（`INV-008` / `INV-013`）。命中的种子验证不计入 `max_metric_calls`，引擎内部对停止器与统计值扣除 `len(validation)` 偏移量。
-- **内置 `ModelGateway` 线程隔离与原生计量**：`dspy.lm15` 传输封装在每线程隔离上下文中原生记录去重 `AttemptRecord` 元数据与 `Usage`（`INV-012` / `INV-014`），支持跨线程取消（`ModelRequestCancelled`）与可选脱敏 `trace_sink`（剥离鉴权头，`INV-015`）。
+- **宿主注入 `ModelGateway` 与逻辑计量（`ADR-0006`）**：内部薄桥在每线程隔离上下文中将 `dspy.lm15` 请求转译为 `ModelRequest`/`ModelResponse`，仅记录去重逻辑 `AttemptRecord`、`attempt_count` 与 `TokenUsage`（`INV-012` / `INV-014`），不落盘提示词、URL 或凭据（`INV-015`）。`ModelGatewayError` 终止运行为基础设施错误，`ModelRequestCancelled` 转为 `CANCELLED`；反思请求固定使用 `response_format="text"` 并与 `InferenceSpec` 严格隔离（`INV-006`）。
 - **并发批次与取消裁决**：`RuntimeConfig(num_threads=..., evaluation_num_threads=...)` 分别控制搜索与独立评价并发度；`ExecutionControl` 在宣告成功前先裁决取消状态；采集合并暂存期间取消时严禁发布残缺明细（`INV-005`）。
 
 ## 2. 离线诊断与人工复核闭环

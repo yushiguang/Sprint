@@ -11,15 +11,15 @@ from unittest.mock import Mock, patch
 
 import dspy
 import pytest
-from test_baseline_reuse import _build_task, _make_gateway, _ScriptedTransport
+from test_baseline_reuse import _build_task, _make_gateway, _StubModelGateway
 from test_managed import HarnessEngine, SQLiteStorage, _FaultyStorage
 
 from sprint.engine import (
-    EndpointConfig,
     ExecutionControl,
     ExecutionFailed,
-    GatewayConfig,
-    ModelProfile,
+    InferenceSpec,
+    ModelCapabilities,
+    NumericRange,
     PredictionInput,
     PredictionStatus,
     RuntimeConfig,
@@ -27,21 +27,25 @@ from sprint.engine import (
     Task,
 )
 from sprint.engine._persistence import Repository
-from sprint.engine.gateway import ModelGateway
+from sprint.engine.gateway import compute_model_fingerprint
 from sprint.engine.results import EvaluationResult, OptimizationResult
 from sprint.engine.storage import CommitConflictError, MemoryTaskStorage, StorageCorruptionError
 from sprint.engine.workflows.optimization import optimize
 
-TASK = ModelProfile("task", "task-ep", "task-model")
-REFLECTION = ModelProfile("reflect", "refl-ep", "reflection-model")
+TASK_MODEL_ID = "task-model"
+REFLECTION_MODEL_ID = "reflection-model"
+TASK_INF = InferenceSpec()
+REFLECTION_INF = InferenceSpec()
 
 
-def _create() -> tuple[SprintEngine, _FaultyStorage, Task, str, _ScriptedTransport]:
+def _create() -> tuple[SprintEngine, _FaultyStorage, Task, str, _StubModelGateway]:
     gateway, transport = _make_gateway(["A", "B", "A", "C", "A", "B"] * 3, ["revise"] * 5)
     storage = _FaultyStorage(MemoryTaskStorage())
     engine = SprintEngine(storage=storage, gateway=gateway)
     task = engine.tasks.create(_build_task(max_metric_calls=6))
-    seed_program = task.programs.create(task.definition.seed_spec_id, TASK)
+    seed_program = task.programs.create(
+        task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INF
+    )
     task = task.refresh()
     storage.commit_attempts.clear()
     return engine, storage, task, seed_program.program_id, transport
@@ -60,21 +64,23 @@ def _rows() -> tuple[PredictionInput, ...]:
 def test_only_new_runs_bind_and_execute_on_the_selected_gateway(operation: str) -> None:
     engine, storage, task, program_id, original = _create()
     gateway, selected = _make_gateway(["A", "B", "A"], [])
-    bound = SprintEngine(storage=storage, gateway=gateway)
+    engine.gateway = gateway
     if operation == "evaluate":
         plan = task.evaluate(program_id, split="validation")
-        profiles = (TASK,)
     else:
         plan = task.optimize(
-            program_id, mode="run", reflection_profile=REFLECTION, stop_condition=lambda _: True
+            program_id,
+            mode="run",
+            reflection_model_id=REFLECTION_MODEL_ID,
+            reflection_inference=REFLECTION_INF,
+            stop_condition=lambda _: True,
         )
-        profiles = (TASK, REFLECTION)
     assert plan.ok
-    with patch.object(engine, "_for_run", return_value=bound) as bind:
+    with patch.object(engine, "_for_run", wraps=engine._for_run) as bind:
         plan.execute(control=ExecutionControl("gateway"))
         storage.commit_attempts.clear()
         plan.execute(control=ExecutionControl("gateway"))
-        bind.assert_called_once_with(*profiles)
+        bind.assert_called_once()
     assert not original.task_requests and not original.reflection_requests
     assert len(selected.task_requests) == (2 if operation == "evaluate" else 3)
     assert not storage.commit_attempts
@@ -138,7 +144,10 @@ def test_redelivery_rejects_forged_finish_after_failed_post_test() -> None:
     engine, storage, task, program_id, transport = _create()
     engine.runtime = RuntimeConfig(capture_search_predictions=True)
     plan = task.optimize(
-        program_id, mode="run", reflection_profile=REFLECTION, stop_condition=lambda _: True
+        program_id,
+        mode="run",
+        reflection_model_id=REFLECTION_MODEL_ID,
+        stop_condition=lambda _: True,
     )
     with (
         patch.object(SprintEngine, "_evaluate", side_effect=RuntimeError("post-test failed")),
@@ -176,7 +185,10 @@ def test_search_redelivery_hydrates_only_from_finish_snapshot(mode: str) -> None
     engine, storage, task, program_id, transport = _create()
     engine.runtime = RuntimeConfig(capture_search_predictions=True)
     plan = task.optimize(
-        program_id, mode=mode, reflection_profile=REFLECTION, stop_condition=lambda _: True
+        program_id,
+        mode=mode,
+        reflection_model_id=REFLECTION_MODEL_ID,
+        stop_condition=lambda _: True,
     )
     original = plan.execute(control=ExecutionControl("s"))
     search = original if mode == "search" else original.search
@@ -257,7 +269,11 @@ def test_rejected_search_key_closes_control_without_publishing_failure(mode: str
     repo.commit(repo.revision, commit_id="preexisting")
     task = task.refresh()
     storage.commit_attempts.clear()
-    plan = task.optimize(program_id, mode=mode, reflection_profile=REFLECTION)
+    plan = task.optimize(
+        program_id,
+        mode=mode,
+        reflection_model_id=REFLECTION_MODEL_ID,
+    )
     assert plan.ok
     put = Mock()
     storage.on_put_object = put
@@ -274,34 +290,30 @@ def test_rejected_search_key_closes_control_without_publishing_failure(mode: str
         plan.execute(control=control)
 
 
-@pytest.mark.parametrize("conflict", ["same-endpoint", "same-id"])
+@pytest.mark.parametrize("conflict", ["unknown-model", "out-of-range"])
 def test_reflection_validated_independently_before_reserve(conflict: str) -> None:
     engine, storage, task, program_id, transport = _create()
-    engine.gateway = ModelGateway(
-        GatewayConfig(
-            endpoints={
-                "task-ep": EndpointConfig(
-                    "openai-responses", "https://example.test/v1", api_key="stub"
-                )
-            },
-            transport=transport,
-        )
+    transport.capabilities[REFLECTION_MODEL_ID] = ModelCapabilities(
+        model_id=REFLECTION_MODEL_ID,
+        supports_response_schema=True,
+        revision="r1",
+        param_specs={"temperature": NumericRange(0.0, 1.0)},
     )
-    profile = (
-        replace(TASK, profile_id="reflection", seed=2)
-        if conflict == "same-endpoint"
-        else replace(TASK, model="different")
-    )
+    bad_model = "missing-model" if conflict == "unknown-model" else REFLECTION_MODEL_ID
+    bad_inf = InferenceSpec() if conflict == "unknown-model" else InferenceSpec(temperature=1.5)
     put = Mock()
     storage.on_put_object = put
     assert task.optimize(program_id).ok
-    assert not task.optimize(program_id, reflection_profile=profile).ok
-    with pytest.raises((ValueError, CommitConflictError)):
+    assert not task.optimize(
+        program_id, reflection_model_id=bad_model, reflection_inference=bad_inf
+    ).ok
+    with pytest.raises((ValueError, KeyError, CommitConflictError)):
         optimize(
             HarnessEngine(storage=storage, gateway=engine.gateway),
             task.task_id,
             program_id=program_id,
-            reflection_profile=profile,
+            reflection_model_id=bad_model,
+            reflection_inference=bad_inf,
         )
     put.assert_not_called()
     assert not storage.commit_attempts and not transport.task_requests
@@ -327,7 +339,7 @@ def test_selected_auto_source_cannot_fall_back_when_unreadable_once() -> None:
         task.refresh().evaluate(program_id, split="validation").execute(
             control=ExecutionControl(name)
         )
-    plan = task.refresh().optimize(program_id, reflection_profile=REFLECTION)
+    plan = task.refresh().optimize(program_id, reflection_model_id=REFLECTION_MODEL_ID)
     assert plan.ok and plan.baseline_reuse.source_ref == "newer"
     key = Repository(storage, task.task_id).root["records"]["newer:0"]
     put = Mock()
@@ -351,7 +363,9 @@ def test_selected_digest_is_checked_before_reserve_and_on_retry() -> None:
     task = task.refresh()
     plan = task.optimize(
         program_id,
-        reflection_profile=REFLECTION, baseline_evaluation="base", stop_condition=lambda _: True
+        reflection_model_id=REFLECTION_MODEL_ID,
+        baseline_evaluation="base",
+        stop_condition=lambda _: True,
     )
     assert plan.ok and plan.baseline_reuse.records_digest
     changed = replace(plan.baseline_reuse, records_digest="changed")
@@ -363,7 +377,7 @@ def test_selected_digest_is_checked_before_reserve_and_on_retry() -> None:
             program_id=program_id,
             control=ExecutionControl("bound"),
             expected_revision=task.revision,
-            reflection_profile=REFLECTION,
+            reflection_model_id=REFLECTION_MODEL_ID,
             stop_condition=lambda _: True,
             baseline_evaluation="base",
             pinned_reuse=changed,
@@ -391,8 +405,13 @@ def test_auto_decision_and_roles_survive_reopening_and_redelivery(readable: bool
     key = Repository(storage, task.task_id).root["records"]["source:0"]
     engine.runtime = RuntimeConfig(capture_search_predictions=True)
 
-    def prepare(profile: ModelProfile = REFLECTION):
-        return task.optimize(program_id, reflection_profile=profile, stop_condition=lambda _: True)
+    def prepare(inf: InferenceSpec = REFLECTION_INF):
+        return task.optimize(
+            program_id,
+            reflection_model_id=REFLECTION_MODEL_ID,
+            reflection_inference=inf,
+            stop_condition=lambda _: True,
+        )
 
     reuse = prepare()
     with _unavailable_once(storage, key):
@@ -400,8 +419,7 @@ def test_auto_decision_and_roles_survive_reopening_and_redelivery(readable: bool
     assert fresh.ok and not fresh.baseline_reuse.reused and fresh.warnings
     assert reuse.ok and reuse.baseline_reuse.reused
     plan, other = (reuse, fresh) if readable else (fresh, reuse)
-    alias = replace(REFLECTION, profile_id="same-behavior")
-    alternate = prepare(alias) if readable else None
+    alternate = prepare(InferenceSpec(temperature=0.7)) if readable else None
     engine.runtime = RuntimeConfig()
     result = plan.execute(control=ExecutionControl("opt"))
     assert result.validation_records and result.run_id == "opt"
@@ -410,10 +428,18 @@ def test_auto_decision_and_roles_survive_reopening_and_redelivery(readable: bool
     repo = Repository(storage, task.task_id)
     meta = repo.get(repo.root["run_metadata"]["opt"])
     restored = SprintEngine(storage=storage).tasks.get(task.task_id)
-    assert restored.models.get(meta.reflection_profile_id) == REFLECTION
-    assert meta.reflection_profile_digest == REFLECTION.model_fingerprint
-    assert restored.models.get(meta.model_profile_id) == TASK
-    assert meta.model_profile_digest == TASK.model_fingerprint
+    task_caps = transport.describe(TASK_MODEL_ID)
+    refl_caps = transport.describe(REFLECTION_MODEL_ID)
+    assert meta.reflection_model_id == REFLECTION_MODEL_ID
+    assert meta.reflection_model_fingerprint == compute_model_fingerprint(
+        REFLECTION_MODEL_ID, refl_caps, REFLECTION_INF
+    )
+    assert meta.model_id == TASK_MODEL_ID
+    assert meta.model_fingerprint == compute_model_fingerprint(
+        TASK_MODEL_ID, task_caps, TASK_INF
+    )
+    assert restored.programs.get(program_id).model_id == TASK_MODEL_ID
+    assert restored.programs.get(program_id).inference == TASK_INF
     assert meta.baseline_evaluation_ref == plan.baseline_reuse.source_ref
     assert meta.baseline_records_digest == plan.baseline_reuse.records_digest
     assert meta.validation_records_digests.keys() == result.validation_records.keys()
@@ -446,15 +472,20 @@ def test_role_snapshots_resolve_in_a_fresh_process_without_catalog_or_gateway(
         engine = SprintEngine(storage=storage, gateway=gateway)
         task = engine.tasks.create(_build_task())
         task_id = task.task_id
-        seed_program = task.programs.create(task.definition.seed_spec_id, TASK)
+        seed_program = task.programs.create(
+            task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INF
+        )
         task.refresh().optimize(
-            seed_program.program_id, reflection_profile=REFLECTION, stop_condition=lambda _: True
+            seed_program.program_id,
+            reflection_model_id=REFLECTION_MODEL_ID,
+            reflection_inference=REFLECTION_INF,
+            stop_condition=lambda _: True,
         ).execute(control=ExecutionControl("search"))
 
     examples = Path(__file__).resolve().parents[2] / "examples"
     check = dedent("""
         import sys
-        from sprint.engine import SprintEngine
+        from sprint.engine import InferenceSpec, SprintEngine
         from sprint.engine._persistence import Repository
         sys.path.insert(0, sys.argv[1])
         from sqlite_storage import SQLiteStorage
@@ -463,13 +494,13 @@ def test_role_snapshots_resolve_in_a_fresh_process_without_catalog_or_gateway(
             task = SprintEngine(storage=storage).tasks.get(sys.argv[3])
             repo = Repository(storage, task.task_id)
             search = repo.get(repo.root["run_metadata"]["search"])
-            for expected, profile_id, digest in (
-                ("task", search.model_profile_id, search.model_profile_digest),
-                ("reflect", search.reflection_profile_id, search.reflection_profile_digest),
-            ):
-                assert profile_id == expected
-                assert task.models.get(profile_id).model_fingerprint == digest
-            assert task.programs.get("prog:search:0").model_profile_id == search.model_profile_id
+            assert search.model_id == "task-model"
+            assert search.reflection_model_id == "reflection-model"
+            assert search.model_fingerprint
+            assert search.reflection_model_fingerprint
+            prog = task.programs.get("prog:search:0")
+            assert prog.model_id == search.model_id
+            assert prog.inference == InferenceSpec()
     """)
     subprocess.run(
         [sys.executable, "-I", "-c", check, str(examples), str(database), task_id],

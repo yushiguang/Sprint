@@ -7,7 +7,7 @@ from ._contracts import (
     EvaluationDataset,
     EvaluationPolicy,
     GEPAConfig,
-    ModelProfile,
+    InferenceSpec,
     Program,
     RuntimeConfig,
 )
@@ -16,7 +16,19 @@ from ._evaluation import DatasetEvaluator
 from ._runtime import ExecutionCancelled, ExecutionControl, ExecutionFailed
 from .assets import ClassificationSpec, SpecContract, SpecDefinition
 from .diagnostics import DiagnosticPolicy, EvidenceSource, diagnose_dataset
-from .gateway import EndpointConfig, GatewayConfig, ModelCallExchange, ModelGateway
+from .gateway import (
+    ChatMessage,
+    ImageContent,
+    ModelCapabilities,
+    ModelGateway,
+    ModelGatewayError,
+    ModelRequest,
+    ModelRequestCancelled,
+    ModelResponse,
+    NumericRange,
+    TextContent,
+    TokenUsage,
+)
 from .metrics import EvaluationReport, compare_reports
 from .plans import (
     BaselineReusePlan,
@@ -36,6 +48,7 @@ from .tasks import Task
 __all__ = [
     "BaselineReusePlan",
     "BudgetPlan",
+    "ChatMessage",
     "ClassificationSpec",
     "ClassificationTarget",
     "ClassificationTask",
@@ -47,7 +60,6 @@ __all__ = [
     "DatasetMutationPlan",
     "DiagnosticPlan",
     "DiagnosticPolicy",
-    "EndpointConfig",
     "EvaluationDataset",
     "EvaluationPlan",
     "EvaluationPolicy",
@@ -57,11 +69,16 @@ __all__ = [
     "ExecutionControl",
     "ExecutionFailed",
     "GEPAConfig",
-    "GatewayConfig",
+    "ImageContent",
+    "InferenceSpec",
     "ListableTaskStorage",
-    "ModelCallExchange",
+    "ModelCapabilities",
     "ModelGateway",
-    "ModelProfile",
+    "ModelGatewayError",
+    "ModelRequest",
+    "ModelRequestCancelled",
+    "ModelResponse",
+    "NumericRange",
     "ObserverConfig",
     "OptimizationPlan",
     "PredictionInput",
@@ -76,6 +93,8 @@ __all__ = [
     "TargetSignal",
     "Task",
     "TaskStorage",
+    "TextContent",
+    "TokenUsage",
     "compare_reports",
     "diagnose_dataset",
     "validate_dataset",

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
-from .._contracts import ModelProfile, RuntimeConfig
+from .._contracts import RuntimeConfig
 from .._persistence import Repository
 from ..storage import (
     CommitConflictError,
@@ -17,8 +17,6 @@ from ..storage import (
 )
 from ..tasks import RunRecord
 from .validation import verified_finish
-
-MODEL_CATALOG_TASK_ID = "__sprint_models__"
 
 
 class _RuntimeArgs(TypedDict, total=False):
@@ -38,20 +36,6 @@ def before_reservation(context: Any) -> Iterator[None]:
     except Exception as exc:
         context.fail(exc)
         raise
-
-
-def validate_profile_binding(repo: Repository, profile: ModelProfile) -> None:
-    """Check both namespaces before staging a user-supplied declarative profile."""
-    if not isinstance(profile, ModelProfile):
-        raise TypeError("Expected a ModelProfile")
-    for source in (repo, Repository(repo._storage, MODEL_CATALOG_TASK_ID)):
-        ref = source.root.get("models", {}).get(profile.profile_id)
-        if ref is not None and source.get(ref) != profile:
-            raise CommitConflictError(
-                source.task_id,
-                profile.profile_id,
-                f"ModelProfile {profile.profile_id!r} already exists with different configuration",
-            )
 
 
 @dataclass(frozen=True)

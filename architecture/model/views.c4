@@ -88,7 +88,7 @@ views {
 
   view domain_storage of sprint_engine.storage {
     title 'L3 契约与持久化存储 (storage)'
-    description '展示共享契约（含 ModelProfile / Program）、五态结果模型、TaskStorage / ListableTaskStorage 协议、Schema v2 显式准入表与纯 JSON 编解码、修订固定的惰性 Task 句柄。'
+    description '展示共享契约（含 InferenceSpec / Program）、五态结果模型、TaskStorage / ListableTaskStorage 协议、Schema v2 显式准入表与纯 JSON 编解码、修订固定的惰性 Task 句柄。'
 
     include
       *,

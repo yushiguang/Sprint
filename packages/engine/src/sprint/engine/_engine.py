@@ -1,4 +1,4 @@
-"""SprintEngine v0.2 entrypoint: ModelRegistry, TaskRegistry, and Plan->execute()."""
+"""SprintEngine v0.2 entrypoint: TaskRegistry and Plan->execute()."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from ._contracts import (
     ClassificationTask,
     Dataset,
     GEPAConfig,
-    ModelProfile,
+    InferenceSpec,
     Program,
     RuntimeConfig,
 )
@@ -28,12 +28,12 @@ from ._managed import (
     _decode_evaluation_policy,
     _require_nonblank,
 )
-from ._persistence import Repository, empty_root, paginate_items
+from ._persistence import Repository
 from ._runtime import ExecutionContext, ExecutionControl
 from .assets import SpecDefinition, bind_program
 from .data import validate_dataset, validate_evaluation_dataset
 from .diagnostics import DiagnosticPolicy, diagnose_dataset
-from .gateway import GatewayConfig, ModelCallExchange, ModelGateway
+from .gateway import ModelCapabilities, ModelGateway, NumericRange
 from .metrics import compare_reports
 from .plans import (
     BaselineReusePlan,
@@ -57,14 +57,12 @@ from .storage import (
     CommitConflictError,
     ListableTaskStorage,
     ObjectNotFoundError,
-    StorageCorruptionError,
     TaskNotFoundError,
     TaskStorage,
 )
 from .tasks import Page, Task
 from .workflows import evaluation as evaluation_flow
 from .workflows import samples
-from .workflows._bindings import MODEL_CATALOG_TASK_ID, validate_profile_binding
 from .workflows._preparation import (
     snapshot,
     validate_program_options,
@@ -75,104 +73,34 @@ from .workflows.baseline_reuse import resolve_baseline_validation
 from .workflows.optimization import optimize as _optimize
 
 __all__ = [
-    "MODEL_CATALOG_TASK_ID",
-    "ModelRegistry",
     "ObserverConfig",
     "SprintEngine",
     "TaskRegistry",
 ]
 
 
-def _reject_reserved_task_id(task_id: str) -> str:
-    checked = _require_nonblank("task_id", task_id)
-    if checked == MODEL_CATALOG_TASK_ID:
-        raise ValueError(f"task_id {MODEL_CATALOG_TASK_ID!r} is reserved for the internal model catalog")
-    return checked
+def _canonical_param_specs(
+    param_specs: Mapping[str, NumericRange | frozenset[str] | None] | None,
+) -> list[tuple[str, tuple[Any, ...]]] | None:
+    if param_specs is None:
+        return None
+    canonical: list[tuple[str, tuple[Any, ...]]] = []
+    for key in sorted(param_specs):
+        spec = param_specs[key]
+        if spec is None:
+            canonical.append((key, ("unbounded",)))
+        elif isinstance(spec, NumericRange):
+            canonical.append((key, ("range", spec.min, spec.max)))
+        else:
+            canonical.append((key, ("enum", tuple(sorted(spec)))))
+    return canonical
 
 
 @dataclass(frozen=True)
 class ObserverConfig:
-    """Optional observability hooks for engine events and sanitized gateway exchanges."""
+    """Optional observability hooks for engine events."""
 
     event_handler: Callable[[Any], None] | None = None
-    trace_sink: Callable[[ModelCallExchange], None] | None = None
-
-
-class ModelRegistry:
-    """Versioned registry for declarative, secret-free ``ModelProfile`` assets."""
-
-    def __init__(self, engine: SprintEngine) -> None:
-        self._engine = engine
-
-    def register(self, profile: ModelProfile) -> ModelProfile:
-        """Persist a validated pure-JSON ``ModelProfile`` in the engine model catalog."""
-        if not isinstance(profile, ModelProfile):
-            raise TypeError(f"profile must be a ModelProfile, got {type(profile).__name__}")
-        storage = self._engine._require_storage()
-        repo = Repository(storage, MODEL_CATALOG_TASK_ID)
-        locked_rev = repo.revision
-        if locked_rev == 0:
-            repo.root = empty_root()
-        obj_ref = repo.put(profile)
-        models_sec = repo.root.setdefault("models", {})
-        existing_ref = models_sec.get(profile.profile_id)
-        if existing_ref is not None:
-            if existing_ref == obj_ref:
-                return profile
-            raise CommitConflictError(
-                MODEL_CATALOG_TASK_ID,
-                profile.profile_id,
-                f"ModelProfile {profile.profile_id!r} already exists with different configuration",
-            )
-        models_sec[profile.profile_id] = obj_ref
-        repo.commit(locked_rev, commit_id=f"register-model:{profile.profile_id}:{locked_rev}")
-        return profile
-
-    def get(self, profile_id: str) -> ModelProfile:
-        """Fetch a registered ``ModelProfile`` by ``profile_id``."""
-        _require_nonblank("profile_id", profile_id)
-        storage = self._engine._require_storage()
-        repo = Repository(storage, MODEL_CATALOG_TASK_ID)
-        if repo.revision == 0:
-            raise ObjectNotFoundError(MODEL_CATALOG_TASK_ID, f"models:{profile_id}")
-        ref = repo.root.get("models", {}).get(profile_id)
-        if ref is None:
-            raise ObjectNotFoundError(MODEL_CATALOG_TASK_ID, f"models:{profile_id}")
-        profile = repo.get(ref)
-        if not isinstance(profile, ModelProfile):
-            raise StorageCorruptionError(
-                f"ModelProfile entry {profile_id!r} decoded to {type(profile).__name__}"
-            )
-        return profile
-
-    def list(self, *, cursor: str | None = None, limit: int = 100) -> Page[ModelProfile]:
-        """Paginate registered ``ModelProfile`` assets."""
-        storage = self._engine._require_storage()
-        repo = Repository(storage, MODEL_CATALOG_TASK_ID)
-        if repo.revision == 0:
-            return Page(items=(), next_cursor=None, total_count=0)
-        entries = tuple(repo.root.get("models", {}).items())
-        page_entries, next_cursor, total = paginate_items(
-            entries,
-            task_id=MODEL_CATALOG_TASK_ID,
-            revision=repo.revision,
-            scope="engine.models.list",
-            params={},
-            cursor=cursor,
-            limit=limit,
-        )
-        items = tuple(repo.get(ref) for _, ref in page_entries)
-        return Page(items=items, next_cursor=next_cursor, total_count=total)
-
-    def validate(self, profile_id: str) -> None:
-        """Verify that a registered ``ModelProfile`` resolves cleanly through the gateway."""
-        profile = self.get(profile_id)
-        gateway = self._engine.gateway
-        if gateway is None:
-            raise ValueError("ModelGateway is required to validate ModelProfile")
-        errors = gateway.validate_profile(profile)
-        if errors:
-            raise ValueError("; ".join(errors))
 
 
 class TaskRegistry:
@@ -198,7 +126,7 @@ class TaskRegistry:
 
     def get(self, task_id: str, *, revision: int | None = None) -> Task:
         """Open a lazy revision-pinned ``Task`` handle with zero object pre-reads."""
-        checked_id = _reject_reserved_task_id(task_id)
+        checked_id = _require_nonblank("task_id", task_id)
         return self._engine._load_task_handle(checked_id, revision=revision)
 
     def list(self, *, cursor: str | None = None, limit: int = 100) -> Page[str]:
@@ -216,9 +144,7 @@ class TaskRegistry:
         while len(collected) < limit:
             remaining = limit - len(collected)
             batch, batch_next = storage.list_tasks(cursor=cur, limit=remaining)
-            for tid in batch:
-                if tid != MODEL_CATALOG_TASK_ID:
-                    collected.append(tid)
+            collected.extend(batch)
             next_cursor = batch_next
             if batch_next is None:
                 break
@@ -230,7 +156,7 @@ class TaskRegistry:
 
 
 class SprintEngine(ManagedTasks):
-    """Unified v0.2 entrypoint managing declarative models, tasks, and two-stage plans."""
+    """Unified v0.2 entrypoint managing tasks, programs, and two-stage plans."""
 
     _storage_owner: SprintEngine
     _pinned_routes: str | None = None
@@ -239,7 +165,7 @@ class SprintEngine(ManagedTasks):
         self,
         *,
         storage: TaskStorage | None = None,
-        gateway: GatewayConfig | ModelGateway | None = None,
+        gateway: ModelGateway | None = None,
         runtime: RuntimeConfig | None = None,
         observer: ObserverConfig | None = None,
         factories: Any = None,
@@ -253,20 +179,12 @@ class SprintEngine(ManagedTasks):
             self.gateway: ModelGateway | None = None
         elif isinstance(gateway, ModelGateway):
             self.gateway = gateway
-        elif isinstance(gateway, GatewayConfig):
-            self.gateway = ModelGateway(gateway, trace_sink=self.observer.trace_sink)
         else:
             raise TypeError(
-                f"gateway must be GatewayConfig, ModelGateway, or None, "
-                f"got {type(gateway).__name__}"
+                f"gateway must be a ModelGateway or None, got {type(gateway).__name__}"
             )
         self.factories = factories
-        self._models = ModelRegistry(self)
         self._tasks = TaskRegistry(self)
-
-    @property
-    def models(self) -> ModelRegistry:
-        return self._models
 
     @property
     def tasks(self) -> TaskRegistry:
@@ -277,47 +195,78 @@ class SprintEngine(ManagedTasks):
         view = copy(self)
         view._storage_owner = getattr(self, "_storage_owner", self)
         view.storage = storage
-        view._models = ModelRegistry(view)
         view._tasks = TaskRegistry(view)
         return view
 
     @staticmethod
-    def _route_digest(gateway: ModelGateway) -> str:
-        # Keep only an in-memory fingerprint of the resolved routing behavior. No
-        # credential, credential callback, or header material enters the Plan or keys.
-        return _compute_request_key(
-            {
-                key: (
-                    endpoint.protocol,
-                    endpoint.base_url,
-                    endpoint.path_mode,
-                    endpoint.api_version,
-                    endpoint.auth_header,
-                    endpoint.timeout,
-                    endpoint.max_retries,
-                )
-                for key, endpoint in sorted(gateway.config.endpoints.items())
-            }
-        )
+    def _route_digest(
+        task_model_id: str,
+        task_caps: ModelCapabilities,
+        task_fingerprint: str,
+        reflection_model_id: str | None = None,
+        reflection_caps: ModelCapabilities | None = None,
+        reflection_fingerprint: str | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "task": (
+                task_model_id,
+                task_caps.model_id,
+                task_caps.supports_response_schema,
+                task_caps.revision,
+                _canonical_param_specs(task_caps.param_specs),
+                task_fingerprint,
+            )
+        }
+        if reflection_model_id is not None and reflection_caps is not None:
+            payload["reflection"] = (
+                reflection_model_id,
+                reflection_caps.model_id,
+                reflection_caps.supports_response_schema,
+                reflection_caps.revision,
+                _canonical_param_specs(reflection_caps.param_specs),
+                reflection_fingerprint,
+            )
+        return _compute_request_key(payload)
 
-    def _for_run(self, *profiles: ModelProfile) -> SprintEngine:
-        """Resolve once per endpoint after redelivery checks and before any reservation."""
-        if self.gateway is None:
-            raise ValueError("ModelGateway is required for online execution")
-        gateway = self.gateway._for_run(*profiles)
-        if self._pinned_routes is not None and self._route_digest(gateway) != self._pinned_routes:
-            raise ValueError("Model gateway route changed since preflight; replan before execution")
-        view = self._for_storage(self._require_storage())
-        view.gateway = gateway
-        return view
+    def _for_run(
+        self,
+        task_model_id: str,
+        task_inference: InferenceSpec,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
+    ) -> tuple[ModelCapabilities, str, ModelCapabilities | None, str | None]:
+        """Resolve capabilities and enforce zero describe() drift since preflight."""
+        task_caps, task_fp, refl_caps, refl_fp = super()._for_run(
+            task_model_id,
+            task_inference,
+            reflection_model_id,
+            reflection_inference,
+        )
+        digest = self._route_digest(
+            task_model_id,
+            task_caps,
+            task_fp,
+            reflection_model_id,
+            refl_caps,
+            refl_fp,
+        )
+        if self._pinned_routes is not None and digest != self._pinned_routes:
+            raise ValueError(
+                "Model capabilities changed since preflight; replan before execution"
+            )
+        return task_caps, task_fp, refl_caps, refl_fp
 
     def _context(
         self,
         control: Any = None,
         *,
         mode: str = "evaluate",
-        task_profile: ModelProfile | None = None,
-        reflection_profile: ModelProfile | None = None,
+        task_model_id: str | None = None,
+        task_inference: InferenceSpec | None = None,
+        task_capabilities: ModelCapabilities | None = None,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
+        reflection_capabilities: ModelCapabilities | None = None,
         runtime: RuntimeConfig | None = None,
     ) -> ExecutionContext:
         return ExecutionContext(
@@ -326,9 +275,12 @@ class SprintEngine(ManagedTasks):
             runtime=runtime or self.runtime,
             event_handler=self.observer.event_handler,
             gateway=self.gateway,
-            task_profile=task_profile,
-            reflection_profile=reflection_profile if mode != "evaluate" else None,
-            trace_sink=self.observer.trace_sink,
+            task_model_id=task_model_id,
+            task_inference=task_inference,
+            task_capabilities=task_capabilities,
+            reflection_model_id=reflection_model_id if mode != "evaluate" else None,
+            reflection_inference=reflection_inference if mode != "evaluate" else None,
+            reflection_capabilities=reflection_capabilities if mode != "evaluate" else None,
         )
 
     def _evaluate(
@@ -347,8 +299,9 @@ class SprintEngine(ManagedTasks):
             evaluation,
             runtime=context.runtime,
             gateway=context.gateway,
-            model_profile=context.task_profile,
-            trace_sink=context.trace_sink,
+            model_id=context.task_model_id,
+            inference=context.task_inference,
+            capabilities=context.task_capabilities,
         )
         return evaluator._evaluate(
             dataset,
@@ -468,39 +421,25 @@ class SprintEngine(ManagedTasks):
             feature_version=definition.feature_version,
         )
 
-    def _resolve_profile_in_repo(
-        self,
-        repo: Repository,
-        profile_or_id: str | ModelProfile,
-    ) -> ModelProfile:
-        if isinstance(profile_or_id, ModelProfile):
-            return profile_or_id
-        if type(profile_or_id) is str:
-            _require_nonblank("model_profile_id", profile_or_id)
-            model_ref = repo.root.get("models", {}).get(profile_or_id)
-            if model_ref is not None:
-                obj = repo.get(model_ref)
-                if not isinstance(obj, ModelProfile):
-                    raise StorageCorruptionError(
-                        f"ModelProfile entry {profile_or_id!r} decoded to {type(obj).__name__}"
-                    )
-                return obj
-            return self.models.get(profile_or_id)
-        raise TypeError(
-            f"model_profile must be a profile_id str or ModelProfile, "
-            f"got {type(profile_or_id).__name__}"
-        )
-
     def _create_program_binding(
         self,
         task: Task,
         *,
         spec_id: str,
-        model_profile_id: str | ModelProfile,
+        model_id: str,
+        inference: InferenceSpec | None = None,
         expected_revision: int,
         commit_id: str | None = None,
     ) -> Program:
         _require_nonblank("spec_id", spec_id)
+        _require_nonblank("model_id", model_id)
+        resolved_inference = InferenceSpec() if inference is None else inference
+        if not isinstance(resolved_inference, InferenceSpec):
+            raise TypeError(
+                f"inference must be InferenceSpec or None, got {type(resolved_inference).__name__}"
+            )
+        if self.gateway is not None:
+            self._describe_and_validate(self.gateway, model_id, resolved_inference)
         repo, locked_rev = self._open_repo_at(
             task.task_id,
             expected_revision=expected_revision,
@@ -511,10 +450,8 @@ class SprintEngine(ManagedTasks):
         if spec_ref is None:
             raise ObjectNotFoundError(task.task_id, f"specs:{spec_id}")
         spec = repo.get(spec_ref)
-        profile = self._resolve_profile_in_repo(repo, model_profile_id)
-        validate_profile_binding(repo, profile)
         pid = f"prog-{uuid.uuid4().hex}"
-        prog = bind_program(pid, spec, profile)
+        prog = bind_program(pid, spec, model_id, resolved_inference)
         prog_ref = repo.put(prog)
         programs_sec = repo.root.setdefault("programs", {})
         if pid in programs_sec:
@@ -525,8 +462,6 @@ class SprintEngine(ManagedTasks):
                 pid,
                 f"Program {pid!r} already exists with different spec or model binding",
             )
-        if profile.profile_id not in repo.root.get("models", {}):
-            repo.root.setdefault("models", {})[profile.profile_id] = repo.put(profile)
         programs_sec[pid] = prog_ref
         effective_commit_id = (
             _require_nonblank("commit_id", commit_id)
@@ -559,8 +494,9 @@ class SprintEngine(ManagedTasks):
             task_def.current_dataset_version if dataset_version is None else dataset_version
         )
         spec_id: str | None = None
-        model_profile_id: str | None = None
-        model_profile_digest: str | None = None
+        model_id: str | None = None
+        model_fingerprint: str | None = None
+        routes: str | None = None
         sample_count = 0
 
         try:
@@ -572,14 +508,16 @@ class SprintEngine(ManagedTasks):
             _, dataset = self._snapshot(repo, effective_ds_ver)
             eval_ds = dataset.partition(split)
             sample_count = len(eval_ds.examples)
-            prog, spec, model_profile = self._load_program_bundle(repo, program_id)
+            prog, spec = self._load_program_bundle(repo, program_id)
             spec_id = prog.spec_id
-            model_profile_id = model_profile.profile_id
-            model_profile_digest = model_profile.model_fingerprint
-            validate_profile_binding(repo, model_profile)
+            model_id = prog.model_id
             if self.gateway is None:
                 raise ValueError("ModelGateway is required for evaluate()")
-            routes = self._route_digest(self.gateway._for_run(model_profile))
+            task_caps, task_fp = self._describe_and_validate(
+                self.gateway, prog.model_id, prog.inference
+            )
+            model_fingerprint = task_fp
+            routes = self._route_digest(prog.model_id, task_caps, task_fp)
             program_obj = self._restore_and_verify(spec, task_def)
             validate_program_options(program_obj)
             SampleEvaluator(task_def.targets, _decode_evaluation_policy(task_def.evaluation))
@@ -625,8 +563,8 @@ class SprintEngine(ManagedTasks):
             program_id=program_id,
             split=split,
             spec_id=spec_id,
-            model_profile_id=model_profile_id,
-            model_profile_digest=model_profile_digest,
+            model_id=model_id,
+            model_fingerprint=model_fingerprint,
             sample_count=sample_count,
             estimated_task_calls=sample_count if ok else 0,
             _executor=_exec if ok else None,
@@ -639,7 +577,8 @@ class SprintEngine(ManagedTasks):
         program_id: str,
         mode: str = "search",
         optimizer: GEPAConfig | None = None,
-        reflection_profile: str | ModelProfile | None = None,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
         baseline_evaluation: str | None = "auto",
         sample_plan: SampleSetPlan | None = None,
         stop_condition: Any = None,
@@ -665,14 +604,26 @@ class SprintEngine(ManagedTasks):
             errors.append(f"Dataset version {effective_ds_ver!r} not found")
 
         spec_id: str | None = None
-        model_profile_id: str | None = None
-        model_profile_digest = ""
-        refl_profile: ModelProfile | None = None
+        model_id = ""
+        model_fingerprint = ""
+        effective_refl_model_id: str | None = None
+        effective_refl_inference: InferenceSpec | None = None
+        refl_fingerprint: str | None = None
+        routes: str | None = None
         baseline_module: dspy.Module | None = None
-        model_profile: ModelProfile | None = None
+        prog: Program | None = None
         try:
             pinned_runtime = snapshot(self.runtime)
             _require_nonblank("program_id", program_id)
+            if reflection_model_id is not None:
+                _require_nonblank("reflection_model_id", reflection_model_id)
+            if reflection_inference is not None and not isinstance(
+                reflection_inference, InferenceSpec
+            ):
+                raise TypeError(
+                    f"reflection_inference must be InferenceSpec or None, "
+                    f"got {type(reflection_inference).__name__}"
+                )
             effective_optimizer = snapshot(effective_optimizer)
             sample_plan = snapshot(sample_plan)
             if sample_plan is not None:
@@ -684,21 +635,42 @@ class SprintEngine(ManagedTasks):
                     raise ValueError(
                         "Search validation evidence is only available via explicit diagnose()"
                     )
-            prog, spec, model_profile = self._load_program_bundle(repo, effective_program_id)
+            prog, spec = self._load_program_bundle(repo, effective_program_id)
             spec_id = prog.spec_id
-            model_profile_id = model_profile.profile_id
-            model_profile_digest = model_profile.model_fingerprint
-            validate_profile_binding(repo, model_profile)
-            refl_profile = (
-                model_profile
-                if reflection_profile is None
-                else snapshot(self._resolve_profile_in_repo(repo, reflection_profile))
+            model_id = prog.model_id
+            effective_refl_model_id = (
+                prog.model_id if reflection_model_id is None else reflection_model_id
             )
-            if refl_profile is not model_profile:
-                validate_profile_binding(repo, refl_profile)
+            if reflection_inference is not None:
+                effective_refl_inference = reflection_inference
+            elif effective_refl_model_id == prog.model_id:
+                effective_refl_inference = prog.inference
+            else:
+                effective_refl_inference = InferenceSpec()
             if self.gateway is None:
                 raise ValueError("ModelGateway is required for optimize()")
-            routes = self._route_digest(self.gateway._for_run(model_profile, refl_profile))
+            task_caps, task_fp = self._describe_and_validate(
+                self.gateway, prog.model_id, prog.inference
+            )
+            model_fingerprint = task_fp
+            if (
+                effective_refl_model_id == prog.model_id
+                and effective_refl_inference == prog.inference
+            ):
+                refl_caps, refl_fp = task_caps, task_fp
+            else:
+                refl_caps, refl_fp = self._describe_and_validate(
+                    self.gateway, effective_refl_model_id, effective_refl_inference
+                )
+            refl_fingerprint = refl_fp
+            routes = self._route_digest(
+                prog.model_id,
+                task_caps,
+                task_fp,
+                effective_refl_model_id,
+                refl_caps,
+                refl_fp,
+            )
             baseline_module = self._restore_and_verify(spec, task_def)
             validate_program_options(baseline_module)
         except Exception as exc:  # noqa: BLE001
@@ -733,10 +705,11 @@ class SprintEngine(ManagedTasks):
             reused=False,
             dataset_version=effective_ds_ver,
             program_id=effective_program_id,
-            model_profile_digest=model_profile_digest,
+            model_id=model_id,
+            model_fingerprint=model_fingerprint,
             reason="disabled" if baseline_evaluation is None else "preflight_failed",
         )
-        if dataset is not None and model_profile is not None:
+        if dataset is not None and prog is not None and model_fingerprint:
             try:
                 reuse = resolve_baseline_validation(
                     repo,
@@ -744,7 +717,8 @@ class SprintEngine(ManagedTasks):
                     targets=task_def.targets,
                     evaluation_policy=evaluation_policy,
                     program_id=effective_program_id,
-                    model_profile_digest=model_profile.model_fingerprint,
+                    model_id=prog.model_id,
+                    model_fingerprint=model_fingerprint,
                     baseline_evaluation=baseline_evaluation,
                 )
                 warnings.extend(reuse.warnings)
@@ -753,7 +727,8 @@ class SprintEngine(ManagedTasks):
                     reused=reuse.reused,
                     dataset_version=reuse.dataset_version,
                     program_id=reuse.program_id,
-                    model_profile_digest=reuse.model_profile_digest,
+                    model_id=reuse.model_id,
+                    model_fingerprint=reuse.model_fingerprint,
                     source_ref=reuse.source_ref,
                     source_kind=reuse.source_kind,
                     baseline_score=reuse.baseline_score,
@@ -828,7 +803,8 @@ class SprintEngine(ManagedTasks):
                 sample_plan=sample_plan,
                 control=control,
                 optimizer=effective_optimizer,
-                reflection_profile=refl_profile,
+                reflection_model_id=effective_refl_model_id,
+                reflection_inference=effective_refl_inference,
                 baseline_evaluation=baseline_evaluation,
                 pinned_reuse=reuse_plan,
                 pinned_runtime=pinned_runtime,
@@ -846,9 +822,10 @@ class SprintEngine(ManagedTasks):
             baseline_reuse=reuse_plan,
             budget=budget,
             spec_id=spec_id,
-            model_profile_id=model_profile_id,
-            model_profile_digest=model_profile_digest or None,
-            reflection_profile_id=refl_profile.profile_id if refl_profile is not None else None,
+            model_id=model_id or None,
+            model_fingerprint=model_fingerprint or None,
+            reflection_model_id=effective_refl_model_id,
+            reflection_model_fingerprint=refl_fingerprint,
             estimated_task_calls=budget.estimated_max_task_calls if ok else 0,
             _executor=_exec if ok else None,
         )

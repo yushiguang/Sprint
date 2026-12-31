@@ -11,7 +11,7 @@ from typing import Any
 import dspy
 import pytest
 
-from sprint.engine import ModelProfile, SprintEngine
+from sprint.engine import SprintEngine
 from sprint.engine._contracts import ClassificationTarget, Dataset
 from sprint.engine._persistence import Repository
 from sprint.engine.results import (
@@ -732,20 +732,13 @@ def test_cursor_binding_rejects_mismatched_task_revision_scope_and_filters(
 
 
 def test_task_handle_lazy_reads_and_list_tasks(storage: _MeteredAuthStorage) -> None:
-    """SprintEngine without gateway lists tasks, filters internal model catalog, and reads lazily."""
+    """SprintEngine without gateway lists tasks and reads lazily."""
     _seed_rich_task(storage, "alpha-task")
     _seed_rich_task(storage, "beta-task")
 
     engine = SprintEngine(storage=storage)
-    profile = ModelProfile(profile_id="catalog-p1", endpoint_id="ep-ro", model="gpt-4o-mini")
-    engine.models.register(profile)
-
-    # Internal model catalog task ID is forbidden for user tasks and excluded from list().
-    with pytest.raises(ValueError, match="reserved"):
-        engine.tasks.get("__sprint_models__")
 
     listed = engine.tasks.list(limit=10)
-    assert "__sprint_models__" not in listed.items
     assert set(listed.items) == {"alpha-task", "beta-task"}
 
     # Read-only engine without gateway opens lazy revision-pinned Task handle (zero object pre-reads).
@@ -755,5 +748,4 @@ def test_task_handle_lazy_reads_and_list_tasks(storage: _MeteredAuthStorage) -> 
     assert handle.revision == 1
     assert storage.object_reads == reads_before
     assert handle.refresh().revision == 1
-    assert engine.models.get("catalog-p1") == profile
 

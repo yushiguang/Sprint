@@ -40,10 +40,10 @@ model {
     }
   }
 
-  model_gateway = external '模型网关 (OpenAI / 内部 Azure OpenAI)' {
-    description '承载任务推理与反思提案的模型服务；由引擎内置 ModelGateway 经 dspy.lm15 统一路由与记账，真实网关限额与凭据由宿主通过 GatewayConfig 注入。'
+  model_gateway = external '宿主 ModelGateway 适配器' {
+    description '承载任务推理与反思提案的模型服务；由宿主应用实现 ModelGateway 协议（describe / complete）并注入 SprintEngine，宿主自行负责重试、限流、凭据与原始 HTTP 日志。'
     metadata {
-      isolation 'per-thread DSPy context, sanitized trace_sink, native cancellation'
+      isolation 'per-thread DSPy context, host-owned retries & credentials, ModelRequestCancelled'
       invariants 'INV-005, INV-006, INV-012, INV-014, INV-015'
     }
   }

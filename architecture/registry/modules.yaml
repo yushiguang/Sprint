@@ -4,7 +4,7 @@ modules:
   - id: storage
     name: 契约与持久化存储
     description: >-
-      共享不可变契约（含 ModelProfile 与 Program）、预测与搜索结果类型、TaskStorage /
+      共享不可变契约（含 InferenceSpec 与 Program）、预测与搜索结果类型、TaskStorage /
       ListableTaskStorage 协议、CAS 提交、Schema v2 JSON 编解码与 Harness 共用的显式类型准入表，
       以及按修订版本固定的惰性 OO Task 句柄门面。
     layer: foundation
@@ -30,14 +30,15 @@ modules:
     name: 执行运行时与网关
     description: >-
       单次执行的 ExecutionControl 生命周期、协作式取消、按线程隔离的 DSPy 上下文、
-      基于 dspy.lm15 的内置 ModelGateway（OpenAI / Azure OpenAI 路由、去敏 trace_sink、
-      按候选与样本隔离、按 attempt 去重并按逻辑请求汇总），以及带版本号的执行事件与进度快照。
+      宿主注入的 ModelGateway 协议与类型（describe/complete、ModelCapabilities、
+      InferenceSpec 校验与指纹计算、TokenUsage、逻辑请求与 attempt 汇总），
+      以及内部 DSPy BaseLM 桥接与带版本号的执行事件和进度快照。
     layer: runtime
     likec4_id: sprint_engine.runtime
     paths:
       - packages/engine/src/sprint/engine/events.py
       - packages/engine/src/sprint/engine/gateway.py
-      - packages/engine/src/sprint/engine/_lm15_gateway.py
+      - packages/engine/src/sprint/engine/_gateway_bridge.py
       - packages/engine/src/sprint/engine/_runtime.py
     public_modules:
       - sprint.engine.events
@@ -157,9 +158,9 @@ modules:
   - id: engine
     name: 引擎入口与工作流编排
     description: >-
-      sprint.engine 顶层公共门面（__init__.py）、SprintEngine（含 ModelRegistry /
-      TaskRegistry）、两阶段同步 Plan -> execute() 的只读预检与输入快照、模型与修订
-      绑定、Scope I 基线复用与诊断共用的历史证据核验、搜索候选与验证摘要封存，
+      sprint.engine 顶层公共门面（__init__.py）、SprintEngine（含 TaskRegistry）、
+      两阶段同步 Plan -> execute() 的只读预检与输入快照、模型能力与修订绑定、
+      Scope I 基线复用与诊断共用的历史证据核验、搜索候选与验证摘要封存，
       以及评价、比较、诊断、复核与补样的幂等编排和取消裁决。
     layer: workflow
     likec4_id: sprint_engine.engine

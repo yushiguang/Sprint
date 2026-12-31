@@ -18,7 +18,7 @@ from sprint.engine._contracts import (
     ClassificationTarget,
     EvaluationDataset,
     EvaluationPolicy,
-    ModelProfile,
+    InferenceSpec,
     RuntimeConfig,
 )
 from sprint.engine._evaluation import (
@@ -28,7 +28,7 @@ from sprint.engine._evaluation import (
     verify_reused_validation_records,
 )
 from sprint.engine._runtime import ExecutionFailed
-from sprint.engine.gateway import EndpointConfig, GatewayConfig, ModelCallExchange, ModelGateway
+from sprint.engine.gateway import ModelCapabilities, ModelRequest, ModelResponse, TokenUsage
 from sprint.engine.metrics import (
     Accuracy,
     MacroF1,
@@ -946,65 +946,27 @@ def test_malformed_completion_never_repairs_a_valid_label(text: str) -> None:
 def test_dataset_evaluator_executes_via_model_gateway_and_profile() -> None:
     import json
 
-    from dspy._vendor.lm15.transports import TransportResponse
-
-    class _ScriptedTransport:
+    class _StubGateway:
         def __init__(self, labels: list[str]) -> None:
             self._labels = iter(labels)
-            self.requests: list[Any] = []
+            self.requests: list[ModelRequest] = []
 
-        def stream(self, request: Any) -> TransportResponse:
+        def describe(self, model_id: str) -> ModelCapabilities:
+            return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="r1")
+
+        def complete(self, request: ModelRequest) -> ModelResponse:
             self.requests.append(request)
             label = next(self._labels)
-            payload = {
-                "id": f"chatcmpl-{len(self.requests)}",
-                "object": "chat.completion",
-                "model": "gpt-4o-mini",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": json.dumps({"label": label, "confidence": 0.8}),
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            }
-            body = json.dumps(payload).encode("utf-8")
-            return TransportResponse(
-                status=200,
-                reason="OK",
-                headers=[("x-request-id", f"req-{len(self.requests)}"), ("content-type", "application/json")],
-                http_version="HTTP/1.1",
-                chunks=iter((body,)),
-                release=lambda _done: None,
+            return ModelResponse(
+                text=json.dumps({"label": label, "confidence": 0.8}),
+                usage=TokenUsage(input_tokens=10, output_tokens=5),
+                provider_request_id=f"req-{len(self.requests)}",
+                response_model="gpt-4o-mini",
+                http_status=200,
             )
 
-    transport = _ScriptedTransport(["A", "C"])
-    exchanges: list[ModelCallExchange] = []
-    gateway = ModelGateway(
-        GatewayConfig(
-            endpoints={
-                "openai-gw": EndpointConfig(
-                    protocol="openai-chat",
-                    base_url="https://openai-gateway.example/api/v3",
-                    api_key="sk-test-secret",
-                    path_mode="direct",
-                    auth_header="bearer",
-                    max_retries=1,
-                )
-            },
-            transport=transport,
-        )
-    )
-    profile = ModelProfile(
-        profile_id="eval-profile-v1",
-        endpoint_id="openai-gw",
-        model="gpt-4o-mini",
-        temperature=0.0,
-    )
+    gateway = _StubGateway(["A", "C"])
+    inference = InferenceSpec(temperature=0.0)
     target = ClassificationTarget("completeness", ("A", "B", "C"))
     spec = ClassificationProgramSpec(
         instructions="Classify completeness.",
@@ -1022,21 +984,22 @@ def test_dataset_evaluator_executes_via_model_gateway_and_profile() -> None:
         version="gw-v1",
     )
 
-    with pytest.raises(ValueError, match="either task_lm or model_profile"):
+    with pytest.raises(ValueError, match="either task_lm or model_id"):
         DatasetEvaluator(
             targets=(target,),
             task_lm=DummyLM([]),
             gateway=gateway,
-            model_profile=profile,
+            model_id="gpt-4o-mini",
+            inference=inference,
         )
     with pytest.raises(ValueError, match="gateway is required"):
-        DatasetEvaluator(targets=(target,), model_profile=profile)
+        DatasetEvaluator(targets=(target,), model_id="gpt-4o-mini", inference=inference)
 
     evaluator = DatasetEvaluator(
         targets=(target,),
         gateway=gateway,
-        model_profile=profile,
-        trace_sink=exchanges.append,
+        model_id="gpt-4o-mini",
+        inference=inference,
     )
     report = evaluator.evaluate(program=program, dataset=dataset)
     assert report.prediction_source == "program"
@@ -1045,13 +1008,9 @@ def test_dataset_evaluator_executes_via_model_gateway_and_profile() -> None:
     assert math.isclose(report.mean_score, 0.5)
     assert report.records is not None
     assert report.records[0].signals is not None
-    assert report.records[0].signals["completeness"].profile_id == "eval-profile-v1"
+    assert report.records[0].signals["completeness"].profile_id == "gpt-4o-mini"
     assert report.runtime_statistics.task_requests == 2
-    assert len(transport.requests) == 2
-    assert len(exchanges) == 2
-    for ex in exchanges:
-        header_keys = {k.lower() for k in ex.request_headers}
-        assert "authorization" not in header_keys
+    assert len(gateway.requests) == 2
 
     # Replay must not touch the gateway.
     replay_report = evaluator.evaluate_predictions(
@@ -1062,29 +1021,16 @@ def test_dataset_evaluator_executes_via_model_gateway_and_profile() -> None:
         ),
     )
     assert replay_report.prediction_source == "replay"
-    assert len(transport.requests) == 2
+    assert len(gateway.requests) == 2
 
-    # Per-call gateway + model_profile override on a bare DatasetEvaluator works too.
-    override_transport = _ScriptedTransport(["A", "B"])
-    override_gateway = ModelGateway(
-        GatewayConfig(
-            endpoints={
-                "openai-gw": EndpointConfig(
-                    protocol="openai-chat",
-                    base_url="https://openai-gateway.example/api/v3",
-                    api_key="sk-override-secret",
-                    path_mode="direct",
-                    auth_header="bearer",
-                )
-            },
-            transport=override_transport,
-        )
-    )
+    # Per-call gateway + model_id override on a bare DatasetEvaluator works too.
+    override_gateway = _StubGateway(["A", "B"])
     bare_report = DatasetEvaluator(targets=(target,)).evaluate(
         program=program,
         dataset=dataset,
         gateway=override_gateway,
-        model_profile=profile,
+        model_id="gpt-4o-mini",
+        inference=inference,
     )
     assert bare_report.mean_score == 1.0
-    assert len(override_transport.requests) == 2
+    assert len(override_gateway.requests) == 2

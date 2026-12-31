@@ -8,7 +8,7 @@ from typing import Any
 
 import dspy
 
-from sprint.engine._contracts import Dataset, GEPAConfig, ModelProfile, Program
+from sprint.engine._contracts import Dataset, GEPAConfig, InferenceSpec, Program
 from sprint.engine._persistence import (
     Codec,
     decode_object_envelope,
@@ -52,7 +52,6 @@ __all__ = [
     "Task",
     "TaskDatasets",
     "TaskDiagnostics",
-    "TaskModels",
     "TaskNotFoundError",
     "TaskPrograms",
     "TaskResults",
@@ -684,57 +683,6 @@ class TaskSpecs:
         return obj
 
 
-class TaskModels:
-    """Lazy version-pinned access to ``ModelProfile`` snapshots referenced by this task."""
-
-    def __init__(self, view: Task) -> None:
-        self._view = view
-
-    def list(
-        self,
-        *,
-        cursor: str | None = None,
-        limit: int = 100,
-    ) -> Page[ModelProfile]:
-        models_map = self._view._root.get("models", {})
-        entries = tuple(models_map.items())
-        page_entries, next_cursor, total = paginate_items(
-            entries,
-            task_id=self._view.task_id,
-            revision=self._view.revision,
-            scope="models.list",
-            params={},
-            cursor=cursor,
-            limit=limit,
-        )
-        items = tuple(self._load_model(profile_id, ref) for profile_id, ref in page_entries)
-        return Page(items=items, next_cursor=next_cursor, total_count=total)
-
-    def get(self, profile_id: str) -> ModelProfile:
-        _require_nonblank("profile_id", profile_id)
-        ref = self._view._root.get("models", {}).get(profile_id)
-        if ref is None:
-            raise ObjectNotFoundError(
-                self._view.task_id,
-                f"models:{profile_id}",
-                f"ModelProfile {profile_id!r} not found in task {self._view.task_id!r} "
-                f"at revision {self._view.revision}",
-            )
-        return self._load_model(profile_id, ref)
-
-    def _load_model(self, profile_id: str, ref: str) -> ModelProfile:
-        obj = self._view._read_reachable("models", profile_id, ref)
-        if not isinstance(obj, ModelProfile):
-            raise StorageCorruptionError(
-                f"ModelProfile entry {profile_id!r} decoded to {type(obj).__name__}"
-            )
-        if obj.profile_id != profile_id:
-            raise StorageCorruptionError(
-                f"ModelProfile entry {profile_id!r} has mismatched profile_id={obj.profile_id!r}"
-            )
-        return obj
-
-
 class TaskPrograms:
     """Lazy version-pinned access to executable ``Program`` bindings."""
 
@@ -744,16 +692,18 @@ class TaskPrograms:
     def create(
         self,
         spec_id: str,
-        model_profile_id: str | ModelProfile,
+        model_id: str,
         *,
+        inference: InferenceSpec | None = None,
         expected_revision: int | None = None,
         commit_id: str | None = None,
     ) -> Program:
-        """Bind a persisted ``ClassificationSpec`` and ``ModelProfile`` into a new ``Program``."""
+        """Bind a persisted ``ClassificationSpec``, ``model_id``, and ``InferenceSpec``."""
         return self._view._require_engine()._create_program_binding(
             self._view,
             spec_id=spec_id,
-            model_profile_id=model_profile_id,
+            model_id=model_id,
+            inference=inference,
             expected_revision=(
                 self._view.revision if expected_revision is None else expected_revision
             ),
@@ -1197,7 +1147,6 @@ class Task:
         self._engine = engine
         self._datasets = TaskDatasets(self)
         self._specs = TaskSpecs(self)
-        self._models = TaskModels(self)
         self._programs = TaskPrograms(self)
         self._runs = TaskRuns(self)
         self._results = TaskResults(self)
@@ -1293,10 +1242,6 @@ class Task:
         return self._specs
 
     @property
-    def models(self) -> TaskModels:
-        return self._models
-
-    @property
     def programs(self) -> TaskPrograms:
         return self._programs
 
@@ -1369,7 +1314,8 @@ class Task:
         *,
         mode: str = "search",
         optimizer: GEPAConfig | None = None,
-        reflection_profile: str | ModelProfile | None = None,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
         baseline_evaluation: str | None = "auto",
         sample_plan: Any = None,
         stop_condition: Any = None,
@@ -1380,7 +1326,8 @@ class Task:
             program_id=program_id,
             mode=mode,
             optimizer=optimizer,
-            reflection_profile=reflection_profile,
+            reflection_model_id=reflection_model_id,
+            reflection_inference=reflection_inference,
             baseline_evaluation=baseline_evaluation,
             sample_plan=sample_plan,
             stop_condition=stop_condition,
