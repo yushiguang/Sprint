@@ -437,12 +437,14 @@ def test_real_repo_generated_files_are_deterministic_and_clean() -> None:
         assert serialize_json(parsed) == text
 
 
-# Griffe 2.5.0 oneline diagnostics for ADR-0003 §2, with deliberately shifted lines.
+# Griffe 2.5.0 oneline diagnostics for ADR-0003..0006, with deliberately shifted lines.
 _MIGRATION = "".join(
     f"packages/engine/src/sprint/engine/{line}\n"
     for line in (
         "__init__.py:0: OptimizationEngine: Public object was removed",
         "__init__.py:0: TaskView: Public object was removed",
+        "gateway.py:0: BoundGatewayEngine: Public object was removed",
+        "gateway.py:0: GatewayEngine: Public object was removed",
         "tasks.py:0: TaskView: Public object was removed",
         "assets.py:0: ProgramDefinition: Public object was removed",
         "assets.py:0: ProgramContract: Public object was removed",
@@ -455,10 +457,11 @@ _MIGRATION = "".join(
         "assets.py:0: asset_from_dict: Public object was removed",
         "assets.py:0: deserialize_asset: Public object was removed",
         "assets.py:0: verify_program: Public object was removed",
+        "workflows/evaluation.py:87: evaluate_program(profile): Parameter was removed",
+        "workflows/evaluation.py:0: replay_predictions: Public object was removed",
         "workflows/optimization.py:101: optimize(baseline_program_id): Parameter was removed",
         "workflows/optimization.py:101: optimize(profile): Parameter was removed",
-        "workflows/evaluation.py:87: evaluate_program(profile): Parameter was removed",
-        "workflows/evaluation.py:380: replay_predictions(profile): Parameter was removed",
+        "workflows/optimization.py:101: optimize(program_id): Parameter was added as required",
     )
 )
 
@@ -528,6 +531,10 @@ def test_griffe_accepts_exact_migration_in_any_order(
         pytest.param(_MIGRATION.replace("replay_predictions", "evaluate_program"), id="callable"),
         pytest.param(
             _MIGRATION.replace("Parameter was removed", "Public object was removed"), id="kind"
+        ),
+        pytest.param(
+            _MIGRATION.replace("Parameter was added as required", "Parameter was removed"),
+            id="added-required-kind",
         ),
         pytest.param(_MIGRATION + "ERROR: unable to load module\n", id="error"),
     ],

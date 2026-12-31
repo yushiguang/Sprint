@@ -35,43 +35,46 @@ def run_import_linter(engine_dir: Path) -> tuple[bool, str]:
     return proc.returncode == 0, output
 
 
-# ADR-0003 §2. Keep the re-export and the definition of TaskView distinct.
-_V02_REMOVALS = Counter(
+# ADR-0003..0006. Keep the re-export and the definition of TaskView distinct.
+_V02_BREAKING = Counter(
     [
-        ("__init__.py", "OptimizationEngine", None, "Public object"),
-        ("__init__.py", "TaskView", None, "Public object"),
-        ("tasks.py", "TaskView", None, "Public object"),
-        ("assets.py", "ProgramDefinition", None, "Public object"),
-        ("assets.py", "ProgramContract", None, "Public object"),
-        ("assets.py", "ProgramAsset", None, "Public object"),
-        ("assets.py", "export_program", None, "Public object"),
-        ("assets.py", "export_candidate", None, "Public object"),
-        ("assets.py", "restore_program", None, "Public object"),
-        ("assets.py", "asset_to_dict", None, "Public object"),
-        ("assets.py", "serialize_asset", None, "Public object"),
-        ("assets.py", "asset_from_dict", None, "Public object"),
-        ("assets.py", "deserialize_asset", None, "Public object"),
-        ("assets.py", "verify_program", None, "Public object"),
-        ("workflows/optimization.py", "optimize", "baseline_program_id", "Parameter"),
-        ("workflows/optimization.py", "optimize", "profile", "Parameter"),
-        ("workflows/evaluation.py", "evaluate_program", "profile", "Parameter"),
-        ("workflows/evaluation.py", "replay_predictions", "profile", "Parameter"),
+        ("__init__.py", "OptimizationEngine", None, "Public object was removed"),
+        ("__init__.py", "TaskView", None, "Public object was removed"),
+        ("gateway.py", "BoundGatewayEngine", None, "Public object was removed"),
+        ("gateway.py", "GatewayEngine", None, "Public object was removed"),
+        ("tasks.py", "TaskView", None, "Public object was removed"),
+        ("assets.py", "ProgramDefinition", None, "Public object was removed"),
+        ("assets.py", "ProgramContract", None, "Public object was removed"),
+        ("assets.py", "ProgramAsset", None, "Public object was removed"),
+        ("assets.py", "export_program", None, "Public object was removed"),
+        ("assets.py", "export_candidate", None, "Public object was removed"),
+        ("assets.py", "restore_program", None, "Public object was removed"),
+        ("assets.py", "asset_to_dict", None, "Public object was removed"),
+        ("assets.py", "serialize_asset", None, "Public object was removed"),
+        ("assets.py", "asset_from_dict", None, "Public object was removed"),
+        ("assets.py", "deserialize_asset", None, "Public object was removed"),
+        ("assets.py", "verify_program", None, "Public object was removed"),
+        ("workflows/evaluation.py", "evaluate_program", "profile", "Parameter was removed"),
+        ("workflows/evaluation.py", "replay_predictions", None, "Public object was removed"),
+        ("workflows/optimization.py", "optimize", "baseline_program_id", "Parameter was removed"),
+        ("workflows/optimization.py", "optimize", "profile", "Parameter was removed"),
+        ("workflows/optimization.py", "optimize", "program_id", "Parameter was added as required"),
     ]
 )
-_REMOVAL = re.compile(
+_BREAKING = re.compile(
     r"packages/engine/src/sprint/engine/([^:]+):[0-9]+: (\w+)(?:\((\w+)\))?: "
-    r"(Public object|Parameter) was removed"
+    r"(Public object was removed|Parameter was removed|Parameter was added as required)"
 )
 
 
-def _matches_v02_removals(stderr: str) -> bool:
+def _matches_v02_breaking(stderr: str) -> bool:
     findings: Counter[tuple[str | None, ...]] = Counter()
     for line in stderr.removesuffix("\n").split("\n"):
-        match = _REMOVAL.fullmatch(line)
+        match = _BREAKING.fullmatch(line)
         if match is None:
             return False
         findings[match.groups()] += 1
-    return findings == _V02_REMOVALS
+    return findings == _V02_BREAKING
 
 
 def _git(repo_root: Path, *args: str) -> str:
@@ -130,9 +133,12 @@ def run_griffe_check(repo_root: Path, base_ref: str) -> tuple[bool, str]:
 
     if (old, new) == ("0.1.0", "0.2.0"):
         # Griffe 2.5 emits findings on stderr and exits 1. Never filter individual lines.
-        if proc.returncode == 1 and not proc.stdout and _matches_v02_removals(proc.stderr):
+        if proc.returncode == 1 and not proc.stdout and _matches_v02_breaking(proc.stderr):
             return True, output
-        return False, f"Expected exact ADR-0003 removals (Griffe exit {proc.returncode}):\n{output}"
+        return False, (
+            f"Expected exact ADR-0003..0006 breaking changes (Griffe exit {proc.returncode}):\n"
+            f"{output}"
+        )
     if proc.returncode or proc.stdout or proc.stderr:
         return False, f"Unexpected Griffe result (exit {proc.returncode}):\n{output}"
     return True, ""
