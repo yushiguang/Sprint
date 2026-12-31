@@ -83,7 +83,7 @@ model {
     }
 
     // ------------------------------------------------------------------
-    // 2. runtime (runtime) — 3 files
+    // 2. runtime (runtime) — 4 files
     // ------------------------------------------------------------------
     runtime = domain '执行运行时与网关' {
       #runtime #shipped
@@ -92,7 +92,7 @@ model {
       metadata {
         module_id 'runtime'
         layer 'runtime'
-        files '3'
+        files '4'
         invariants 'INV-005, INV-007, INV-011, INV-012, INV-014, INV-015'
       }
 
@@ -548,7 +548,7 @@ model {
   // Domain-Component -> External System Grounding Edges
   // ====================================================================
   sprint_engine.storage.storage_port -[persists]-> task_storage '执行 5 操作 CAS 持久化读写'
-  sprint_engine.runtime.lm15_gateway -[invokes]-> model_gateway 'dspy.lm15 路由、去敏与原生取消'
+  sprint_engine.runtime.gateway -[invokes]-> model_gateway '宿主 ModelGateway 端口调用与原生取消'
   sprint_engine.core.program -[depends]-> dspy_framework '动态 Signature 与严格 JSON Adapter'
   sprint_engine.optimization.budget -[invokes]-> gepa_optimizer '调用官方 GEPA 0.1.4 搜索（仅 train/val）'
 }

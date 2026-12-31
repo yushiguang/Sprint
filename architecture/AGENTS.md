@@ -12,10 +12,10 @@ Read the root [`AGENTS.md`](../AGENTS.md) and [`CONTRIBUTING.md`](../CONTRIBUTIN
   - `views.c4`: 9 interactive views — static (`index`, `engine_domains`, `domain_engine`, `domain_optimization`, `domain_diagnostics`, `domain_storage`) and dynamic (`flow_optimize_run`, `flow_diagnose_review`, `flow_recovery_commit`).
 - `mcp-likec4.example.json`: Clean stdio MCP config for `@likec4/mcp` (`npx -y @likec4/mcp architecture`) so local AI agents can query elements, relations, and views directly.
 - `registry/schemas/*.schema.json`: Strict JSON Schema (Draft 2020-12, `additionalProperties: false`) for all registry YAML files.
-- `registry/modules.yaml`: Authoritative mapping of 100% of `.py` files under `packages/engine/src/sprint/engine/` into 7 domains (`storage`, `runtime`, `core`, `evaluation`, `diagnostics`, `optimization`, `engine`).
+- `registry/modules.yaml`: Authoritative mapping of 100% of `.py` files (40 files) under `packages/engine/src/sprint/engine/` into 7 domains (`storage`, `runtime`, `core`, `evaluation`, `diagnostics`, `optimization`, `engine`).
 - `registry/invariants.yaml`: Hard invariants (`INV-001`..`INV-015`) with real verified pytest nodeids or static checks.
-- `registry/capabilities.yaml`: Capability ledger (`CAP-001`..`CAP-012`) with status in `{shipped, pilot-pending, experimental, proposal}`.
-- `adr/`: Architecture Decision Records in MADR format (starting with `0001-layered-ssot-and-agent-harness.md`).
+- `registry/capabilities.yaml`: Capability ledger (`CAP-001`..`CAP-013`) with status in `{shipped, pilot-pending, experimental, proposal}`.
+- `adr/`: Architecture Decision Records in MADR format (`0001-layered-ssot-and-agent-harness.md` through `0006-invert-model-gateway-and-inference-spec.md`).
 - `generated/`: Deterministic machine-readable projections (`api-snapshot.json`, `agent-index.json`, `wire-types-v1.json`). **Never edit by hand.**
 
 > Tech debt and roadmap TODOs are tracked in GitHub Issues (`gh issue list --label tech-debt`, native type `Task`/`Feature`, Issues #11–#18), not in a registry YAML file.

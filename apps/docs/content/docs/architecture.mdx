@@ -20,7 +20,7 @@ description: 基于 LikeC4 Architecture-as-Code 的 Sprint 引擎实时架构视
 
 ## L2 引擎 7 大核心领域与依赖方向
 
-`sprint-engine` 由 7 个领域、32 个源码文件组成，依赖方向严格遵循 `architecture/registry/modules.yaml`（`foundation → runtime → domain → integration → workflow`）。其中 `gepa` 只是 `optimization` 领域下内置的优化器实现之一，领域语义不与 GEPA 强绑定。
+`sprint-engine` 由 7 个领域、40 个源码文件组成，依赖方向严格遵循 `architecture/registry/modules.yaml`（`foundation → runtime → domain → integration → workflow`）。其中 `gepa` 只是 `optimization` 领域下内置的优化器实现之一，领域语义不与 GEPA 强绑定。
 
 <LikeC4Embed
   viewId="engine_domains"
@@ -31,13 +31,13 @@ description: 基于 LikeC4 Architecture-as-Code 的 Sprint 引擎实时架构视
 
 | 领域 ID | 分层 | 职责摘要 | L3 视图 |
 | --- | --- | --- | --- |
-| `storage` | `foundation` | 不可变契约、五态结果模型、v1 白名单 JSON 编解码与修订固定只读 `TaskView` | [打开 `domain_storage`](../../architecture/#/view/domain_storage/) |
-| `runtime` | `runtime` | `ExecutionControl` 取消裁决、线程级 DSPy 上下文隔离、网关绑定与 attempt 去重记账 | 全屏浏览器查看 |
-| `core` | `domain` | 受控 JSON Adapter、安全程序资产序列化、分组隔离快照与零推理质量预检 | 全屏浏览器查看 |
-| `evaluation` | `domain` | 单/多目标评分、报告摘要与对比、零 LM 调用历史回放及有界批并发评价 | 全屏浏览器查看 |
+| `storage` | `foundation` | 不可变契约、五态结果模型、Schema v2 白名单 JSON 编解码与修订固定只读 `Task` 句柄 | [打开 `domain_storage`](../../architecture/#/view/domain_storage/) |
+| `runtime` | `runtime` | `ExecutionControl` 取消裁决、线程级 DSPy 上下文隔离、宿主 `ModelGateway` 端口桥接与逻辑 `TokenUsage` 记账 | 全屏浏览器查看 |
+| `core` | `domain` | 受控 JSON Adapter、安全 `ClassificationSpec` 序列化、分组隔离快照与零推理质量预检 | 全屏浏览器查看 |
+| `evaluation` | `domain` | 单/多目标评分、报告摘要与对比、无状态离线评分（`evaluate_predictions`）及有界批并发评价 | 全屏浏览器查看 |
 | `diagnostics` | `domain` | 证据摘要对齐、离线数据集诊断与纯函数复核快照生成 | [打开 `domain_diagnostics`](../../architecture/#/view/domain_diagnostics/) |
 | `optimization` | `integration` | 反馈检索、递归诊断隔离反思、停止回调、按需 validation 捕获与内置 `dspy.GEPA` 后端 | [打开 `domain_optimization`](../../architecture/#/view/domain_optimization/) |
-| `engine` | `workflow` | 公共门面 `sprint.engine`、`OptimizationEngine`、幂等 CAS 编排与工作流组合 | [打开 `domain_engine`](../../architecture/#/view/domain_engine/) |
+| `engine` | `workflow` | 公共门面 `sprint.engine`、`SprintEngine`、两阶段 `Plan -> execute()`、幂等 CAS 编排与工作流组合 | [打开 `domain_engine`](../../architecture/#/view/domain_engine/) |
 
 > 上表的相对路径 `../../architecture/#/view/...` 会在本地开发（`/architecture/`）与 GitHub Pages 子路径（`/Sprint/architecture/`）下自动解析，请勿手工硬编码 `/Sprint`。
 

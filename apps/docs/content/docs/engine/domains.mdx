@@ -1,9 +1,9 @@
 ---
 title: 七大领域与模块边界
-description: 由 Layered SSOT 自动投影的 7 个领域、35 个源码文件、允许依赖方向与 L3 交互视图。
+description: 由 Layered SSOT 自动投影的 7 个领域、40 个源码文件、允许依赖方向与 L3 交互视图。
 ---
 
-`sprint-engine` 的全部 35 个源码文件被严格划归到 7 个领域，依赖方向遵循 `foundation → runtime → domain → integration → workflow`，由 `architecture/registry/modules.yaml`、`import-linter` 与 `tools/harness/likec4_guard.py` 三重锁定。
+`sprint-engine` 的全部 40 个源码文件被严格划归到 7 个领域，依赖方向遵循 `foundation → runtime → domain → integration → workflow`，由 `architecture/registry/modules.yaml`、`import-linter` 与 `tools/harness/likec4_guard.py` 三重锁定。
 
 <Callout type="info" title="GEPA 只是内置优化器实现之一">
   在 `optimization` 领域中，`dspy.GEPA`（`gepa==0.1.4`）仅是当前内置的一种优化器后端。领域契约、反馈检索与诊断隔离反思机制本身不与 GEPA 强绑定，后续可按需接入其他搜索或优化后端（见 Issue `#16`）。

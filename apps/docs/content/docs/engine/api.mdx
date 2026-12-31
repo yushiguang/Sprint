@@ -5,13 +5,13 @@ description: sprint.engine v0.2.0 导入稳定性承诺、Griffe 自动投影公
 
 ## 导入稳定性契约（v0.2.0）
 
-- **受支持的公共入口**：业务调用方**仅**应从顶层 `sprint.engine`（包括 `SprintEngine`、`Task`、`ClassificationSpec`、`ModelProfile`、`Program`、`ModelGateway`、`GatewayConfig`、`EndpointConfig`、`ListableTaskStorage`、`ObserverConfig`、全部 8 个 `Plan` 类及核心契约/错误）及下方 Griffe 自动投影的公开子模块导入（`INV-011`）。
-- **私有实现排除**：所有以下划线开头的模块（如 `_contracts`、`_persistence`、`_runtime`、`_lm15_gateway`、`_evaluation`、`_engine`、`_managed`、`_integrations/*`）均属内部实现，**不纳入**兼容性承诺，后续重构可随时调整。
+- **受支持的公共入口**：业务调用方**仅**应从顶层 `sprint.engine`（包括 `SprintEngine`、`Task`、`ClassificationSpec`、`InferenceSpec`、`Program`、`ModelGateway`、`ModelCapabilities`、`ModelRequest`、`ModelResponse`、`NumericRange`、`TokenUsage`、`ListableTaskStorage`、`ObserverConfig`、全部 7 个 `Plan` 类及核心契约/错误）及下方 Griffe 自动投影的公开子模块导入（`INV-011`）。
+- **私有实现排除**：所有以下划线开头的模块（如 `_contracts`、`_persistence`、`_runtime`、`_evaluation`、`_engine`、`_managed`、`_integrations/*`）均属内部实现，**不纳入**兼容性承诺，后续重构可随时调整。
 - **PEP 420 命名空间**：发行包 `sprint-engine` 包含 `py.typed`，**禁止**在 `src/sprint/` 下创建 `__init__.py`。
 
-## Schema v2 持久化线协议不可变约束（`INV-003` / ADR-0002）
+## Schema v2 持久化线协议不可变约束（`INV-003` / ADR-0002, ADR-0004–0006）
 
-`v0.2.0` 完成了从 v1 到干净 Schema v2 的线协议升级，移除了旧 `classification_engine` 别名与 v1 对象引用前缀：
+`v0.2.0` 完成了从 v1 到干净 Schema v2 的线协议升级，并经 ADR-0004–0006 移除了 `ReplayPlan` 与 `ModelProfile`，以 `seed_spec_id`、`InferenceSpec`、`TokenUsage` 和 `model_fingerprint` 对齐领域契约：
 
 - `_WIRE_PACKAGE = "sprint.engine"`
 - `SCHEMA_VERSION = 2`

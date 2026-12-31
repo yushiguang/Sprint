@@ -18,15 +18,15 @@ For GitHub Issues (native types `Feature` / `Bug` / `Task`, labels `tech-debt` /
 ## Single Source of Truth (Layered SSOT)
 
 1. **Architecture & Invariants**: `architecture/registry/{modules,invariants,capabilities}.yaml` and LikeC4 model `architecture/model/*.c4` (ADR: `architecture/adr/0001-layered-ssot-and-agent-harness.md`; MCP example: [`architecture/mcp-likec4.example.json`](architecture/mcp-likec4.example.json)).
-2. **Impact-Routing Index (read first)**: [`architecture/generated/agent-index.json`](architecture/generated/agent-index.json) — maps all 32 engine files to module ID, layer, LikeC4 ID, applicable `INV-*` invariants, verification tests, and exported public symbols.
-3. **API & Wire Baselines**: `architecture/generated/api-snapshot.json` (Griffe public API) and `architecture/generated/wire-types-v1.json` (103 persisted v1 wire IDs).
+2. **Impact-Routing Index (read first)**: [`architecture/generated/agent-index.json`](architecture/generated/agent-index.json) — maps all 40 engine files to module ID, layer, LikeC4 ID, applicable `INV-*` invariants, verification tests, and exported public symbols.
+3. **API & Wire Baselines**: `architecture/generated/api-snapshot.json` (Griffe public API, 52 top-level exports) and `architecture/generated/wire-types-v1.json` (114 persisted wire IDs, `schema_version=2`, `obj:v2:`).
 4. **Behavioral Change Specs**: `openspec/specs/<domain>/spec.md` and `openspec/changes/<change-name>/`.
 5. **Tech Debt & Roadmap TODOs**: GitHub Issues (`gh issue list --label tech-debt`, Issues #11–#18).
 6. **Code & Tests**: `packages/engine/src/sprint/engine/` and `packages/engine/tests/`.
 
 > `apps/docs/content/docs/engine/` is the SSOT-driven Living Engine Docs (projected from `architecture/generated/*.json` + LikeC4; also exported as `/llms.txt` and `/llms-full.txt`). Frozen read-only historical essays live under `apps/docs/content/docs/archive/engine-v0-design/` — never edit them or cite them as current API truth.
 
-## Engine Module IDs (7 Domains, 32 Files)
+## Engine Module IDs (7 Domains, 40 Files)
 
 `storage` (`foundation`), `runtime` (`runtime`), `core` (`domain`), `evaluation` (`domain`), `diagnostics` (`domain`), `optimization` (`integration`; GEPA is one built-in optimizer backend), `engine` (`workflow`). See `architecture/registry/modules.yaml`.
 
@@ -59,13 +59,13 @@ uv run --directory packages/engine pytest ../../tools/harness/tests -v
 
 ### DO
 - Read `architecture/generated/agent-index.json` before modifying any file under `packages/engine/src/`.
-- Preserve `INV-001`..`INV-015`, especially test-split isolation (`INV-001`), gold-label exclusion (`INV-002`), and v1 wire-ID immutability (`INV-003`).
+- Preserve `INV-001`..`INV-015`, especially test-split isolation (`INV-001`), gold-label exclusion (`INV-002`), and persisted wire-ID immutability (`INV-003`).
 - Keep `sprint` as a PEP 420 namespace package (no `src/sprint/__init__.py`).
 - Run `harness check` and relevant engine checks before claiming completion.
 
 ### NEVER
 - NEVER edit `architecture/generated/` by hand; always use `cli.py generate`.
 - NEVER add dev/harness packages to `packages/engine/pyproject.toml` `[project].dependencies` (keep only `dspy==3.5.1` and `gepa==0.1.4`).
-- NEVER remove/rename v1 persisted wire type IDs (`classification_engine.*`) without an explicit migration ADR and `--allow-breaking-wire-change`.
+- NEVER remove/rename persisted wire type IDs tracked in `architecture/generated/wire-types-v1.json` without an explicit migration ADR and `--allow-breaking-wire-change`.
 - NEVER introduce new circular imports (Issue #11) or weaken `import-linter` contracts / `INV-*` tests to make checks pass.
 - NEVER commit real samples, credentials, or raw model logs.

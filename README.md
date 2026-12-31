@@ -18,12 +18,12 @@ python -m pip install ./packages/engine
 `engine` 是仓库目录名，`sprint-engine` 是发行包名，Python 导入名为 `sprint.engine`。使用包的公共接口，无需修改 `sys.path`，也不要从 `packages.engine.src` 导入。
 
 ```python
-from sprint.engine import OptimizationEngine, TaskStorage
+from sprint.engine import SprintEngine, TaskStorage
 
 
 def list_runs(storage: TaskStorage, task_id: str):
     # 已建档的任务只需注入授权存储，读取历史不绑定模型。
-    return OptimizationEngine(storage=storage).load_task(task_id).runs.list()
+    return SprintEngine(storage=storage).tasks.get(task_id).runs.list()
 ```
 
 完整建档、模型注入、样本诊断和复核见[离线示例](packages/engine/examples/offline.py)。同仓开发和独立部署的依赖配置见[引擎接入说明](packages/engine/README.md)。

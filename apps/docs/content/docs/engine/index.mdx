@@ -1,6 +1,6 @@
 ---
 title: 总览与定位
-description: sprint-engine v0.2.0 的能力边界、三层领域模型、内置 ModelGateway 与权威文档导航。
+description: sprint-engine v0.2.0 的能力边界、宿主注入 ModelGateway 端口、InferenceSpec 与权威文档导航。
 ---
 
 import { Boxes, Code2, GitBranch, Rocket, ShieldCheck, Sparkles, Workflow } from 'lucide-react';
@@ -9,16 +9,16 @@ import { Boxes, Code2, GitBranch, Rocket, ShieldCheck, Sparkles, Workflow } from
 
 本目录是与代码库分层单一权威源（Layered SSOT）自动同步的**活文档**：领域文件、能力状态、硬不变量、公共 API 与 Schema v2 持久化线协议均在构建期直接从 `architecture/generated/*.json` 与 `architecture/model/*.c4` 投影，不再手工抄写易漂移的签名或清单。
 
-<Callout type="info" title="当前版本基线（v0.2.0，Schema v2 / ADR-0002）">
-  `v0.2.0` 完成了四项核心升级：**三层正交领域模型**（`ClassificationSpec` × `ModelProfile` → `Program`）、**内置 `ModelGateway`**（基于 `dspy.lm15` 支持 OpenAI 与内部 Azure OpenAI 代理、原生计量与可选脱敏 `trace_sink`）、**面向对象 `SprintEngine` → `Task` 句柄与强制两阶段同步 `Plan -> execute(control=...)`**，以及 **Scope I 基线验证复用**（复用 `evaluate` 或 `search:<run_id>:<cid>`，0 task-LM 调用并释放全部 `max_metric_calls` 搜索预算）。真实模型网关与生产数据 Pilot 仍待执行（见 [能力状态与路线图](/docs/engine/capabilities/) / Issue `#15`）。
+<Callout type="info" title="当前版本基线（v0.2.0，Schema v2 / ADR-0002..0006）">
+  `v0.2.0` 完成了四项核心升级：**模型无关建档与引擎生成 ID**（`ADR-0005`：`engine.tasks.create(task)` 生成 `task_id` 与 `seed_spec_id`，`task.programs.create(...)` 显式绑定 `(model_id, InferenceSpec)` 并生成 `program_id`）、**宿主注入 2 方法 `ModelGateway` 端口与嵌入式 `InferenceSpec`**（`ADR-0006`：`describe` + `complete`，移除内置 HTTP 网关与 `engine.models`）、**面向对象 `SprintEngine` → `Task` 句柄与强制两阶段同步 `Plan -> execute(control=...)`**（并按 `ADR-0004` 移除持久化 `task.replay` / `ReplayPlan`），以及 **Scope I 基线验证复用**（复用 `evaluate` 或 `search:<run_id>:<cid>`，0 task-LM 调用并释放全部 `max_metric_calls` 搜索预算）。真实模型网关与生产数据 Pilot 仍待执行（见 [能力状态与路线图](/docs/engine/capabilities/) / Issue `#15`）。
 </Callout>
 
 ## 系统职责边界
 
 | 参与方 | 职责范围 | 明确不负责 |
 | --- | --- | --- |
-| **业务应用（Business App）** | 持有业务权限、运行时 `GatewayConfig`（`EndpointConfig` / `endpoint_resolver` 凭据注入）、`TaskStorage` / `ListableTaskStorage` 实现、数据集授权与人工裁决交互 | 不直接导入私有 `_` 模块；不得将 `test` 分区传入搜索；不向 `ModelProfile` 写入密钥或 URL |
-| **Sprint 引擎（`sprint-engine`）** | 编排 `ClassificationSpec` / `ModelProfile` / `Program`、内置 `ModelGateway` 请求执行与原生计量、零推理预检、`Plan -> execute()` 同步编排、Scope I 基线验证复用、搜索与独立评价、离线回放、诊断与复核快照、CAS 幂等与取消裁决 | 不托管鉴权中心、账单数据库或生产在线流量；默认不在存储中落盘完整请求/响应正文 |
+| **业务应用（Business App）** | 持有业务权限、实现宿主 2 方法 `ModelGateway` 端口（`describe` + `complete`，自管鉴权、重试、限流、超时与原始 HTTP 日志）、实现 `TaskStorage` / `ListableTaskStorage`、管理数据集授权与人工裁决交互 | 不直接导入私有 `_` 模块；不得将 `test` 分区传入搜索；不向 `InferenceSpec` 写入密钥或 URL |
+| **Sprint 引擎（`sprint-engine`）** | 编排 `ClassificationSpec` / `InferenceSpec` / `Program`、基于 `ModelCapabilities.param_specs` 的零推理预检、`Plan -> execute()` 同步编排、Scope I 基线验证复用、搜索与独立评价、无状态离线评分/诊断与复核快照、CAS 幂等、取消裁决与逻辑 `TokenUsage` 计量 | 不内置 OpenAI/Azure HTTP 传输或重试循环；不托管鉴权中心、账单数据库或生产在线流量；默认不在存储中落盘提示词、URL、凭据或完整请求/响应正文 |
 | **DSPy（`3.5.1`）** | 提供 `Signature`、`Example`、`Prediction`、`Predict`、JSON Adapter、`dspy.lm15` 传输抽象与每线程上下文机制 | 不直接承担任务持久化、修订冲突控制或证据摘要对齐 |
 | **优化器后端（当前内置 `GEPA 0.1.4`）** | 作为 `optimization` 领域下的一种内置搜索实现，执行候选演化与合并 | 领域语义与契约不与 GEPA 强绑定，不直接读写存储 |
 
@@ -40,7 +40,7 @@ import { Boxes, Code2, GitBranch, Rocket, ShieldCheck, Sparkles, Workflow } from
     包安装方式、v0.1→v0.2 迁移说明与基于 SprintEngine / Plan.execute() 的五步接入流程。
   </Card>
   <Card icon={<Boxes />} title="七大领域与模块边界" href="/docs/engine/domains/">
-    自动投影 7 个领域与 35 个源码文件、允许依赖方向及 L3 交互视图。
+    自动投影 7 个领域与 40 个源码文件、允许依赖方向及 L3 交互视图。
   </Card>
   <Card icon={<Workflow />} title="核心执行链路" href="/docs/engine/workflows/">
     两阶段 Plan → execute()、Scope I 基线复用、诊断复核闭环与跨进程恢复动态流程。
