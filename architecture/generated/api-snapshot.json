@@ -2168,7 +2168,7 @@
           "annotation": "str",
           "default": null
         },
-        "model_profile_digest": {
+        "model_fingerprint": {
           "annotation": "str | None",
           "default": "None"
         },
@@ -2245,11 +2245,11 @@
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "model_profile_digest"
+              "name": "model_fingerprint"
             }
           ],
           "returns": "None",
-          "signature": "(self, report: EvaluationReport, family_id: str, records: Sequence[PredictionRecord] | None = None, seen_sample_ids: frozenset[str] = frozenset(), source_ref: str | None = None, program_id: str | None = None, model_profile_digest: str | None = None) -> None",
+          "signature": "(self, report: EvaluationReport, family_id: str, records: Sequence[PredictionRecord] | None = None, seen_sample_ids: frozenset[str] = frozenset(), source_ref: str | None = None, program_id: str | None = None, model_fingerprint: str | None = None) -> None",
           "summary": ""
         }
       },
@@ -5197,11 +5197,11 @@
           "annotation": "str | None",
           "default": "None",
           "kind": "keyword-only",
-          "name": "expected_model_profile_digest"
+          "name": "expected_model_fingerprint"
         }
       ],
       "returns": "DiagnosticReport",
-      "signature": "(dataset: EvaluationDataset, targets: Sequence[ClassificationTarget], policy: DiagnosticPolicy, sources: Sequence[EvidenceSource | SearchEvidence] = (), contrast_library: ContrastLibrary | None = None, reference: tuple[str, str] | None = None, expected_program_id: str | None = None, expected_model_profile_digest: str | None = None) -> DiagnosticReport",
+      "signature": "(dataset: EvaluationDataset, targets: Sequence[ClassificationTarget], policy: DiagnosticPolicy, sources: Sequence[EvidenceSource | SearchEvidence] = (), contrast_library: ContrastLibrary | None = None, reference: tuple[str, str] | None = None, expected_program_id: str | None = None, expected_model_fingerprint: str | None = None) -> DiagnosticReport",
       "source_path": "packages/engine/src/sprint/engine/diagnostics.py",
       "summary": "Diagnose a versioned split; validation requires persisted search evidence."
     },
@@ -7282,7 +7282,7 @@
               "annotation": "str",
               "default": null
             },
-            "model_profile_digest": {
+            "model_fingerprint": {
               "annotation": "str | None",
               "default": "None"
             },
@@ -7359,11 +7359,11 @@
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "model_profile_digest"
+                  "name": "model_fingerprint"
                 }
               ],
               "returns": "None",
-              "signature": "(self, report: EvaluationReport, family_id: str, records: Sequence[PredictionRecord] | None = None, seen_sample_ids: frozenset[str] = frozenset(), source_ref: str | None = None, program_id: str | None = None, model_profile_digest: str | None = None) -> None",
+              "signature": "(self, report: EvaluationReport, family_id: str, records: Sequence[PredictionRecord] | None = None, seen_sample_ids: frozenset[str] = frozenset(), source_ref: str | None = None, program_id: str | None = None, model_fingerprint: str | None = None) -> None",
               "summary": ""
             }
           },
@@ -7774,11 +7774,11 @@
               "annotation": "str | None",
               "default": "None",
               "kind": "keyword-only",
-              "name": "expected_model_profile_digest"
+              "name": "expected_model_fingerprint"
             }
           ],
           "returns": "DiagnosticReport",
-          "signature": "(dataset: EvaluationDataset, targets: Sequence[ClassificationTarget], policy: DiagnosticPolicy, sources: Sequence[EvidenceSource | SearchEvidence] = (), contrast_library: ContrastLibrary | None = None, reference: tuple[str, str] | None = None, expected_program_id: str | None = None, expected_model_profile_digest: str | None = None) -> DiagnosticReport",
+          "signature": "(dataset: EvaluationDataset, targets: Sequence[ClassificationTarget], policy: DiagnosticPolicy, sources: Sequence[EvidenceSource | SearchEvidence] = (), contrast_library: ContrastLibrary | None = None, reference: tuple[str, str] | None = None, expected_program_id: str | None = None, expected_model_fingerprint: str | None = None) -> DiagnosticReport",
           "source_path": "packages/engine/src/sprint/engine/diagnostics.py",
           "summary": "Diagnose a versioned split; validation requires persisted search evidence."
         }
@@ -8795,7 +8795,7 @@
               "annotation": "str",
               "default": "'search'"
             },
-            "model_profile_digest": {
+            "model_fingerprint": {
               "annotation": "str | None",
               "default": "None"
             },
@@ -8872,11 +8872,11 @@
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "model_profile_digest"
+                  "name": "model_fingerprint"
                 }
               ],
               "returns": "None",
-              "signature": "(self, run_id: str, candidate_id: str, dataset_version: str, records: tuple[PredictionRecord, ...], source_ref: str, program_id: str | None = None, model_profile_digest: str | None = None) -> None",
+              "signature": "(self, run_id: str, candidate_id: str, dataset_version: str, records: tuple[PredictionRecord, ...], source_ref: str, program_id: str | None = None, model_fingerprint: str | None = None) -> None",
               "summary": ""
             }
           },
@@ -8921,11 +8921,11 @@
               "annotation": "str | None",
               "default": "None",
               "kind": "keyword-only",
-              "name": "expected_model_profile_digest"
+              "name": "expected_model_fingerprint"
             }
           ],
           "returns": "tuple[_AlignedSource, ...]",
-          "signature": "(dataset: EvaluationDataset, examples_by_id: Mapping[str, dspy.Example], targets: Sequence[ClassificationTarget], sources: Sequence[EvidenceSource | SearchEvidence], expected_program_id: str | None = None, expected_model_profile_digest: str | None = None) -> tuple[_AlignedSource, ...]",
+          "signature": "(dataset: EvaluationDataset, examples_by_id: Mapping[str, dspy.Example], targets: Sequence[ClassificationTarget], sources: Sequence[EvidenceSource | SearchEvidence], expected_program_id: str | None = None, expected_model_fingerprint: str | None = None) -> tuple[_AlignedSource, ...]",
           "source_path": "packages/engine/src/sprint/engine/evidence.py",
           "summary": ""
         },
@@ -10882,7 +10882,7 @@
           "value": "('input_tokens', 'output_tokens', 'total_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens', 'input_audio_tokens', 'output_audio_tokens')"
         },
         "bind_lm": {
-          "canonical_path": "sprint.engine.gateway.bind_lm",
+          "canonical_path": "sprint.engine._gateway_bridge.bind_lm",
           "kind": "function",
           "parameters": [
             {
@@ -10898,13 +10898,13 @@
               "name": "context"
             },
             {
-              "annotation": "ExecutionPhase",
+              "annotation": "str",
               "default": null,
               "kind": "keyword-only",
               "name": "phase"
             },
             {
-              "annotation": "ModelRole",
+              "annotation": "str",
               "default": null,
               "kind": "keyword-only",
               "name": "role"
@@ -10917,8 +10917,8 @@
             }
           ],
           "returns": "BaseLM",
-          "signature": "(template: BaseLM, context: Any, phase: ExecutionPhase, role: ModelRole, candidate_id: str | None = None) -> BaseLM",
-          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "signature": "(template: BaseLM, context: Any, phase: str, role: str, candidate_id: str | None = None) -> BaseLM",
+          "source_path": "packages/engine/src/sprint/engine/_gateway_bridge.py",
           "summary": "Bind a gateway-backed template LM to ``context`` without mutating ``template``."
         },
         "compute_model_fingerprint": {
@@ -10990,7 +10990,7 @@
           "summary": "Construct an unbound bindable ``BaseLM`` template backed by ``gateway`` (zero inference)."
         },
         "is_bindable_engine": {
-          "canonical_path": "sprint.engine.gateway.is_bindable_engine",
+          "canonical_path": "sprint.engine._gateway_bridge.is_bindable_engine",
           "kind": "function",
           "parameters": [
             {
@@ -11002,7 +11002,7 @@
           ],
           "returns": "bool",
           "signature": "(engine: Any) -> bool",
-          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "source_path": "packages/engine/src/sprint/engine/_gateway_bridge.py",
           "summary": "Return True when ``engine`` exposes the gateway ``bind(...)`` interface."
         },
         "summarize_attempts": {

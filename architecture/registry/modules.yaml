@@ -38,6 +38,7 @@ modules:
     paths:
       - packages/engine/src/sprint/engine/events.py
       - packages/engine/src/sprint/engine/gateway.py
+      - packages/engine/src/sprint/engine/_gateway_bridge.py
       - packages/engine/src/sprint/engine/_runtime.py
     public_modules:
       - sprint.engine.events

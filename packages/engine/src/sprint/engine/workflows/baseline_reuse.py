@@ -88,7 +88,7 @@ def resolve_baseline_validation(
             )
             rows = source.records
             actual_program = source.program_id
-            actual_fingerprint = source.model_profile_digest
+            actual_fingerprint = source.model_fingerprint
             meta = repo.get(repo.root["run_metadata"][source.run_id])
             actual_model_id = meta.model_id
         else:
@@ -100,7 +100,7 @@ def resolve_baseline_validation(
                 raise ValueError("Missing validation rows")
             rows = tuple(report.records)
             actual_program = report.program_id
-            actual_fingerprint = report.model_profile_digest
+            actual_fingerprint = report.model_fingerprint
             meta = repo.get(repo.root["run_metadata"][report.report.run_id])
             actual_model_id = meta.model_id
         if actual_program != program_id:

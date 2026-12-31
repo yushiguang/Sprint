@@ -188,7 +188,7 @@ class EvidenceSource:
     seen_sample_ids: frozenset[str] = field(default_factory=frozenset)
     source_ref: str | None = None
     program_id: str | None = None
-    model_profile_digest: str | None = None
+    model_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.report, EvaluationReport):
@@ -200,8 +200,8 @@ class EvidenceSource:
             _require_nonblank(self.source_ref, "source_ref")
         if self.program_id is not None:
             _require_nonblank(self.program_id, "program_id")
-        if self.model_profile_digest is not None:
-            _require_nonblank(self.model_profile_digest, "model_profile_digest")
+        if self.model_fingerprint is not None:
+            _require_nonblank(self.model_fingerprint, "model_fingerprint")
 
 
 @dataclass(frozen=True)
@@ -313,7 +313,7 @@ def diagnose_dataset(
     reference: tuple[str, str] | None = None,
     *,
     expected_program_id: str | None = None,
-    expected_model_profile_digest: str | None = None,
+    expected_model_fingerprint: str | None = None,
 ) -> DiagnosticReport:
     """Diagnose a versioned split; validation requires persisted search evidence."""
     if contrast_library is not None and not isinstance(contrast_library, ContrastLibrary):
@@ -365,7 +365,7 @@ def diagnose_dataset(
         ordered_targets,
         sources,
         expected_program_id=expected_program_id,
-        expected_model_profile_digest=expected_model_profile_digest,
+        expected_model_fingerprint=expected_model_fingerprint,
     )
     ref_source = select_reference(aligned_sources, reference)
     effective_reference = ref_source.report_key if ref_source is not None else None

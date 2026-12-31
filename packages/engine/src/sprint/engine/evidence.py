@@ -32,7 +32,7 @@ class SearchEvidence:
     records: tuple[PredictionRecord, ...]
     source_ref: str
     program_id: str | None = None
-    model_profile_digest: str | None = None
+    model_fingerprint: str | None = None
 
     # Search candidates lack independent family provenance, even across runs.
     family_id: ClassVar[str] = "search"
@@ -44,8 +44,8 @@ class SearchEvidence:
         _require_nonblank(self.dataset_version, "dataset_version")
         if self.program_id is not None:
             _require_nonblank(self.program_id, "program_id")
-        if self.model_profile_digest is not None:
-            _require_nonblank(self.model_profile_digest, "model_profile_digest")
+        if self.model_fingerprint is not None:
+            _require_nonblank(self.model_fingerprint, "model_fingerprint")
 
 
 @dataclass(frozen=True)
@@ -254,7 +254,7 @@ def align_sources(
     sources: Sequence[EvidenceSource | SearchEvidence],
     *,
     expected_program_id: str | None = None,
-    expected_model_profile_digest: str | None = None,
+    expected_model_fingerprint: str | None = None,
 ) -> tuple[_AlignedSource, ...]:
     aligned: list[_AlignedSource] = []
     seen_report_keys: set[tuple[str, str]] = set()
@@ -262,8 +262,8 @@ def align_sources(
 
     if expected_program_id is not None:
         _require_nonblank(expected_program_id, "expected_program_id")
-    if expected_model_profile_digest is not None:
-        _require_nonblank(expected_model_profile_digest, "expected_model_profile_digest")
+    if expected_model_fingerprint is not None:
+        _require_nonblank(expected_model_fingerprint, "expected_model_fingerprint")
 
     if dataset.split == "validation" and not sources:
         raise ValueError("validation split requires persisted search evidence")
@@ -295,12 +295,12 @@ def align_sources(
                 f"does not match expected program_id {expected_program_id!r}"
             )
         if (
-            expected_model_profile_digest is not None
-            and source.model_profile_digest != expected_model_profile_digest
+            expected_model_fingerprint is not None
+            and source.model_fingerprint != expected_model_fingerprint
         ):
             raise ValueError(
-                f"source {report_key!r} model_profile_digest {source.model_profile_digest!r} "
-                f"does not match expected model_profile_digest {expected_model_profile_digest!r}"
+                f"source {report_key!r} model_fingerprint {source.model_fingerprint!r} "
+                f"does not match expected model_fingerprint {expected_model_fingerprint!r}"
             )
         if isinstance(source, SearchEvidence):
             records = source.records

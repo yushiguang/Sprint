@@ -141,17 +141,17 @@ def test_search_evidence_provenance_alignment() -> None:
     source = _source("a")
     with pytest.raises(ValueError, match="program_id"):
         replace(source, program_id="  ")
-    with pytest.raises(ValueError, match="model_profile_digest"):
-        replace(source, model_profile_digest="")
+    with pytest.raises(ValueError, match="model_fingerprint"):
+        replace(source, model_fingerprint="")
 
-    stamped = replace(source, program_id="prog-a", model_profile_digest="mpd-a")
+    stamped = replace(source, program_id="prog-a", model_fingerprint="mpd-a")
     report = diagnose_dataset(
         VALIDATION,
         TARGETS,
         POLICY,
         (stamped,),
         expected_program_id="prog-a",
-        expected_model_profile_digest="mpd-a",
+        expected_model_fingerprint="mpd-a",
     )
     assert report.source_refs == (stamped.source_ref,)
 
@@ -163,11 +163,11 @@ def test_search_evidence_provenance_alignment() -> None:
             (stamped,),
             expected_program_id="prog-b",
         )
-    with pytest.raises(ValueError, match="model_profile_digest"):
+    with pytest.raises(ValueError, match="model_fingerprint"):
         diagnose_dataset(
             VALIDATION,
             TARGETS,
             POLICY,
             (source,),
-            expected_model_profile_digest="mpd-a",
+            expected_model_fingerprint="mpd-a",
         )

@@ -358,7 +358,7 @@ def report_evidence(
     return EvidenceSource(
         report=report, records=checked, source_ref=key, family_id=meta.family_id,
         seen_sample_ids=meta.seen_sample_ids, program_id=meta.program_id,
-        model_profile_digest=meta.model_fingerprint,
+        model_fingerprint=meta.model_fingerprint,
     )
 
 
@@ -451,7 +451,7 @@ def search_evidence(
                 records,
                 ref,
                 program_id=prog.program_id,
-                model_profile_digest=meta.model_fingerprint,
+                model_fingerprint=meta.model_fingerprint,
             )
         )
     return tuple(sources)

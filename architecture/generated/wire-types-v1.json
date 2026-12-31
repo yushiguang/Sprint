@@ -562,7 +562,7 @@
     "sprint.engine.diagnostics.EvidenceSource": {
       "fields": [
         "family_id",
-        "model_profile_digest",
+        "model_fingerprint",
         "program_id",
         "records",
         "report",
@@ -767,7 +767,7 @@
       "fields": [
         "candidate_id",
         "dataset_version",
-        "model_profile_digest",
+        "model_fingerprint",
         "program_id",
         "records",
         "run_id",

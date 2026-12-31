@@ -2,34 +2,30 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import math
 import threading
-import time
-import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
-from pathlib import Path
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from dspy.clients.base_lm import BaseLM
-from dspy.lm15 import (
-    Config,
-    ImagePart,
-    Message,
-    Reasoning,
-    Request,
-    Response,
-    TextPart,
-    Usage,
-)
 
 from ._contracts import _MODEL_FIELDS, InferenceSpec
+from ._gateway_bridge import (
+    _BoundHostGatewayEngine,
+    _BridgeTypes,
+    _build_lm_kwargs,
+    _HostGatewayEngine,
+    bind_lm,
+    is_bindable_engine,
+)
+from ._gateway_bridge import _from_dspy_usage as _bridge_from_dspy_usage
+from ._gateway_bridge import _to_dspy_usage as _bridge_to_dspy_usage
 
 __all__ = [
     "USAGE_FIELDS",
@@ -70,8 +66,6 @@ _VALID_CHAT_ROLES = frozenset({"system", "developer", "user", "assistant"})
 _VALID_IMAGE_DETAILS = frozenset({"low", "high", "auto"})
 _VALID_RESPONSE_FORMATS = frozenset({"text", "json"})
 _VALID_PARAM_KEYS = frozenset(_MODEL_FIELDS)
-_BASE_SUPPORTED_PARAMS = frozenset({*_MODEL_FIELDS, "reasoning"})
-_SCHEMA_SUPPORTED_PARAMS = frozenset({"response_format", *_BASE_SUPPORTED_PARAMS})
 
 USAGE_FIELDS: tuple[str, ...] = (
     "input_tokens",
@@ -320,18 +314,12 @@ class TokenUsage:
                 )
 
 
-def _to_dspy_usage(usage: TokenUsage | None) -> Usage:
-    if usage is None:
-        return Usage()
-    return Usage(**{f: getattr(usage, f) for f in USAGE_FIELDS})
+def _to_dspy_usage(usage: TokenUsage | None) -> Any:
+    return _bridge_to_dspy_usage(usage, USAGE_FIELDS)
 
 
 def _from_dspy_usage(usage: Any) -> TokenUsage:
-    if isinstance(usage, TokenUsage):
-        return usage
-    if isinstance(usage, Usage):
-        return TokenUsage(**{f: getattr(usage, f) for f in USAGE_FIELDS})
-    return TokenUsage()
+    return _bridge_from_dspy_usage(usage, TokenUsage, USAGE_FIELDS)
 
 
 @dataclass(frozen=True)
@@ -809,352 +797,22 @@ def summarize_attempts(
 
 
 # ---------------------------------------------------------------------------
-# Internal thin DSPy BaseLM <-> ModelGateway bridge
+# Internal thin DSPy BaseLM <-> ModelGateway bridge wiring
 # ---------------------------------------------------------------------------
 
-
-def is_bindable_engine(engine: Any) -> bool:
-    """Return True when ``engine`` exposes the gateway ``bind(...)`` interface."""
-    return engine is not None and not isinstance(engine, str) and callable(
-        getattr(engine, "bind", None)
-    )
-
-
-def _translate_parts(parts: tuple[Any, ...]) -> tuple[TextContent | ImageContent, ...]:
-    translated: list[TextContent | ImageContent] = []
-    for part in parts:
-        if isinstance(part, TextPart):
-            translated.append(TextContent(text=part.text))
-        elif isinstance(part, ImagePart):
-            if part.url is not None:
-                translated.append(
-                    ImageContent(
-                        url=part.url,
-                        media_type=part.media_type,
-                        detail=part.detail,
-                    )
-                )
-            elif part.data is not None:
-                raw_b64 = part.data
-                if raw_b64.startswith("data:") and "," in raw_b64:
-                    raw_b64 = raw_b64.split(",", 1)[1]
-                translated.append(
-                    ImageContent(
-                        data=base64.b64decode(raw_b64),
-                        media_type=part.media_type,
-                        detail=part.detail,
-                    )
-                )
-            elif part.path is not None:
-                translated.append(
-                    ImageContent(
-                        data=Path(part.path).read_bytes(),
-                        media_type=part.media_type,
-                        detail=part.detail,
-                    )
-                )
-            else:
-                raise ValueError("ImagePart must carry url, data, or path")
-        else:
-            raise TypeError(f"unsupported prompt part type: {type(part).__name__}")
-    return tuple(translated)
-
-
-def _translate_messages(request: Request) -> tuple[ChatMessage, ...]:
-    out: list[ChatMessage] = []
-    if request.system is not None:
-        if type(request.system) is str:
-            out.append(ChatMessage(role="system", content=request.system))
-        else:
-            out.append(ChatMessage(role="system", content=_translate_parts(request.system)))
-    for msg in request.messages:
-        role: ChatRole = msg.role  # type: ignore[assignment]
-        if len(msg.parts) == 1 and isinstance(msg.parts[0], TextPart):
-            out.append(ChatMessage(role=role, content=msg.parts[0].text))
-        else:
-            out.append(ChatMessage(role=role, content=_translate_parts(msg.parts)))
-    return tuple(out)
-
-
-def _check_dspy_request(request: Request, model_id: str, inference: InferenceSpec) -> None:
-    """Reject any predictor attempt to override bound ``InferenceSpec`` settings."""
-    options = inference._canonical_dict()
-    effort = options.pop("reasoning_effort", None)
-    if effort is not None:
-        options["reasoning"] = Reasoning(
-            effort=effort,
-            summary=None if effort == "off" else "auto",
-        )
-    if request.model != model_id or request.tools or (
-        replace(request.config, response_format=None) != Config(**options)
-    ):
-        raise ValueError("A predictor cannot override InferenceSpec settings")
-
-
-def _build_lm_kwargs(inference: InferenceSpec) -> dict[str, Any]:
-    kwargs = inference._canonical_dict()
-    if kwargs.get("reasoning_effort") == "off":
-        kwargs["reasoning_effort"] = "none"  # DSPy's OpenAI vocabulary.
-    return kwargs
-
-
-class _BoundHostGatewayEngine:
-    """Per-run DSPy engine bridging ``dspy.lm15.Request`` to host ``ModelGateway``."""
-
-    supports_reasoning = True
-    _metered_transport = True
-
-    def __init__(
-        self,
-        *,
-        gateway: ModelGateway,
-        model_id: str,
-        inference: InferenceSpec,
-        capabilities: ModelCapabilities,
-        run_id: str,
-        phase: ExecutionPhase,
-        role: ModelRole,
-        candidate_id: str | None,
-        cancelled: Callable[[], bool],
-        on_cancel: Callable[[str], None],
-        on_attempt: Callable[[AttemptRecord], None],
-        on_failure: Callable[[Exception], None],
-    ) -> None:
-        self._gateway = gateway
-        self._model_id = model_id
-        self._inference = inference
-        self._capabilities = capabilities
-        self._run_id = run_id
-        self._phase = phase
-        self._role = role
-        self._candidate_id = candidate_id
-        self._cancelled = cancelled
-        self._on_cancel = on_cancel
-        self._on_attempt = on_attempt
-        self._on_failure = on_failure
-        use_schema = role == "task" and capabilities.supports_response_schema
-        self.supports_response_schema = use_schema
-        self.supported_params = (
-            _SCHEMA_SUPPORTED_PARAMS if use_schema else _BASE_SUPPORTED_PARAMS
-        )
-
-    def _emit_attempt(
-        self,
-        *,
-        request_id: str,
-        attempt_id: str,
-        outcome: AttemptOutcome,
-        usage: TokenUsage,
-        elapsed_seconds: float,
-        attempt_count: int,
-        provider_request_id: str | None = None,
-        response_model: str | None = None,
-        error_code: str | None = None,
-        http_status: int | None = None,
-    ) -> None:
-        sample, candidate = _call_ids.get() if self._role == "task" else (None, None)
-        self._on_attempt(
-            AttemptRecord(
-                run_id=self._run_id,
-                phase=self._phase,
-                role=self._role,
-                model=response_model or self._model_id,
-                request_id=request_id,
-                attempt_id=attempt_id,
-                attempt_no=1,
-                attempt_count=attempt_count,
-                outcome=outcome,
-                usage=usage,
-                elapsed_seconds=elapsed_seconds,
-                provider_request_id=provider_request_id,
-                candidate_id=candidate or self._candidate_id,
-                sample_id=sample,
-                error_code=error_code,
-                http_status=http_status,
-                model_id=self._model_id,
-                response_model=response_model,
-            )
-        )
-
-    def complete(self, request: Request) -> Response:
-        request_id = f"req-{uuid.uuid4().hex}"
-        attempt_id = f"att-{uuid.uuid4().hex}"
-        if self._cancelled():
-            self._on_cancel(request_id)
-            raise ModelRequestCancelled(request_id)
-        _check_dspy_request(request, self._model_id, self._inference)
-
-        if self._role == "task":
-            resp_format: ResponseFormatMode = "json"
-            raw_rf = request.config.response_format
-            if (
-                self._capabilities.supports_response_schema
-                and isinstance(raw_rf, Mapping)
-                and raw_rf.get("type") == "json_schema"
-            ):
-                resp_schema: Mapping[str, Any] | None = MappingProxyType(dict(raw_rf))
-            else:
-                resp_schema = None
-            sample_id, candidate_id = _call_ids.get()
-            eff_candidate_id = candidate_id or self._candidate_id
-        else:
-            resp_format = "text"
-            resp_schema = None
-            sample_id = None
-            eff_candidate_id = None
-
-        model_request = ModelRequest(
-            model_id=self._model_id,
-            messages=_translate_messages(request),
-            inference=self._inference,
-            response_format=resp_format,
-            response_schema=resp_schema,
-            run_id=self._run_id,
-            request_id=request_id,
-            phase=self._phase,
-            role=self._role,
-            candidate_id=eff_candidate_id,
-            sample_id=sample_id,
-            cancelled=self._cancelled,
-        )
-        started = time.monotonic()
-        try:
-            resp = self._gateway.complete(model_request)
-        except ModelRequestCancelled as exc:
-            self._on_cancel(exc.request_id or request_id)
-            raise
-        except ModelGatewayError as exc:
-            mono_elapsed = max(0.0, time.monotonic() - started)
-            self._emit_attempt(
-                request_id=request_id,
-                attempt_id=attempt_id,
-                outcome="error",
-                usage=exc.usage if exc.usage is not None else TokenUsage(),
-                elapsed_seconds=(
-                    exc.elapsed_seconds if exc.elapsed_seconds is not None else mono_elapsed
-                ),
-                attempt_count=exc.attempt_count,
-                provider_request_id=exc.provider_request_id,
-                error_code=exc.error_code,
-                http_status=exc.http_status,
-            )
-            self._on_failure(exc)
-            raise
-        except Exception as exc:
-            mono_elapsed = max(0.0, time.monotonic() - started)
-            self._emit_attempt(
-                request_id=request_id,
-                attempt_id=attempt_id,
-                outcome="error",
-                usage=TokenUsage(),
-                elapsed_seconds=mono_elapsed,
-                attempt_count=1,
-                error_code=type(exc).__name__,
-            )
-            self._on_failure(exc)
-            raise
-
-        mono_elapsed = max(0.0, time.monotonic() - started)
-        if not isinstance(resp, ModelResponse):
-            err = TypeError(
-                f"ModelGateway.complete must return ModelResponse, got {type(resp).__name__}"
-            )
-            self._emit_attempt(
-                request_id=request_id,
-                attempt_id=attempt_id,
-                outcome="error",
-                usage=TokenUsage(),
-                elapsed_seconds=mono_elapsed,
-                attempt_count=1,
-                error_code=type(err).__name__,
-            )
-            self._on_failure(err)
-            raise err
-
-        self._emit_attempt(
-            request_id=request_id,
-            attempt_id=attempt_id,
-            outcome="ok",
-            usage=resp.usage if resp.usage is not None else TokenUsage(),
-            elapsed_seconds=(
-                resp.elapsed_seconds if resp.elapsed_seconds is not None else mono_elapsed
-            ),
-            attempt_count=resp.attempt_count,
-            provider_request_id=resp.provider_request_id,
-            response_model=resp.response_model,
-            http_status=resp.http_status,
-        )
-        return Response(
-            id=resp.provider_request_id or request_id,
-            model=resp.response_model or self._model_id,
-            message=Message(role="assistant", parts=(TextPart(text=resp.text),)),
-            finish_reason="stop",
-            usage=_to_dspy_usage(resp.usage),
-        )
-
-    def close(self) -> None:
-        return None
-
-
-class _HostGatewayEngine:
-    """Unbound bindable engine wrapping a host ``ModelGateway`` and validated capabilities."""
-
-    supports_reasoning = True
-
-    def __init__(
-        self,
-        gateway: ModelGateway,
-        model_id: str,
-        inference: InferenceSpec,
-        capabilities: ModelCapabilities,
-        *,
-        role: ModelRole = "task",
-    ) -> None:
-        self._gateway = gateway
-        self._model_id = model_id
-        self._inference = inference
-        self._capabilities = capabilities
-        self._role = role
-        use_schema = role == "task" and capabilities.supports_response_schema
-        self.supports_response_schema = use_schema
-        self.supported_params = (
-            _SCHEMA_SUPPORTED_PARAMS if use_schema else _BASE_SUPPORTED_PARAMS
-        )
-
-    def complete(self, request: Request) -> Response:
-        raise RuntimeError(
-            "ModelGateway template LM is unbound; bind it to an ExecutionContext before calling"
-        )
-
-    def close(self) -> None:
-        return None
-
-    def bind(
-        self,
-        *,
-        run_id: str,
-        phase: ExecutionPhase,
-        role: ModelRole,
-        candidate_id: str | None = None,
-        cancelled: Callable[[], bool],
-        on_cancel: Callable[[str], None],
-        on_attempt: Callable[[AttemptRecord], None],
-        on_failure: Callable[[Exception], None],
-    ) -> _BoundHostGatewayEngine:
-        return _BoundHostGatewayEngine(
-            gateway=self._gateway,
-            model_id=self._model_id,
-            inference=self._inference,
-            capabilities=self._capabilities,
-            run_id=run_id,
-            phase=phase,
-            role=role,
-            candidate_id=candidate_id,
-            cancelled=cancelled,
-            on_cancel=on_cancel,
-            on_attempt=on_attempt,
-            on_failure=on_failure,
-        )
+_BRIDGE_TYPES = _BridgeTypes(
+    usage_fields=USAGE_FIELDS,
+    call_ids=_call_ids,
+    text_content=TextContent,
+    image_content=ImageContent,
+    chat_message=ChatMessage,
+    token_usage=TokenUsage,
+    model_request=ModelRequest,
+    model_response=ModelResponse,
+    model_gateway_error=ModelGatewayError,
+    model_request_cancelled=ModelRequestCancelled,
+    attempt_record=AttemptRecord,
+)
 
 
 def create_template_lm(
@@ -1184,7 +842,14 @@ def create_template_lm(
     errors = validate_inference(caps, resolved_inference)
     if errors:
         raise ValueError("; ".join(errors))
-    engine = _HostGatewayEngine(gateway, model_id, resolved_inference, caps, role=role)
+    engine = _HostGatewayEngine(
+        gateway,
+        model_id,
+        resolved_inference,
+        caps,
+        _BRIDGE_TYPES,
+        role=role,
+    )
     return BaseLM(
         model_id,
         model_type="chat",
@@ -1195,33 +860,4 @@ def create_template_lm(
     )
 
 
-def bind_lm(
-    template: BaseLM,
-    context: Any,
-    *,
-    phase: ExecutionPhase,
-    role: ModelRole,
-    candidate_id: str | None = None,
-) -> BaseLM:
-    """Bind a gateway-backed template LM to ``context`` without mutating ``template``."""
-    if not isinstance(template, BaseLM):
-        raise TypeError(f"template must be a dspy.BaseLM, got {type(template).__name__}")
-    engine = template.engine
-    if not is_bindable_engine(engine):
-        raise TypeError(
-            "template.engine does not implement the gateway bind(...) interface"
-        )
-    scope = context.scope(phase, role, candidate_id)
-    backend = engine.bind(
-        run_id=context.run_id,
-        phase=phase,
-        role=role,
-        candidate_id=candidate_id,
-        cancelled=scope.should_abort,
-        on_cancel=scope.record_interception,
-        on_attempt=scope.record_attempt,
-        on_failure=scope.record_failure,
-    )
-    if not callable(getattr(backend, "complete", None)):
-        raise TypeError("gateway bind(...) must return an engine implementing complete(Request)")
-    return BaseLM.copy(template, engine=backend, cache=False, num_retries=0)
+_ = (_BoundHostGatewayEngine, bind_lm, is_bindable_engine)

@@ -7,7 +7,7 @@ Defines diagnostic evidence selection, family deduplication, review-decision wor
 ## Requirements
 
 ### Requirement: Explicit evidence-based diagnostics and deduplication
-`task.diagnose(SampleSetPlan(...))` SHALL return a read-only `DiagnosticPlan` whose synchronous `.execute()` reads explicit sealed evidence matching `(program_id, model_profile_digest, dataset_version)` and deduplicates repeated sources by `family_id`. Multiple candidates from one search MUST NOT count as independent sources (`tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]`, `INV-009`, `INV-013`).
+`task.diagnose(SampleSetPlan(...))` SHALL return a read-only `DiagnosticPlan` whose synchronous `.execute()` reads explicit sealed evidence matching `(program_id, model_fingerprint, dataset_version)` and deduplicates repeated sources by `family_id`. Multiple candidates from one search MUST NOT count as independent sources (`tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]`, `INV-009`, `INV-013`).
 
 #### Scenario: Diagnosing from captured search validation records
 - **Given** a run with captured search predictions on dataset version `v1`

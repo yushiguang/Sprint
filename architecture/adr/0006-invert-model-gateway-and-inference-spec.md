@@ -57,6 +57,7 @@
 ### 7. Schema v2 wire and API breaking changes (INV-003, INV-011)
 
 - `WIRE_TYPES` replaces `("sprint.engine._contracts", "ModelProfile", "dataclass")` with `("sprint.engine._contracts", "InferenceSpec", "dataclass")` and admits `("sprint.engine.gateway", "TokenUsage", "dataclass")`.
+- Aligns `EvidenceSource.model_profile_digest` / `SearchEvidence.model_profile_digest` (and `diagnose_dataset` / `align_sources` `expected_model_profile_digest`) to `model_fingerprint` / `expected_model_fingerprint` to match `_RunMetadata.model_fingerprint`.
 - Runtime-only port types (`NumericRange`, `ModelCapabilities`, `TextContent`, `ImageContent`, `ChatMessage`, `ModelRequest`, `ModelResponse`, `ModelGatewayError`) are NOT admitted to `WIRE_TYPES`.
 - `Codec` retains decoding support for `dspy.lm15.Usage` solely for backwards read compatibility with existing wire-admission expectations; new `AttemptRecord` instances carry `TokenUsage`.
 - Regenerate `architecture/generated/wire-types-v1.json` once via `tools/harness/cli.py generate --allow-breaking-wire-change`.
