@@ -146,7 +146,7 @@ def _build_task(*, version: str = "v1", max_metric_calls: int = 3) -> Classifica
     )
 
 
-def _fixture(**ids: str) -> tuple[MemoryTaskStorage, Any, _ScriptedTransport]:
+def _fixture() -> tuple[MemoryTaskStorage, Any, str, _ScriptedTransport]:
     storage = MemoryTaskStorage()
     # Two equally wrong seed rows (B, C); only A contributes to recall, never precision.
     gateway, transport = _make_gateway(["B", "C", "A", "C", "A", "B"] * 3, ["change"] * 3)
@@ -155,17 +155,18 @@ def _fixture(**ids: str) -> tuple[MemoryTaskStorage, Any, _ScriptedTransport]:
         runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
     )
     engine.models.register(ModelProfile("reflection", "refl-ep", "reflection-model"))
-    task = engine.tasks.create(
-        "proof", _build_task(max_metric_calls=6),
-        model_profile=ModelProfile("task", "task-ep", "task-model"), **ids,
+    task = engine.tasks.create(_build_task(max_metric_calls=6))
+    seed_program = task.programs.create(
+        task.definition.seed_spec_id,
+        ModelProfile("task", "task-ep", "task-model"),
     )
-    return storage, task, transport
+    return storage, task.refresh(), seed_program.program_id, transport
 
 
-def _capture(task: Any, run_id: str = "s") -> Any:
-    return task.optimize(reflection_profile="reflection", baseline_evaluation=None).execute(
-        control=ExecutionControl(run_id=run_id)
-    )
+def _capture(task: Any, program_id: str, run_id: str = "s") -> Any:
+    return task.optimize(
+        program_id, reflection_profile="reflection", baseline_evaluation=None
+    ).execute(control=ExecutionControl(run_id=run_id))
 
 
 def _diagnose(task: Any, *refs: str) -> Any:
@@ -177,17 +178,20 @@ def _diagnose(task: Any, *refs: str) -> Any:
 
 @pytest.mark.parametrize("section", ["programs", "specs", "validation_records", "records"])
 def test_collision_rejected_before_reservation(section: str) -> None:
-    ids = {"programs": {"program_id": "prog:future:1"}, "specs": {"spec_id": "spec:future:1"}}
-    storage, task, transport = _fixture(**ids.get(section, {}))
-    repo = Repository(storage, "proof")
-    if section not in ids:
+    storage, task, program_id, transport = _fixture()
+    repo = Repository(storage, task.task_id)
+    if section == "programs":
+        repo.root[section]["prog:future:1"] = repo.root["programs"][program_id]
+    elif section == "specs":
+        repo.root[section]["spec:future:1"] = repo.root["specs"][task.definition.seed_spec_id]
+    else:
         repo.root.setdefault(section, {})["future:1"] = repo.put(())
-        repo.commit(repo.revision, commit_id="preexisting")
-        task = task.refresh()
+    repo.commit(repo.revision, commit_id="preexisting")
+    task = task.refresh()
     original = dict(repo.root[section])
     with pytest.raises(CommitConflictError):
-        _capture(task, "future")
-    after = Repository(storage, "proof")
+        _capture(task, program_id, "future")
+    after = Repository(storage, task.task_id)
     assert after.revision == task.revision and not after.root["runs"]
     assert after.root[section] == original
     assert not transport.task_requests and not transport.reflection_requests
@@ -198,12 +202,12 @@ def test_collision_rejected_before_reservation(section: str) -> None:
     "spec_id", "candidate_id", "status", "predicted", "call_ids", "rationale", "custom_metrics",
 ])
 def test_independent_proof_fails_closed_and_retains_auto_warnings(field: str) -> None:
-    storage, task, transport = _fixture()
+    storage, task, program_id, transport = _fixture()
     for name in ("older", "newer"):
-        task.refresh().evaluate("prog-seed", split="validation").execute(
+        task.refresh().evaluate(program_id, split="validation").execute(
             control=ExecutionControl(run_id=name)
         )
-    repo = Repository(storage, "proof")
+    repo = Repository(storage, task.task_id)
     report = repo.get(repo.root["results"]["newer"])
     meta = repo.get(repo.root["run_metadata"]["newer"])
     if field in {"model_profile_id", "spec_id", "metadata_digest"}:
@@ -224,8 +228,8 @@ def test_independent_proof_fails_closed_and_retains_auto_warnings(field: str) ->
     repo.root["run_metadata"]["newer"] = repo.put(meta)
     repo.commit(repo.revision, commit_id="damage")
     task = task.refresh()
-    assert not task.optimize(baseline_evaluation="newer").ok
-    plan = task.optimize()
+    assert not task.optimize(program_id, baseline_evaluation="newer").ok
+    plan = task.optimize(program_id)
     assert plan.ok and plan.baseline_reuse.source_ref == "older"
     assert any("newer" in warning for warning in plan.warnings)
     assert len(transport.task_requests) == 4
@@ -236,9 +240,9 @@ def test_independent_proof_fails_closed_and_retains_auto_warnings(field: str) ->
     "model", "spec_provenance", "original_spec", "ambiguous",
 ])
 def test_search_proof_shared_with_diagnosis(damage: str) -> None:
-    storage, task, transport = _fixture()
-    _capture(task)
-    repo = Repository(storage, "proof")
+    storage, task, program_id, transport = _fixture()
+    _capture(task, program_id)
+    repo = Repository(storage, task.task_id)
     result = repo.get(repo.root["results"]["s"])
     meta = repo.get(repo.root["run_metadata"]["s"])
     seed, child = result.candidates
@@ -265,27 +269,27 @@ def test_search_proof_shared_with_diagnosis(damage: str) -> None:
     elif damage == "ambiguous":
         repo.root["runs"]["search:s:0"] = repo.root["runs"]["s"]
     else:
-        key = "spec-seed" if damage == "original_spec" else "spec:s:0"
+        key = task.definition.seed_spec_id if damage == "original_spec" else "spec:s:0"
         spec = repo.get(repo.root["specs"][key])
         repo.root["specs"][key] = repo.put(dataclasses.replace(spec, search_run_id="other"))
     repo.commit(repo.revision, commit_id="damage")
     task = task.refresh()
     assert not _diagnose(task, "search:s:0", "search:s:1").ok
-    assert not task.optimize(program_id=seed.program_id, baseline_evaluation="search:s:0").ok
-    plan = task.optimize(program_id=seed.program_id)
+    assert not task.optimize(seed.program_id, baseline_evaluation="search:s:0").ok
+    plan = task.optimize(seed.program_id)
     assert plan.ok and not plan.baseline_reuse.reused and plan.warnings
     assert len(transport.task_requests) == 6
 
 
 def test_seal_publishes_candidate_digests_and_independent_sources() -> None:
-    storage, task, transport = _fixture()
-    first = _capture(task)
-    _capture(task.refresh(), "second")
-    revision = storage.find_commit("proof", "seal-search:s")
+    storage, task, program_id, transport = _fixture()
+    first = _capture(task, program_id)
+    _capture(task.refresh(), program_id, "second")
+    revision = storage.find_commit(task.task_id, "seal-search:s")
     assert revision is not None
-    repo = Repository(storage, "proof", revision)
+    repo = Repository(storage, task.task_id, revision)
     meta = repo.get(repo.root["run_metadata"]["s"])
-    assert meta.spec_digest == repo.get(repo.root["specs"]["spec-seed"]).spec_digest
+    assert meta.spec_digest == repo.get(repo.root["specs"][task.definition.seed_spec_id]).spec_digest
     assert meta.validation_records_digests == {
         cid: records_digest(rows) for cid, rows in first.validation_records.items()
     }
@@ -300,7 +304,7 @@ def test_seal_publishes_candidate_digests_and_independent_sources() -> None:
 def test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success(
     monkeypatch: pytest.MonkeyPatch, commit: str,
 ) -> None:
-    storage, task, transport = _fixture()
+    storage, task, program_id, transport = _fixture()
 
     def fail_test(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("post-test failed")
@@ -308,13 +312,13 @@ def test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success(
     monkeypatch.setattr(SprintEngine, "_evaluate", fail_test)
     with pytest.raises(ExecutionFailed, match="post-test failed"):
         task.optimize(
-            mode="run", reflection_profile="reflection", stop_condition=lambda _: True,
+            program_id, mode="run", reflection_profile="reflection", stop_condition=lambda _: True,
         ).execute(control=ExecutionControl("s"))
-    repo = Repository(storage, "proof")
+    repo = Repository(storage, task.task_id)
     failed = repo.get(repo.root["runs"]["s"])
     assert failed.status == "FAILED" and failed.partial.search is not None
-    assert storage.find_commit("proof", "seal-search:s") is not None
-    assert storage.find_commit("proof", "finish:s") is None
+    assert storage.find_commit(task.task_id, "seal-search:s") is not None
+    assert storage.find_commit(task.task_id, "finish:s") is None
     assert _diagnose(task.refresh(), "search:s:0").ok
     assert not task.refresh().optimize(
         program_id="prog:s:0", baseline_evaluation="search:s:0"
@@ -336,11 +340,11 @@ def test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success(
 
 
 def test_successful_run_keeps_sealed_validation_separate_from_post_tests() -> None:
-    storage, task, transport = _fixture()
+    storage, task, program_id, transport = _fixture()
     task.optimize(
-        mode="run", reflection_profile="reflection", stop_condition=lambda _: True,
+        program_id, mode="run", reflection_profile="reflection", stop_condition=lambda _: True,
     ).execute(control=ExecutionControl("s"))
-    assert storage.find_commit("proof", "finish:s") is not None
+    assert storage.find_commit(task.task_id, "finish:s") is not None
     task = task.refresh()
     assert _diagnose(task, "search:s:0").ok
     plan = task.optimize(program_id="prog:s:0", baseline_evaluation="search:s:0")
@@ -352,9 +356,9 @@ def test_successful_run_keeps_sealed_validation_separate_from_post_tests() -> No
     "missing_reflection", "swapped_roles", "rebound_snapshot", "run", "result",
 ])
 def test_search_requires_original_finish_and_both_sealed_roles(damage: str) -> None:
-    storage, task, transport = _fixture()
-    _capture(task)
-    repo = Repository(storage, "proof")
+    storage, task, program_id, transport = _fixture()
+    _capture(task, program_id)
+    repo = Repository(storage, task.task_id)
     meta = repo.get(repo.root["run_metadata"]["s"])
     if damage in {"missing_reflection", "swapped_roles"}:
         same = damage == "swapped_roles"
@@ -382,20 +386,20 @@ def test_search_requires_original_finish_and_both_sealed_roles(damage: str) -> N
 
 
 def test_real_test_excluded_from_reuse() -> None:
-    _, task, transport = _fixture()
-    test = task.evaluate("prog-seed", split="test").execute()
+    _, task, program_id, transport = _fixture()
+    test = task.evaluate(program_id, split="test").execute()
     task = task.refresh()
-    assert not task.optimize(baseline_evaluation=test.run_id).ok
-    assert not task.optimize().baseline_reuse.reused
+    assert not task.optimize(program_id, baseline_evaluation=test.run_id).ok
+    assert not task.optimize(program_id).baseline_reuse.reused
     assert len(transport.task_requests) == 1
 
 
 def test_persisted_replay_mode_rejected_by_diagnosis_and_reuse() -> None:
-    storage, task, transport = _fixture()
-    report = task.evaluate("prog-seed", split="train").execute()
-    val_report = task.refresh().evaluate("prog-seed", split="validation").execute()
+    storage, task, program_id, transport = _fixture()
+    report = task.evaluate(program_id, split="train").execute()
+    val_report = task.refresh().evaluate(program_id, split="validation").execute()
     calls = len(transport.task_requests)
-    repo = Repository(storage, "proof")
+    repo = Repository(storage, task.task_id)
     for rep in (report, val_report):
         run = repo.get(repo.root["runs"][rep.run_id])
         stored = repo.get(repo.root["results"][rep.run_id])
@@ -409,12 +413,12 @@ def test_persisted_replay_mode_rejected_by_diagnosis_and_reuse() -> None:
         SampleSetPlan(split="train", policy=DiagnosticPolicy("v1"), source_refs=(report.run_id,))
     )
     assert not plan.ok
-    assert not task.optimize(baseline_evaluation=val_report.run_id).ok
+    assert not task.optimize(program_id, baseline_evaluation=val_report.run_id).ok
     assert len(transport.task_requests) == calls
 
 
 def test_failure_keeps_exception_chain_out_of_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
-    storage, task, _ = _fixture()
+    storage, task, program_id, _ = _fixture()
     marker = "synthetic-response-body"
 
     def fail(*args: Any, **kwargs: Any) -> None:
@@ -424,12 +428,12 @@ def test_failure_keeps_exception_chain_out_of_persistence(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(SprintEngine, "_evaluate", fail)
     with pytest.raises(ExecutionFailed) as caught:
-        task.evaluate("prog-seed", split="validation").execute(control=ExecutionControl(run_id="err"))
+        task.evaluate(program_id, split="validation").execute(control=ExecutionControl(run_id="err"))
     assert str(caught.value.__cause__) == marker
-    repo = Repository(storage, "proof")
+    repo = Repository(storage, task.task_id)
     run = repo.get(repo.root["runs"]["err"])
     assert run.status == "FAILED" and run.error["code"]
-    assert marker.encode() not in storage.read_object("proof", repo.root["runs"]["err"])
+    assert marker.encode() not in storage.read_object(task.task_id, repo.root["runs"]["err"])
 
 
 def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
@@ -464,10 +468,13 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
     engine.models.register(profile_b)
     engine.models.register(refl_profile)
 
-    task = engine.tasks.create("reuse-task", _build_task(max_metric_calls=4), model_profile="prof-a")
+    task = engine.tasks.create(_build_task(max_metric_calls=4))
+    prog_a = task.programs.create(task.definition.seed_spec_id, "prof-a")
+    task = task.refresh()
 
     # Without prior validation evidence, auto reports no_matching_validation and requires > len(val).
     no_ev_plan = task.optimize(
+        prog_a.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=2, reflection_minibatch_size=1),
         reflection_profile="refl-a",
@@ -477,21 +484,21 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
     assert no_ev_plan.baseline_reuse.reason == "no_matching_validation"
 
     # 1. Run independent validation evaluation.
-    eval_report = task.evaluate("prog-seed", split="validation").execute()
+    eval_report = task.evaluate(prog_a.program_id, split="validation").execute()
     assert math.isclose(eval_report.mean_score, 1.0)
     assert len(transport.task_requests) == 2
 
     task = task.refresh()
 
     # Create a second Program with same spec but different ModelProfile (B).
-    prog_b = task.programs.create("spec-seed", "prof-b", program_id="prog-seed-b")
+    prog_b = task.programs.create(task.definition.seed_spec_id, "prof-b")
     assert prog_b.model_profile_digest != profile_a.model_fingerprint
     task = task.refresh()
 
     # Auto mode under profile B (distinct program_id) does not reuse profile A's eval;
     # explicit ref fails closed on program_id/model_profile_digest mismatch.
     auto_b = task.optimize(
-        program_id="prog-seed-b",
+        program_id=prog_b.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
         reflection_profile="refl-a",
@@ -500,7 +507,7 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
     assert auto_b.baseline_reuse.reason == "no_matching_validation"
 
     explicit_b = task.optimize(
-        program_id="prog-seed-b",
+        program_id=prog_b.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
         reflection_profile="refl-a",
@@ -512,7 +519,7 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
 
     # Test-split evaluation must NOT be reusable as baseline validation (INV-001).
     bad_ref_plan = task.optimize(
-        program_id="prog-seed",
+        program_id=prog_a.program_id,
         mode="search",
         reflection_profile="refl-a",
         baseline_evaluation="nonexistent-run",
@@ -521,10 +528,10 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
     with pytest.raises(ValueError):
         bad_ref_plan.execute()
 
-    # 2. Auto-reuse independent evaluate(validation) for prog-seed with profile A.
+    # 2. Auto-reuse independent evaluate(validation) for prog_a with profile A.
     before_calls = len(transport.task_requests)
     reuse_plan = task.optimize(
-        program_id="prog-seed",
+        program_id=prog_a.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, seed=0),
         reflection_profile="refl-a",
@@ -552,7 +559,7 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
     # 3. Disabled mode forces fresh seed validation calls (2 val + 4 search = 6 task-LM calls).
     before_disabled = len(transport.task_requests)
     disabled_plan = task.optimize(
-        program_id="prog-seed",
+        program_id=prog_a.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=6, reflection_minibatch_size=1, seed=0),
         reflection_profile="refl-a",
@@ -600,12 +607,14 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
     )
     profile = ModelProfile(profile_id="prof-p", endpoint_id="task-ep", model="task-model")
     engine.models.register(profile)
-    task = engine.tasks.create("parity-task", _build_task(max_metric_calls=3), model_profile="prof-p")
+    task = engine.tasks.create(_build_task(max_metric_calls=3))
+    prog = task.programs.create(task.definition.seed_spec_id, "prof-p")
+    task = task.refresh()
 
-    eval_report = task.evaluate("prog-seed", split="validation").execute()
+    eval_report = task.evaluate(prog.program_id, split="validation").execute()
     assert len(transport.task_requests) == 2
 
-    repo = Repository(storage, "parity-task")
+    repo = Repository(storage, task.task_id)
     ds: Dataset = repo.get(repo.root["datasets"]["v1"])
     task_def = engine._load_definition(repo)
 
@@ -615,7 +624,7 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
         dataset=ds,
         targets=task_def.targets,
         evaluation_policy=task_def.evaluation,
-        program_id="prog-seed",
+        program_id=prog.program_id,
         model_profile_digest=profile.model_fingerprint,
         baseline_evaluation=eval_report.run_id,
     )
@@ -631,7 +640,7 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
         dataset=ds,
         targets=task_def.targets,
         evaluation_policy=task_def.evaluation,
-        program_id="prog-seed",
+        program_id=prog.program_id,
         model_profile_digest="0" * 64,
         baseline_evaluation="auto",
     )
@@ -643,7 +652,7 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
             dataset=ds,
             targets=task_def.targets,
             evaluation_policy=task_def.evaluation,
-            program_id="prog-seed",
+            program_id=prog.program_id,
             model_profile_digest="0" * 64,
             baseline_evaluation=eval_report.run_id,
         )
@@ -653,18 +662,18 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
     rec_key = f"{eval_report.run_id}:{eval_report.candidate_id}"
     orig_records = repo.get(repo.root["records"][rec_key])
     tampered = (dataclasses.replace(orig_records[0], score=0.25), *orig_records[1:])
-    tampered_repo = Repository(storage, "parity-task")
+    tampered_repo = Repository(storage, task.task_id)
     tampered_repo.root["records"][rec_key] = tampered_repo.put(tampered)
     tampered_repo.commit(repo.revision, commit_id="tamper-val-score")
 
-    check_repo = Repository(storage, "parity-task")
+    check_repo = Repository(storage, task.task_id)
     with pytest.raises(ValueError, match="records_digest|score mismatch"):
         resolve_baseline_validation(
             check_repo,
             dataset=ds,
             targets=task_def.targets,
             evaluation_policy=task_def.evaluation,
-            program_id="prog-seed",
+            program_id=prog.program_id,
             model_profile_digest=profile.model_fingerprint,
             baseline_evaluation=eval_report.run_id,
         )
@@ -674,7 +683,7 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
         dataset=ds,
         targets=task_def.targets,
         evaluation_policy=task_def.evaluation,
-        program_id="prog-seed",
+        program_id=prog.program_id,
         model_profile_digest=profile.model_fingerprint,
         baseline_evaluation="auto",
     )
@@ -683,7 +692,7 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
     assert any(eval_report.run_id in w for w in auto_after_tamper.warnings)
 
     # Confirm test-split evaluate run is never accepted as validation baseline (INV-001).
-    bad_prog_ref = check_repo.root["programs"]["prog-seed"]
+    bad_prog_ref = check_repo.root["programs"][prog.program_id]
     prog_obj: Program = check_repo.get(bad_prog_ref)
     assert prog_obj.model_profile_digest == profile.model_fingerprint
     with pytest.raises(ObjectNotFoundError):
@@ -692,7 +701,7 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
             dataset=ds,
             targets=task_def.targets,
             evaluation_policy=task_def.evaluation,
-            program_id="prog-seed",
+            program_id=prog.program_id,
             model_profile_digest=profile.model_fingerprint,
             baseline_evaluation="search:missing-run:0",
         )

@@ -294,7 +294,7 @@
         "evaluation",
         "optimizer",
         "schema_version",
-        "seed_program_id",
+        "seed_spec_id",
         "spec_definition",
         "targets",
         "task_id"

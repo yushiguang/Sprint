@@ -126,7 +126,7 @@ def optimize(
     task_id: str,
     *,
     mode: Literal["search", "run"] = "search",
-    program_id: str | None = None,
+    program_id: str,
     expected_revision: int | None = None,
     stop_condition: Any = None,
     sample_plan: SampleSetPlan | None = None,
@@ -140,6 +140,7 @@ def optimize(
     """Run persisted GEPA search (``mode='search'``) or full search+test (``mode='run'``)."""
     storage = engine._require_storage()
     _require_nonblank("task_id", task_id)
+    _require_nonblank("program_id", program_id)
     if mode not in ("search", "run"):
         raise ValueError(f"mode must be 'search' or 'run', got {mode!r}")
     if sample_plan is not None and not isinstance(sample_plan, SampleSetPlan):
@@ -150,8 +151,6 @@ def optimize(
         raise ValueError("Search validation evidence is only available via explicit diagnose()")
     if optimizer is not None and not isinstance(optimizer, GEPAConfig):
         raise TypeError(f"optimizer must be GEPAConfig or None, got {type(optimizer).__name__}")
-    if program_id is not None:
-        _require_nonblank("program_id", program_id)
     if reflection_profile is not None and not isinstance(reflection_profile, ModelProfile):
         raise TypeError(
             f"reflection_profile must be ModelProfile or None, got {type(reflection_profile).__name__}"
@@ -171,7 +170,7 @@ def optimize(
     locked_revision = start.revision
     task_def = engine._load_definition(start)
     dataset_version = task_def.current_dataset_version
-    effective_program_id = program_id or task_def.seed_program_id
+    effective_program_id = program_id
     prog, baseline_spec, task_model_profile = engine._load_program_bundle(
         start, effective_program_id
     )

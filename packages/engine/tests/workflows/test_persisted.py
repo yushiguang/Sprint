@@ -188,7 +188,7 @@ def _build_task() -> ClassificationTask:
     )
 
 
-def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
+def _stage_a(db_path: Path, _task_id: str) -> dict[str, Any]:
     sqlite_storage_cls = _load_sqlite_storage()
     with sqlite_storage_cls(db_path) as storage:
         eval_seq = "CBC" + "CBC"
@@ -201,12 +201,16 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
         )
         engine.models.register(_task_profile())
         engine.models.register(_refl_profile())
-        task = engine.tasks.create(task_id, _build_task(), model_profile=PROFILE_ID)
+        task = engine.tasks.create(_build_task())
         assert task.revision == 1
-
-        rep1 = task.evaluate("prog-seed", split="train", family_id="fam-1").execute()
+        seed_prog = task.programs.create(task.definition.seed_spec_id, PROFILE_ID)
         task = task.refresh()
-        rep2 = task.evaluate("prog-seed", split="train", family_id="fam-2").execute()
+        assert task.revision == 2
+        task_id = task.task_id
+
+        rep1 = task.evaluate(seed_prog.program_id, split="train", family_id="fam-1").execute()
+        task = task.refresh()
+        rep2 = task.evaluate(seed_prog.program_id, split="train", family_id="fam-2").execute()
         task = task.refresh()
         assert rep1.prediction_source == "program"
 
@@ -221,7 +225,10 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
         )
 
         opt = task.optimize(
-            mode="run", reflection_profile=REFL_PROFILE_ID, sample_plan=plan
+            seed_prog.program_id,
+            mode="run",
+            reflection_profile=REFL_PROFILE_ID,
+            sample_plan=plan,
         ).execute()
         assert len(opt.search.candidates) == 2
         assert opt.search.baseline_id == "0"
@@ -253,7 +260,10 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
         fail_ctrl = ExecutionControl(run_id="run-fail")
         try:
             fail_engine.tasks.get(task_id).optimize(
-                mode="run", reflection_profile=REFL_PROFILE_ID, baseline_evaluation=None
+                seed_prog.program_id,
+                mode="run",
+                reflection_profile=REFL_PROFILE_ID,
+                baseline_evaluation=None,
             ).execute(control=fail_ctrl)
         except ExecutionFailed as exc:
             assert exc.run_id == "run-fail"
@@ -275,7 +285,10 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
         )
         try:
             cancel_engine.tasks.get(task_id).optimize(
-                mode="run", reflection_profile=REFL_PROFILE_ID, baseline_evaluation=None
+                seed_prog.program_id,
+                mode="run",
+                reflection_profile=REFL_PROFILE_ID,
+                baseline_evaluation=None,
             ).execute(control=cancel_ctrl)
         except ExecutionCancelled as exc:
             assert exc.run_id == "run-cancel"
@@ -284,6 +297,7 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
 
         return {
             "pid": os.getpid(),
+            "task_id": task_id,
             "opt_run_id": opt.search.run_id,
             "sample_set_ref": opt.sample_sets.ref,
             "selected_program_id": opt.search.candidates[1].program_id,
@@ -495,9 +509,9 @@ def _run_subprocess(stage: str, db_path: Path, task_id: str, cwd: Path) -> dict[
 
 def test_persisted_three_subprocess_workflow(tmp_path: Path) -> None:
     db_path = tmp_path / "persisted_workflow.db"
-    task_id = "persisted-book-review"
 
-    out_a = _run_subprocess("a", db_path, task_id, tmp_path)
+    out_a = _run_subprocess("a", db_path, "-", tmp_path)
+    task_id = out_a["task_id"]
     out_b = _run_subprocess("b", db_path, task_id, tmp_path)
     out_c = _run_subprocess("c", db_path, task_id, tmp_path)
 
@@ -525,13 +539,15 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
     )
     engine.models.register(_task_profile())
     engine.models.register(_refl_profile())
-    task = engine.tasks.create("book", _build_task(), model_profile=PROFILE_ID)
-    plan = task.optimize(reflection_profile=REFL_PROFILE_ID)
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(task.definition.seed_spec_id, PROFILE_ID)
+    task = task.refresh()
+    plan = task.optimize(prog.program_id, reflection_profile=REFL_PROFILE_ID)
     search = plan.execute(control=ExecutionControl(run_id="s:1"))
     assert search.validation_records is not None
     assert search.runtime_statistics.task_requests == 4
     offline = SprintEngine(storage=storage, runtime=runtime)
-    view = offline.tasks.get("book")
+    view = offline.tasks.get(task.task_id)
     assert not view.samples.list().items
     result = view.results.get("s:1")
     assert not result.reports
@@ -544,19 +560,19 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
 
     retry = _wf_optimize(
         offline,
-        "book",
-        program_id="prog-seed",
-        expected_revision=1,
+        task.task_id,
+        program_id=prog.program_id,
+        expected_revision=task.revision,
         reflection_profile=_refl_profile(),
         control=ExecutionControl(run_id="s:1"),
     )
     assert retry.validation_records == search.validation_records
-    assert offline.tasks.get("book").revision == view.revision
+    assert offline.tasks.get(task.task_id).revision == view.revision
     with pytest.raises(CommitConflictError):
         _wf_optimize(
             SprintEngine(storage=storage),
-            "book",
-            program_id="prog-seed",
+            task.task_id,
+            program_id=prog.program_id,
             reflection_profile=_refl_profile(),
             control=ExecutionControl(run_id="s:1"),
         )
@@ -571,7 +587,7 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
     assert diag.split == "validation" and diag.dataset_version == "v1"
     assert diag.review_items[0].reasons == ("DISAGREEMENT",)
     assert len({v.family_id for v in diag.review_items[0].source_votes}) == 1
-    assert view.optimize(sample_plan=diag_plan).ok is False
+    assert view.optimize(prog.program_id, sample_plan=diag_plan).ok is False
     view = view.refresh()
     assert view.datasets.apply_reviews([], sample_set_ref=diag.sample_sets.ref).ok is False
     view = view.datasets.add_samples([_row("new", "新增样本", "B")], new_version="v2").execute()
@@ -608,13 +624,18 @@ def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
     )
     engine.models.register(_task_profile())
     engine.models.register(_refl_profile())
-    task = engine.tasks.create("book", _build_task(), model_profile=PROFILE_ID)
-    plan = task.optimize(reflection_profile=REFL_PROFILE_ID)
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(task.definition.seed_spec_id, PROFILE_ID)
+    task = task.refresh()
+    plan = task.optimize(prog.program_id, reflection_profile=REFL_PROFILE_ID)
     with pytest.raises(CommitUnconfirmed) as error:
         plan.execute(control=ExecutionControl(run_id="captured"))
     storage.offline = False
     reader = SprintEngine(storage=storage, runtime=runtime)
-    assert reader.resolve_commit("book", error.value.commit_id) == reader.tasks.get("book").revision
+    assert (
+        reader.resolve_commit(task.task_id, error.value.commit_id)
+        == reader.tasks.get(task.task_id).revision
+    )
     retry = plan.execute(control=ExecutionControl(run_id="captured"))
     assert set(retry.validation_records) == {"0", "1"}
 
@@ -623,10 +644,10 @@ def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
         gateway=_make_gateway("BACB", [PROPOSED_V1]),
         runtime=RuntimeConfig(),
     )
-    no_capture.tasks.get("book").optimize(
-        reflection_profile=REFL_PROFILE_ID, baseline_evaluation=None
+    no_capture.tasks.get(task.task_id).optimize(
+        prog.program_id, reflection_profile=REFL_PROFILE_ID, baseline_evaluation=None
     ).execute(control=ExecutionControl(run_id="legacy"))
-    refreshed = reader.tasks.get("book")
+    refreshed = reader.tasks.get(task.task_id)
     with pytest.raises(ObjectNotFoundError, match="unavailable"):
         refreshed.results.get("legacy").records(source="search", candidate_id="0")
     bad_diag = refreshed.diagnose(
@@ -657,7 +678,9 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
     engine.models.register(_task_profile())
     engine.models.register(_refl_profile())
     control = ExecutionControl(run_id="cancel-seal")
-    task = engine.tasks.create("book", _build_task(), model_profile=PROFILE_ID)
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(task.definition.seed_spec_id, PROFILE_ID)
+    task = task.refresh()
     stage = validation.stage_validation
 
     def cancel(*args: Any) -> None:
@@ -666,9 +689,9 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
 
     monkeypatch.setattr(validation, "stage_validation", cancel)
     with pytest.raises(ExecutionCancelled):
-        task.optimize(reflection_profile=REFL_PROFILE_ID).execute(control=control)
-    assert not Repository(storage, "book").root.get("validation_records")
-    assert engine.tasks.get("book").runs.get("cancel-seal").partial.search is None
+        task.optimize(prog.program_id, reflection_profile=REFL_PROFILE_ID).execute(control=control)
+    assert not Repository(storage, task.task_id).root.get("validation_records")
+    assert engine.tasks.get(task.task_id).runs.get("cancel-seal").partial.search is None
 
 
 if __name__ == "__main__":

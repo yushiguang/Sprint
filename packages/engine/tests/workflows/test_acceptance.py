@@ -179,7 +179,7 @@ def _create_engine_and_task(
     reflection_answers: list[dict[str, Any]],
     *,
     include_test: bool = True,
-) -> tuple[SprintEngine, Any, _MockTransport]:
+) -> tuple[SprintEngine, Any, str, _MockTransport]:
     storage = MemoryTaskStorage()
     gw_cfg, transport = _make_gateway(task_answers, reflection_answers)
     engine = SprintEngine(
@@ -191,21 +191,19 @@ def _create_engine_and_task(
     refl_profile = ModelProfile(profile_id="refl-p1", endpoint_id="refl-ep", model="refl-model")
     engine.models.register(task_profile)
     engine.models.register(refl_profile)
-    handle = engine.tasks.create(
-        "acceptance",
-        _build_acceptance_task(include_test=include_test),
-        model_profile="task-p1",
-    )
-    return engine, handle, transport
+    handle = engine.tasks.create(_build_acceptance_task(include_test=include_test))
+    seed_program = handle.programs.create(handle.definition.seed_spec_id, "task-p1")
+    handle = handle.refresh()
+    return engine, handle, seed_program.program_id, transport
 
 
 def test_search_workflow_requests_lineage_and_no_leakage() -> None:
-    _, task, transport = _create_engine_and_task(
+    _, task, program_id, transport = _create_engine_and_task(
         [{"label": p} for p in "AACA"],
         [{"new_instruction": PROPOSED_INSTRUCTION}],
     )
 
-    plan = task.optimize(mode="search", reflection_profile="refl-p1")
+    plan = task.optimize(program_id, mode="search", reflection_profile="refl-p1")
     assert plan.ok is True
     assert len(transport.calls) == 0  # zero LM calls during planning
     search = plan.execute()
@@ -238,12 +236,12 @@ def test_search_workflow_requests_lineage_and_no_leakage() -> None:
 
 
 def test_evaluate_candidate_standalone_workflow() -> None:
-    _, task, transport = _create_engine_and_task(
+    _, task, program_id, transport = _create_engine_and_task(
         [{"label": p} for p in "AACA" + "ABC"],
         [{"new_instruction": PROPOSED_INSTRUCTION}],
     )
 
-    search = task.optimize(mode="search", reflection_profile="refl-p1").execute()
+    search = task.optimize(program_id, mode="search", reflection_profile="refl-p1").execute()
     candidate_1 = search.candidates[1]
     assert candidate_1.program is not None and candidate_1.program_id is not None
     instr_1 = _candidate_instruction(candidate_1.program)
@@ -279,12 +277,12 @@ def test_evaluate_candidate_standalone_workflow() -> None:
 
 
 def test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage() -> None:
-    _, task, transport = _create_engine_and_task(
+    _, task, program_id, transport = _create_engine_and_task(
         [{"label": p} for p in "AACA" + "AAC" + "ABC"],
         [{"new_instruction": PROPOSED_INSTRUCTION}],
     )
 
-    result = task.optimize(mode="run", reflection_profile="refl-p1").execute()
+    result = task.optimize(program_id, mode="run", reflection_profile="refl-p1").execute()
 
     assert len(result.search.candidates) == 2
     assert result.search.baseline is result.search.candidates[0]

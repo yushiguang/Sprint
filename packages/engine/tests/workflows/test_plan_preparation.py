@@ -69,6 +69,10 @@ class _Case:
         assert len(self.transport.reflection_requests) == refl_before
 
 
+def _seed_prog(task: Task) -> str:
+    return task.programs.list().items[0].program_id
+
+
 @pytest.fixture
 def case() -> _Case:
     storage = _FaultyStorage(MemoryTaskStorage())
@@ -76,10 +80,9 @@ def case() -> _Case:
     engine = SprintEngine(storage=storage, gateway=gateway)
     classification, definition = _make_standard_task(include_test=False, with_rich_policy=False)
     classification.dataset.train.pop()  # two rows, so a minibatch of three is invalid
-    task = engine.tasks.create(
-        "prepare", classification, definition=definition, model_profile=PROFILE, commit_id="create"
-    )
-    return _Case(task, storage, transport)
+    task = engine.tasks.create(classification, definition=definition, commit_id="create")
+    task.programs.create(task.definition.seed_spec_id, PROFILE)
+    return _Case(task.refresh(), storage, transport)
 
 
 @pytest.mark.parametrize(
@@ -87,15 +90,26 @@ def case() -> _Case:
     [
         pytest.param(lambda t: t.evaluate("", split="validation"), id="blank-evaluation-program"),
         pytest.param(lambda t: t.optimize(""), id="blank-optimization-program"),
-        pytest.param(lambda t: t.evaluate("prog-seed", split="train", family_id=" "), id="family"),
+        pytest.param(lambda t: t.optimize("missing-prog"), id="unknown-optimization-program"),
+        pytest.param(lambda t: t.evaluate(_seed_prog(t), split="train", family_id=" "), id="family"),
         pytest.param(
-            lambda t: t.evaluate("prog-seed", split="train", dataset_version=""), id="version"
+            lambda t: t.evaluate(_seed_prog(t), split="train", dataset_version=""), id="version"
         ),
-        pytest.param(lambda t: t.optimize(optimizer=GEPAConfig(10, 3)), id="minibatch"),
-        pytest.param(lambda t: t.optimize(optimizer=GEPAConfig("10", 1)), id="noninteger-budget"),
-        pytest.param(lambda t: t.optimize(optimizer=GEPAConfig(10, 1, use_merge=True)), id="merge"),
-        pytest.param(lambda t: t.optimize(stop_condition="not callable"), id="stop-condition"),
-        pytest.param(lambda t: t.optimize(mode="run"), id="no-test"),
+        pytest.param(
+            lambda t: t.optimize(_seed_prog(t), optimizer=GEPAConfig(10, 3)), id="minibatch"
+        ),
+        pytest.param(
+            lambda t: t.optimize(_seed_prog(t), optimizer=GEPAConfig("10", 1)),
+            id="noninteger-budget",
+        ),
+        pytest.param(
+            lambda t: t.optimize(_seed_prog(t), optimizer=GEPAConfig(10, 1, use_merge=True)),
+            id="merge",
+        ),
+        pytest.param(
+            lambda t: t.optimize(_seed_prog(t), stop_condition="not callable"), id="stop-condition"
+        ),
+        pytest.param(lambda t: t.optimize(_seed_prog(t), mode="run"), id="no-test"),
         pytest.param(
             lambda t: t.diagnose(
                 SampleSetPlan("train", DiagnosticPolicy("p", min_support={("unknown", "A"): 1}))
@@ -128,10 +142,12 @@ def test_invalid_preparation_never_writes(case: _Case, prepare: Callable[[Task],
 
 
 def _create_twin(engine: SprintEngine, profile: ModelProfile, *, compare: bool) -> Task:
-    task = engine.tasks.create("twin", _build_task(), model_profile=profile)
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(task.definition.seed_spec_id, profile)
+    task = task.refresh()
     if compare:
         for run in ("one", "two"):
-            task.evaluate("prog-seed", split="validation").execute(control=ExecutionControl(run))
+            task.evaluate(prog.program_id, split="validation").execute(control=ExecutionControl(run))
             task = task.refresh()
     return task
 
@@ -148,6 +164,7 @@ def test_plans_keep_the_task_storage_even_when_revision_and_keys_match(
     other_gateway, _ = _make_gateway(["A", "B"] * 4, [])
     engine = SprintEngine(storage=first, gateway=gateway)
     original = _create_twin(engine, PROFILE, compare=action == "compare")
+    orig_prog_id = _seed_prog(original)
     other = _create_twin(
         SprintEngine(storage=second, gateway=other_gateway),
         replace(PROFILE, model="other-model"),
@@ -160,9 +177,9 @@ def test_plans_keep_the_task_storage_even_when_revision_and_keys_match(
     if switch_at == "before-plan":
         engine.storage = second
     if action == "evaluate":
-        plan = original.evaluate("prog-seed", split="validation")
+        plan = original.evaluate(orig_prog_id, split="validation")
     elif action == "optimize":
-        plan = original.optimize(stop_condition=lambda _: True)
+        plan = original.optimize(orig_prog_id, stop_condition=lambda _: True)
     elif action == "compare":
         plan = original.compare(["one", "two"])
     elif action == "diagnose":
@@ -184,7 +201,7 @@ def test_plans_keep_the_task_storage_even_when_revision_and_keys_match(
     put.assert_not_called()
     assert not second.commit_attempts
     assert original.refresh().revision > original.revision
-    assert engine.tasks.get("twin").revision == other.revision
+    assert engine.tasks.get(other.task_id).revision == other.revision
     assert engine.storage is second
 
 
@@ -196,7 +213,7 @@ def test_old_task_keeps_its_catalog_and_storage_for_program_creation() -> None:
     engine.storage = second
     other = _create_twin(engine, replace(PROFILE, model="other-model"), compare=False)
     engine.models.register(replace(alternate, temperature=0.9))
-    new_program = original.refresh().programs.create("spec-seed", "alt")
+    new_program = original.refresh().programs.create(original.definition.seed_spec_id, "alt")
     assert new_program.model_profile_digest == alternate.model_fingerprint
     assert original.refresh().models.get("alt") == alternate
     assert other.refresh().revision == other.revision
@@ -214,10 +231,11 @@ def test_old_task_validation_and_recovery_never_consult_another_storage() -> Non
             original.mark_interrupted("inactive", lease_revoked=True, authorized_by="test")
 
 
-def test_storage_change_during_catalog_lookup_cannot_redirect_task_creation() -> None:
+def test_storage_change_during_catalog_lookup_cannot_redirect_program_creation() -> None:
     first, second = MemoryTaskStorage(), MemoryTaskStorage()
     engine = SprintEngine(storage=first)
     engine.models.register(PROFILE)
+    task = engine.tasks.create(_build_task())
     read = first.read_object
 
     def switch_after_lookup(task_id: str, key: str) -> bytes:
@@ -226,42 +244,31 @@ def test_storage_change_during_catalog_lookup_cannot_redirect_task_creation() ->
         return value
 
     with patch.object(first, "read_object", side_effect=switch_after_lookup):
-        task = engine.tasks.create("create", _build_task(), model_profile=PROFILE.profile_id)
+        prog = task.programs.create(task.definition.seed_spec_id, PROFILE.profile_id)
     assert engine.storage is second
-    assert second.read_root("create") is None
-    assert SprintEngine(storage=first).tasks.get("create").revision == task.revision
+    assert second.read_root(task.task_id) is None
+    assert SprintEngine(storage=first).tasks.get(task.task_id).programs.get(prog.program_id) == prog
 
 
-@pytest.mark.parametrize("action", ["task", "program"])
 @pytest.mark.parametrize("conflict", [True, False])
-def test_creation_checks_catalog_binding_before_first_put(action: str, conflict: bool) -> None:
+def test_creation_checks_catalog_binding_before_first_put(conflict: bool) -> None:
     storage = _FaultyStorage(MemoryTaskStorage())
     engine = SprintEngine(storage=storage)
-    if action == "program":
-        original = _create_twin(engine, PROFILE, compare=False)
+    original = engine.tasks.create(_build_task())
     engine.models.register(replace(PROFILE, temperature=0.9) if conflict else PROFILE)
     storage.commit_attempts.clear()
     put = Mock()
     storage.on_put_object = put
 
-    def create() -> None:
-        if action == "task":
-            _create_twin(engine, PROFILE, compare=False)
-        else:
-            original.programs.create("spec-seed", PROFILE.profile_id, program_id="new")
-
     if conflict:
         with pytest.raises(CommitConflictError):
-            create()
+            original.programs.create(original.definition.seed_spec_id, PROFILE)
         put.assert_not_called()
         assert not storage.commit_attempts
-        if action == "task":
-            assert storage.read_root("twin") is None
-        else:
-            assert original.refresh().revision == original.revision
+        assert original.refresh().revision == original.revision
     else:
-        create()
-        assert engine.tasks.get("twin").models.get(PROFILE.profile_id) == PROFILE
+        original.programs.create(original.definition.seed_spec_id, PROFILE)
+        assert engine.tasks.get(original.task_id).models.get(PROFILE.profile_id) == PROFILE
         assert len(storage.commit_attempts) == 1
 
 
@@ -272,9 +279,9 @@ def test_creation_rejects_predictor_override_before_first_put() -> None:
     classification = _build_task()
     classification.program.update_config(temperature=0.7)
     with pytest.raises(ValueError, match="Predictor config"):
-        SprintEngine(storage=storage).tasks.create("bad", classification, model_profile=PROFILE)
+        SprintEngine(storage=storage).tasks.create(classification)
     put.assert_not_called()
-    assert not storage.commit_attempts and storage.read_root("bad") is None
+    assert not storage.commit_attempts
 
 
 @pytest.mark.parametrize("action", ["evaluate", "optimize"])
@@ -283,19 +290,22 @@ def test_legacy_managed_predictor_cannot_override_profile(action: str) -> None:
     gateway, transport = _make_gateway([], [])
     engine = SprintEngine(storage=storage, gateway=gateway)
     classification = _build_task()
-    task = engine.tasks.create("override", classification, model_profile=PROFILE)
+    task = engine.tasks.create(classification)
+    spec_id = task.definition.seed_spec_id
+    prog = task.programs.create(spec_id, PROFILE)
+    task = task.refresh()
     # Reconstruct a legacy binding with a real, internally consistent spec and digest.
     classification.program.update_config(temperature=0.7)
     repo = Repository(storage, task.task_id)
-    spec = export_spec(classification.program, spec_id="spec-seed", candidate_id="0")
-    repo.root["specs"]["spec-seed"] = repo.put(spec)
-    repo.root["programs"]["prog-seed"] = repo.put(bind_program("prog-seed", spec, PROFILE))
+    spec = export_spec(classification.program, spec_id=spec_id, candidate_id="0")
+    repo.root["specs"][spec_id] = repo.put(spec)
+    repo.root["programs"][prog.program_id] = repo.put(bind_program(prog.program_id, spec, PROFILE))
     repo.commit(task.revision, commit_id="legacy")
     case = _Case(task, storage, transport)
     if action == "evaluate":
-        case.assert_invalid(lambda t: t.evaluate("prog-seed", split="validation"))
+        case.assert_invalid(lambda t: t.evaluate(prog.program_id, split="validation"))
     else:
-        case.assert_invalid(lambda t: t.optimize())
+        case.assert_invalid(lambda t: t.optimize(prog.program_id))
 
 
 @pytest.mark.parametrize("action", ["evaluate", "run"])
@@ -320,15 +330,15 @@ def test_dynamic_route_resolves_once_per_endpoint_before_reserve_and_never_on_re
     engine = SprintEngine(
         storage=storage, gateway=GatewayConfig(endpoint_resolver=resolve, transport=transport)
     )
-    task = engine.tasks.create(
-        "route", _build_task(max_metric_calls=6), model_profile=replace(PROFILE, seed=1)
-    )
+    task = engine.tasks.create(_build_task(max_metric_calls=6))
+    prog = task.programs.create(task.definition.seed_spec_id, replace(PROFILE, seed=1))
+    task = task.refresh()
     storage.commit_attempts.clear()
     if action == "evaluate":
-        plan = task.evaluate("prog-seed", split="validation")
+        plan = task.evaluate(prog.program_id, split="validation")
         endpoints = ["task-ep"]
     else:
-        plan = task.optimize(mode="run", reflection_profile=REFLECTION)
+        plan = task.optimize(prog.program_id, mode="run", reflection_profile=REFLECTION)
         endpoints = ["task-ep", "refl-ep"]
     assert plan.ok, plan.errors
     assert sorted(calls) == sorted(endpoints)
@@ -364,8 +374,11 @@ def test_route_drift_is_rejected_before_reserve_even_when_both_routes_are_capabl
         storage=storage, gateway=GatewayConfig(endpoint_resolver=resolver, transport=transport)
     )
     task = _create_twin(engine, PROFILE, compare=False)
+    prog_id = _seed_prog(task)
     plan = (
-        task.evaluate("prog-seed", split="validation") if action == "evaluate" else task.optimize()
+        task.evaluate(prog_id, split="validation")
+        if action == "evaluate"
+        else task.optimize(prog_id)
     )
     assert plan.ok, plan.errors
     assert resolver.call_count == 1  # Both optimizer roles use the same endpoint.
@@ -400,8 +413,9 @@ def test_add_samples_validates_the_proposed_snapshot(case: _Case, example: dspy.
 
 
 def test_compare_rejects_different_splits_during_preparation(case: _Case) -> None:
-    validation = case.task.evaluate("prog-seed", split="validation").execute()
-    train = case.task.refresh().evaluate("prog-seed", split="train").execute()
+    prog_id = _seed_prog(case.task)
+    validation = case.task.evaluate(prog_id, split="validation").execute()
+    train = case.task.refresh().evaluate(prog_id, split="train").execute()
     case.assert_invalid(lambda t: t.compare([validation.run_id, train.run_id]))
 
 
@@ -418,8 +432,9 @@ def test_offline_commit_identity_checked_before_staging(
     case: _Case, action: str, commit_id: str
 ) -> None:
     if action == "compare":
+        prog_id = _seed_prog(case.task)
         refs = [
-            case.task.refresh().evaluate("prog-seed", split="validation").execute().run_id
+            case.task.refresh().evaluate(prog_id, split="validation").execute().run_id
             for _ in range(2)
         ]
         case.assert_invalid(lambda t: t.compare(refs, commit_id=commit_id))
@@ -502,9 +517,11 @@ def _budget_case(reuse: bool) -> tuple[Task, _ScriptedTransport]:
     classification.dataset.test.extend(
         [_plain_row("test-2", "TEST_ONLY two", "B"), _plain_row("test-3", "TEST_ONLY three", "C")]
     )
-    task = engine.tasks.create("budget", classification, model_profile=PROFILE)
+    task = engine.tasks.create(classification)
+    prog = task.programs.create(task.definition.seed_spec_id, PROFILE)
+    task = task.refresh()
     if reuse:
-        task.evaluate("prog-seed", split="validation").execute()
+        task.evaluate(prog.program_id, split="validation").execute()
         assert len(transport.task_requests) == 2
         transport.task_requests.clear()
         task = task.refresh()
@@ -513,10 +530,12 @@ def _budget_case(reuse: bool) -> tuple[Task, _ScriptedTransport]:
 
 def test_optimize_freezes_nested_policy_for_diagnosis_and_redelivery() -> None:
     task, transport = _budget_case(False)
+    prog_id = _seed_prog(task)
     support = {("completeness", "C"): 4}
 
     def prepare(thresholds: dict[tuple[str, str], int]):
         return task.optimize(
+            prog_id,
             sample_plan=SampleSetPlan("train", DiagnosticPolicy("p", min_support=thresholds)),
             stop_condition=lambda _: True,
         )
@@ -536,7 +555,7 @@ def test_optimize_freezes_nested_policy_for_diagnosis_and_redelivery() -> None:
 @pytest.mark.parametrize("mode", ["search", "run"])
 def test_budget_separates_seed_exploration_and_all_post_tests(reuse: bool, mode: str) -> None:
     task, transport = _budget_case(reuse)
-    plan = task.optimize(mode=mode, reflection_profile=REFLECTION)
+    plan = task.optimize(_seed_prog(task), mode=mode, reflection_profile=REFLECTION)
     assert plan.ok, plan.errors
     assert plan.baseline_reuse.reused is reuse
     seed = 0 if reuse else 2
@@ -560,7 +579,9 @@ def test_run_charges_seed_once_and_tests_all_three_candidates(reuse: bool) -> No
         snapshots.append(snapshot)
         return snapshot.candidate_count >= 3
 
-    plan = task.optimize(mode="run", reflection_profile=REFLECTION, stop_condition=stop_at_three)
+    plan = task.optimize(
+        _seed_prog(task), mode="run", reflection_profile=REFLECTION, stop_condition=stop_at_three
+    )
     assert plan.ok, plan.errors
     result = plan.execute()
     seed = 0 if reuse else 2
@@ -578,3 +599,22 @@ def test_run_charges_seed_once_and_tests_all_three_candidates(reuse: bool) -> No
     )
     assert all("TEST_ONLY" not in json.dumps(r) for r in transport.reflection_requests)
     assert result.runtime_statistics.task_requests <= plan.budget.estimated_max_task_calls
+
+
+def test_direct_optimize_workflow_rejects_blank_program_id_before_reservation() -> None:
+    from sprint.engine.workflows.optimization import optimize as _wf_optimize
+
+    storage = _FaultyStorage(MemoryTaskStorage())
+    gateway, transport = _make_gateway([], [])
+    engine = SprintEngine(storage=storage, gateway=gateway)
+    task = engine.tasks.create(_build_task())
+    storage.commit_attempts.clear()
+    put = Mock()
+    storage.on_put_object = put
+
+    with pytest.raises(ValueError, match="program_id"):
+        _wf_optimize(engine, task.task_id, program_id="   ")
+    put.assert_not_called()
+    assert storage.commit_attempts == []
+    assert task.refresh().revision == task.revision
+    assert not transport.task_requests and not transport.reflection_requests

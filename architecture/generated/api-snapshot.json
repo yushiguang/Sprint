@@ -4679,8 +4679,8 @@
               "name": "self"
             },
             {
-              "annotation": "str | None",
-              "default": "None",
+              "annotation": "str",
+              "default": null,
               "kind": "positional or keyword",
               "name": "program_id"
             },
@@ -4722,7 +4722,7 @@
             }
           ],
           "returns": "Any",
-          "signature": "(self, program_id: str | None = None, mode: str = 'search', optimizer: GEPAConfig | None = None, reflection_profile: str | ModelProfile | None = None, baseline_evaluation: str | None = 'auto', sample_plan: Any = None, stop_condition: Any = None) -> Any",
+          "signature": "(self, program_id: str, mode: str = 'search', optimizer: GEPAConfig | None = None, reflection_profile: str | ModelProfile | None = None, baseline_evaluation: str | None = 'auto', sample_plan: Any = None, stop_condition: Any = None) -> Any",
           "summary": "Build a read-only ``OptimizationPlan`` pinned to this task's revision."
         },
         "refresh": {
@@ -18655,8 +18655,8 @@
                   "name": "self"
                 },
                 {
-                  "annotation": "str | None",
-                  "default": "None",
+                  "annotation": "str",
+                  "default": null,
                   "kind": "positional or keyword",
                   "name": "program_id"
                 },
@@ -18698,7 +18698,7 @@
                 }
               ],
               "returns": "Any",
-              "signature": "(self, program_id: str | None = None, mode: str = 'search', optimizer: GEPAConfig | None = None, reflection_profile: str | ModelProfile | None = None, baseline_evaluation: str | None = 'auto', sample_plan: Any = None, stop_condition: Any = None) -> Any",
+              "signature": "(self, program_id: str, mode: str = 'search', optimizer: GEPAConfig | None = None, reflection_profile: str | ModelProfile | None = None, baseline_evaluation: str | None = 'auto', sample_plan: Any = None, stop_condition: Any = None) -> Any",
               "summary": "Build a read-only ``OptimizationPlan`` pinned to this task's revision."
             },
             "refresh": {
@@ -19201,16 +19201,10 @@
                   "name": "spec_id"
                 },
                 {
-                  "annotation": "str",
+                  "annotation": "str | ModelProfile",
                   "default": null,
                   "kind": "positional or keyword",
                   "name": "model_profile_id"
-                },
-                {
-                  "annotation": "str | None",
-                  "default": "None",
-                  "kind": "keyword-only",
-                  "name": "program_id"
                 },
                 {
                   "annotation": "int | None",
@@ -19226,7 +19220,7 @@
                 }
               ],
               "returns": "Program",
-              "signature": "(self, spec_id: str, model_profile_id: str, program_id: str | None = None, expected_revision: int | None = None, commit_id: str | None = None) -> Program",
+              "signature": "(self, spec_id: str, model_profile_id: str | ModelProfile, expected_revision: int | None = None, commit_id: str | None = None) -> Program",
               "summary": "Bind a persisted ``ClassificationSpec`` and ``ModelProfile`` into a new ``Program``."
             },
             "get": {

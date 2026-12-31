@@ -55,8 +55,9 @@ invariants:
       Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = "sprint.engine"、
       SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = "obj:v2:"、TYPE_TAG = "__sprint_type__"）
       并显式拒绝历史 v1 载荷。编解码器与 Harness 共用显式准入表，ADR-0003 批准排除五个
-      误收的运行时类型，ADR-0004 批准移除 ReplayPlan。其余白名单内建/数据类/枚举的
-      Schema v2 线协议类型标识必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change
+      误收的运行时类型，ADR-0004 批准移除 ReplayPlan，ADR-0005 批准将 TaskDefinition
+      字段 seed_program_id 替换为 seed_spec_id。其余白名单内建/数据类/枚举的
+      Schema v2 线协议类型标识与字段必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change
       不得删除或重命名。
     rationale: >-
       Schema v2 类型标识直接参与记录摘要、对象信封和幂等性校验；静默重命名或删除会
