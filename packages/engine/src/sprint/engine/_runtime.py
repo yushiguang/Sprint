@@ -13,10 +13,10 @@ from weakref import WeakValueDictionary
 
 import dspy
 from dspy.clients.base_lm import BaseLM
-from dspy.lm15 import LM15Error, Request, Response, Usage
+from dspy.lm15 import LM15Error, Request, Response
 from dspy.utils.exceptions import LMError
 
-from ._contracts import ModelProfile, RuntimeConfig
+from ._contracts import InferenceSpec, RuntimeConfig
 from .events import (
     EVENT_SCHEMA_VERSION,
     CandidateValidated,
@@ -39,13 +39,14 @@ from .gateway import (
     AttemptLedger,
     AttemptRecord,
     ExecutionPhase,
-    GatewayConfig,
-    ModelCallExchange,
+    ModelCapabilities,
     ModelGateway,
     ModelRequestCancelled,
     ModelRole,
+    _from_dspy_usage,
+    _HostGatewayEngine,
     _model_call_scope,
-    _ProfileGatewayEngine,
+    create_template_lm,
     is_bindable_engine,
 )
 from .results import RuntimeStatistics, SearchResult
@@ -394,7 +395,7 @@ class _DirectEngineWrapper:
             if isinstance(exc, ModelRequestCancelled):
                 raise
             raw_usage = getattr(exc, "usage", None)
-            usage = raw_usage if isinstance(raw_usage, Usage) else Usage()
+            usage = _from_dspy_usage(raw_usage)
             self._scope.record_attempt(
                 AttemptRecord(
                     run_id=self._context.run_id,
@@ -416,7 +417,7 @@ class _DirectEngineWrapper:
 
         elapsed = max(0.0, time.monotonic() - started)
         raw_usage = getattr(response, "usage", None)
-        usage = raw_usage if isinstance(raw_usage, Usage) else Usage()
+        usage = _from_dspy_usage(raw_usage)
         raw_provider_id = getattr(response, "id", None)
         provider_id = (
             raw_provider_id
@@ -506,46 +507,61 @@ class ExecutionContext:
         task_lm: Any = None,
         reflection_lm: Any = None,
         task_adapter: Any = None,
-        gateway: GatewayConfig | ModelGateway | None = None,
-        task_profile: ModelProfile | None = None,
-        reflection_profile: ModelProfile | None = None,
-        trace_sink: Callable[[ModelCallExchange], None] | None = None,
+        gateway: ModelGateway | None = None,
+        task_model_id: str | None = None,
+        task_inference: InferenceSpec | None = None,
+        task_capabilities: ModelCapabilities | None = None,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
+        reflection_capabilities: ModelCapabilities | None = None,
         runtime: RuntimeConfig | None = None,
         control: ExecutionControl | None = None,
         event_handler: EventHandler | Callable[[OptimizationEvent], None] | None = None,
         mode: ExecutionMode | None = None,
     ) -> None:
-        if task_lm is not None and task_profile is not None:
-            raise ValueError("provide either task_lm or task_profile, not both")
-        if reflection_lm is not None and reflection_profile is not None:
-            raise ValueError("provide either reflection_lm or reflection_profile, not both")
-        if task_profile is not None and not isinstance(task_profile, ModelProfile):
+        if task_lm is not None and task_model_id is not None:
+            raise ValueError("provide either task_lm or task_model_id, not both")
+        if reflection_lm is not None and reflection_model_id is not None:
+            raise ValueError("provide either reflection_lm or reflection_model_id, not both")
+        if task_model_id is not None:
+            _require_nonblank("task_model_id", task_model_id)
+        if reflection_model_id is not None:
+            _require_nonblank("reflection_model_id", reflection_model_id)
+        if task_inference is not None and not isinstance(task_inference, InferenceSpec):
             raise TypeError(
-                f"task_profile must be a ModelProfile or None, got {type(task_profile).__name__}"
+                f"task_inference must be an InferenceSpec or None, "
+                f"got {type(task_inference).__name__}"
             )
-        if reflection_profile is not None and not isinstance(reflection_profile, ModelProfile):
+        if reflection_inference is not None and not isinstance(reflection_inference, InferenceSpec):
             raise TypeError(
-                "reflection_profile must be a ModelProfile or None, "
-                f"got {type(reflection_profile).__name__}"
+                f"reflection_inference must be an InferenceSpec or None, "
+                f"got {type(reflection_inference).__name__}"
             )
-        if trace_sink is not None and not callable(trace_sink):
-            raise TypeError("trace_sink must be callable or None")
+        if task_capabilities is not None and not isinstance(task_capabilities, ModelCapabilities):
+            raise TypeError(
+                f"task_capabilities must be a ModelCapabilities or None, "
+                f"got {type(task_capabilities).__name__}"
+            )
+        if reflection_capabilities is not None and not isinstance(
+            reflection_capabilities, ModelCapabilities
+        ):
+            raise TypeError(
+                f"reflection_capabilities must be a ModelCapabilities or None, "
+                f"got {type(reflection_capabilities).__name__}"
+            )
 
         resolved_gateway: ModelGateway | None
         if gateway is None:
             resolved_gateway = None
         elif isinstance(gateway, ModelGateway):
             resolved_gateway = gateway
-        elif isinstance(gateway, GatewayConfig):
-            resolved_gateway = ModelGateway(gateway)
         else:
             raise TypeError(
-                "gateway must be a ModelGateway, GatewayConfig, or None, "
-                f"got {type(gateway).__name__}"
+                f"gateway must implement ModelGateway or be None, got {type(gateway).__name__}"
             )
 
-        if (task_profile is not None or reflection_profile is not None) and resolved_gateway is None:
-            raise ValueError("gateway is required when task_profile or reflection_profile is provided")
+        if (task_model_id is not None or reflection_model_id is not None) and resolved_gateway is None:
+            raise ValueError("gateway is required when task_model_id or reflection_model_id is provided")
 
         resolved_runtime = RuntimeConfig() if runtime is None else runtime
         if not isinstance(resolved_runtime, RuntimeConfig):
@@ -568,7 +584,7 @@ class ExecutionContext:
         if mode is None:
             resolved_mode: ExecutionMode = (
                 "search"
-                if (reflection_lm is not None or reflection_profile is not None)
+                if (reflection_lm is not None or reflection_model_id is not None)
                 else "evaluate"
             )
         else:
@@ -590,9 +606,16 @@ class ExecutionContext:
         self._control: ExecutionControl = resolved_control
         self._event_handler = event_handler
         self._gateway: ModelGateway | None = resolved_gateway
-        self._task_profile: ModelProfile | None = task_profile
-        self._reflection_profile: ModelProfile | None = reflection_profile
-        self._trace_sink: Callable[[ModelCallExchange], None] | None = trace_sink
+        self._task_model_id: str | None = task_model_id
+        self._task_inference: InferenceSpec = (
+            InferenceSpec() if task_inference is None else task_inference
+        )
+        self._task_capabilities: ModelCapabilities | None = task_capabilities
+        self._reflection_model_id: str | None = reflection_model_id
+        self._reflection_inference: InferenceSpec = (
+            InferenceSpec() if reflection_inference is None else reflection_inference
+        )
+        self._reflection_capabilities: ModelCapabilities | None = reflection_capabilities
 
         # Raw LMs / templates stored lazily; binding occurs only on first access.
         self._raw_task_lm: Any = task_lm
@@ -692,29 +715,49 @@ class ExecutionContext:
         return self._gateway
 
     @property
-    def trace_sink(self) -> Callable[[ModelCallExchange], None] | None:
-        return self._trace_sink
+    def task_model_id(self) -> str | None:
+        return self._task_model_id
 
     @property
-    def task_profile(self) -> ModelProfile | None:
-        return self._task_profile
+    def task_inference(self) -> InferenceSpec:
+        return self._task_inference
 
     @property
-    def reflection_profile(self) -> ModelProfile | None:
-        return self._reflection_profile
+    def task_capabilities(self) -> ModelCapabilities | None:
+        return self._task_capabilities
 
-    def bind_profile(
+    @property
+    def reflection_model_id(self) -> str | None:
+        return self._reflection_model_id
+
+    @property
+    def reflection_inference(self) -> InferenceSpec:
+        return self._reflection_inference
+
+    @property
+    def reflection_capabilities(self) -> ModelCapabilities | None:
+        return self._reflection_capabilities
+
+    def bind_model(
         self,
-        profile: ModelProfile,
+        model_id: str,
+        inference: InferenceSpec | None = None,
         *,
+        capabilities: ModelCapabilities | None = None,
         phase: ExecutionPhase,
         role: ModelRole,
         candidate_id: str | None = None,
     ) -> BaseLM:
-        """Bind a declarative ``ModelProfile`` via this context's built-in ``ModelGateway``."""
+        """Bind ``(model_id, inference)`` via this context's host ``ModelGateway``."""
         if self._gateway is None:
             raise ValueError("ExecutionContext has no configured ModelGateway")
-        template = self._gateway.create_template_lm(profile)
+        template = create_template_lm(
+            self._gateway,
+            model_id,
+            InferenceSpec() if inference is None else inference,
+            capabilities=capabilities,
+            role=role,
+        )
         return self._instrument_lm(
             template,
             role=role,
@@ -725,20 +768,26 @@ class ExecutionContext:
     @property
     def task_lm(self) -> Any:
         with self._lock:
-            if self._raw_task_lm is None and self._task_profile is None:
+            if self._raw_task_lm is None and self._task_model_id is None:
                 return None
             if self._bound_task_lm is not None:
                 return self._bound_task_lm
 
         with self._lm_init_lock:
             with self._lock:
-                if self._raw_task_lm is None and self._task_profile is None:
+                if self._raw_task_lm is None and self._task_model_id is None:
                     return None
                 if self._bound_task_lm is not None:
                     return self._bound_task_lm
-                if self._raw_task_lm is None and self._task_profile is not None:
+                if self._raw_task_lm is None and self._task_model_id is not None:
                     assert self._gateway is not None
-                    self._raw_task_lm = self._gateway.create_template_lm(self._task_profile)
+                    self._raw_task_lm = create_template_lm(
+                        self._gateway,
+                        self._task_model_id,
+                        self._task_inference,
+                        capabilities=self._task_capabilities,
+                        role="task",
+                    )
                 raw = self._raw_task_lm
                 phase = self._default_phase_for_role("task")
                 candidate_id = self._active_candidate_id if phase == "EVALUATING" else None
@@ -759,7 +808,8 @@ class ExecutionContext:
         with self._lm_init_lock, self._lock:
             if value is not None and value is self._bound_task_lm:
                 return
-            self._task_profile = None
+            self._task_model_id = None
+            self._task_capabilities = None
             self._raw_task_lm = value
             self._bound_task_lm = (
                 value if (value is not None and id(value) in self._instrumented_ids) else None
@@ -768,21 +818,25 @@ class ExecutionContext:
     @property
     def reflection_lm(self) -> Any:
         with self._lock:
-            if self._raw_reflection_lm is None and self._reflection_profile is None:
+            if self._raw_reflection_lm is None and self._reflection_model_id is None:
                 return None
             if self._bound_reflection_lm is not None:
                 return self._bound_reflection_lm
 
         with self._lm_init_lock:
             with self._lock:
-                if self._raw_reflection_lm is None and self._reflection_profile is None:
+                if self._raw_reflection_lm is None and self._reflection_model_id is None:
                     return None
                 if self._bound_reflection_lm is not None:
                     return self._bound_reflection_lm
-                if self._raw_reflection_lm is None and self._reflection_profile is not None:
+                if self._raw_reflection_lm is None and self._reflection_model_id is not None:
                     assert self._gateway is not None
-                    self._raw_reflection_lm = self._gateway.create_template_lm(
-                        self._reflection_profile
+                    self._raw_reflection_lm = create_template_lm(
+                        self._gateway,
+                        self._reflection_model_id,
+                        self._reflection_inference,
+                        capabilities=self._reflection_capabilities,
+                        role="reflection",
                     )
                 raw = self._raw_reflection_lm
 
@@ -802,7 +856,8 @@ class ExecutionContext:
         with self._lm_init_lock, self._lock:
             if value is not None and value is self._bound_reflection_lm:
                 return
-            self._reflection_profile = None
+            self._reflection_model_id = None
+            self._reflection_capabilities = None
             self._raw_reflection_lm = value
             self._bound_reflection_lm = (
                 value if (value is not None and id(value) in self._instrumented_ids) else None
@@ -902,9 +957,7 @@ class ExecutionContext:
                 "on_attempt": scope.record_attempt,
                 "on_failure": scope.record_failure,
             }
-            profiled = isinstance(engine, _ProfileGatewayEngine)
-            if profiled:
-                bind_kwargs["on_exchange"] = self._trace_sink
+            profiled = isinstance(engine, _HostGatewayEngine)
             bound_backend = engine.bind(**bind_kwargs)
             if not callable(getattr(bound_backend, "complete", None)):
                 raise TypeError(
@@ -922,7 +975,7 @@ class ExecutionContext:
         else:
             raise TypeError(
                 "Legacy external string-engine dspy.LM injection is no longer supported; "
-                "configure GatewayConfig and ModelProfile on ModelGateway instead."
+                "inject a ModelGateway implementation and pass model_id/InferenceSpec instead."
             )
 
         with self._lock:
@@ -1112,9 +1165,15 @@ class ExecutionContext:
         scope._report_attempts = []
         try:
             template = self._raw_task_lm
-            if self._task_profile is not None:
+            if self._task_model_id is not None:
                 assert self._gateway is not None
-                template = self._gateway.create_template_lm(self._task_profile)
+                template = create_template_lm(
+                    self._gateway,
+                    self._task_model_id,
+                    self._task_inference,
+                    capabilities=self._task_capabilities,
+                    role="task",
+                )
             lm = self._instrument_lm(
                 template, role="task", phase="EVALUATING", candidate_id=candidate_id, scope=scope,
             )

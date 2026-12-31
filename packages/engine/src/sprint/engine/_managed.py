@@ -20,7 +20,7 @@ from ._contracts import (
     Dataset,
     EvaluationPolicy,
     GEPAConfig,
-    ModelProfile,
+    InferenceSpec,
     Program,
     RuntimeConfig,
 )
@@ -55,6 +55,7 @@ from .feedback import (
     ErrorCostFeedback,
     LabelPairRetriever,
 )
+from .gateway import ModelCapabilities, compute_model_fingerprint, validate_inference
 from .metrics import EvaluationComparison, EvaluationReport
 from .results import (
     OptimizationResult,
@@ -145,15 +146,15 @@ class _RunMetadata:
     split: str | None = None
     program_id: str | None = None
     spec_id: str | None = None
-    model_profile_id: str | None = None
-    model_profile_digest: str | None = None
+    model_id: str | None = None
+    model_fingerprint: str | None = None
     baseline_evaluation_ref: str | None = None
     records_digest: str | None = None
     seen_sample_ids: frozenset[str] = frozenset()
     spec_digest: str | None = None
     validation_records_digests: Mapping[str, str] = field(default_factory=dict)
-    reflection_profile_id: str | None = None
-    reflection_profile_digest: str | None = None
+    reflection_model_id: str | None = None
+    reflection_model_fingerprint: str | None = None
     baseline_records_digest: str | None = None
     baseline_source_kind: str | None = None
     baseline_score: float | None = None
@@ -181,8 +182,8 @@ class ComparisonSummary:
     baseline: tuple[str, str]
     report_refs: tuple[tuple[str, str], ...]
     comparisons: Mapping[tuple[str, str], EvaluationComparison]
-    model_profile_id: str | None = None
-    model_profile_digest: str | None = None
+    model_id: str | None = None
+    model_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -612,8 +613,12 @@ class ManagedTasks(ABC):
         control: Any = None,
         *,
         mode: str = "evaluate",
-        task_profile: ModelProfile | None = None,
-        reflection_profile: ModelProfile | None = None,
+        task_model_id: str | None = None,
+        task_inference: InferenceSpec | None = None,
+        task_capabilities: ModelCapabilities | None = None,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
+        reflection_capabilities: ModelCapabilities | None = None,
         runtime: RuntimeConfig | None = None,
     ) -> Any: ...
 
@@ -628,9 +633,46 @@ class ManagedTasks(ABC):
         if stop_condition is not None and not callable(stop_condition):
             raise TypeError("stop_condition must be callable or None")
 
-    def _for_run(self, *profiles: ModelProfile) -> ManagedTasks:
-        """Hook for engines that must freeze runtime gateway routes before reservation."""
-        return self
+    @staticmethod
+    def _describe_and_validate(
+        gateway: Any,
+        model_id: str,
+        inference: InferenceSpec,
+    ) -> tuple[ModelCapabilities, str]:
+        caps = gateway.describe(model_id)
+        if not isinstance(caps, ModelCapabilities):
+            raise TypeError(
+                f"gateway.describe({model_id!r}) must return ModelCapabilities, "
+                f"got {type(caps).__name__}"
+            )
+        errors = validate_inference(caps, inference)
+        if errors:
+            raise ValueError("; ".join(errors))
+        return caps, compute_model_fingerprint(model_id, caps, inference)
+
+    def _for_run(
+        self,
+        task_model_id: str,
+        task_inference: InferenceSpec,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
+    ) -> tuple[ModelCapabilities, str, ModelCapabilities | None, str | None]:
+        """Resolve and validate model capabilities before any reservation."""
+        gateway = getattr(self, "gateway", None)
+        if gateway is None:
+            raise ValueError("ModelGateway is required for online execution")
+        task_caps, task_fp = self._describe_and_validate(gateway, task_model_id, task_inference)
+        if reflection_model_id is None:
+            return task_caps, task_fp, None, None
+        effective_refl_inf = (
+            task_inference if reflection_inference is None else reflection_inference
+        )
+        if reflection_model_id == task_model_id and effective_refl_inf == task_inference:
+            return task_caps, task_fp, task_caps, task_fp
+        refl_caps, refl_fp = self._describe_and_validate(
+            gateway, reflection_model_id, effective_refl_inf
+        )
+        return task_caps, task_fp, refl_caps, refl_fp
 
     @abstractmethod
     def _execute(
@@ -725,8 +767,8 @@ class ManagedTasks(ABC):
         self,
         repo: Repository,
         program_id: str,
-    ) -> tuple[Program, ClassificationSpec, ModelProfile]:
-        """Load and digest-verify ``(Program, ClassificationSpec, ModelProfile)``."""
+    ) -> tuple[Program, ClassificationSpec]:
+        """Load and digest-verify ``(Program, ClassificationSpec)``."""
         _require_nonblank("program_id", program_id)
         return validation.load_program_bundle(repo, program_id)
 
@@ -772,7 +814,7 @@ class ManagedTasks(ABC):
         for cand in search_res.candidates:
             program = cand.program
             if program is None and cand.program_id is not None:
-                _, spec, _ = self._load_program_bundle(repo, cand.program_id)
+                _, spec = self._load_program_bundle(repo, cand.program_id)
                 program = self._restore_and_verify(spec, task_def)
             live_cands.append(dataclasses.replace(cand, program=program))
         if search_res.validation_dataset_version is not None:

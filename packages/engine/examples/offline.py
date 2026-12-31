@@ -6,10 +6,8 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
 
 import dspy
-from dspy._vendor.lm15.transports import TransportResponse
 from sqlite_storage import SQLiteStorage
 
 from sprint.engine import (
@@ -17,79 +15,51 @@ from sprint.engine import (
     ClassificationTask,
     Dataset,
     DiagnosticPolicy,
-    EndpointConfig,
     EvaluationPolicy,
-    GatewayConfig,
     GEPAConfig,
-    ModelProfile,
+    InferenceSpec,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResponse,
     ObserverConfig,
     ReviewDecision,
     RuntimeConfig,
     SampleSetPlan,
     SprintEngine,
+    TokenUsage,
     validate_dataset,
 )
 
 
-class _ScriptedTransport:
-    """In-memory deterministic SyncTransport for offline demos (zero network I/O)."""
+class _StubModelGateway:
+    """In-memory deterministic ModelGateway for offline demos (zero network I/O)."""
 
-    def __init__(self, responder: Callable[[Any], dict[str, Any]]) -> None:
+    def __init__(self, responder: Callable[[ModelRequest], str]) -> None:
         self._responder = responder
 
-    def stream(self, request: Any) -> TransportResponse:
-        payload = self._responder(request)
-        body = json.dumps(payload).encode("utf-8")
-        return TransportResponse(
-            status=200,
-            reason="OK",
-            headers=[("content-type", "application/json"), ("x-request-id", "offline-req")],
-            http_version="HTTP/1.1",
-            chunks=iter((body,)),
-            release=lambda _done: None,
+    def describe(self, model_id: str) -> ModelCapabilities:
+        return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="demo")
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        return ModelResponse(
+            text=self._responder(request),
+            usage=TokenUsage(input_tokens=10, output_tokens=5),
+            provider_request_id="offline-req",
+            response_model=request.model_id,
+            http_status=200,
         )
 
 
-def _chat_response(content: dict[str, Any], model: str = "demo-model") -> dict[str, Any]:
-    return {
-        "id": "chatcmpl-offline",
-        "object": "chat.completion",
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": json.dumps(content, ensure_ascii=False)},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-    }
-
-
-def _build_gateway() -> GatewayConfig:
+def _build_gateway() -> _StubModelGateway:
     task_answers = iter([{"label": label} for label in "BB" + "AACA" + "AAC" + "ABC"])
     reflection_answers = iter([{"new_instruction": "先判断评论是否可以独立理解。"}])
 
-    def _respond(request: Any) -> dict[str, Any]:
-        if "/reflection/" in request.url:
-            return _chat_response(next(reflection_answers), model="reflection-model")
-        return _chat_response(next(task_answers), model="task-model")
+    def _respond(request: ModelRequest) -> str:
+        if request.role == "reflection":
+            return json.dumps(next(reflection_answers), ensure_ascii=False)
+        return json.dumps(next(task_answers), ensure_ascii=False)
 
-    return GatewayConfig(
-        endpoints={
-            "task-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://task-gateway.example/v1",
-                api_key="demo-key-not-persisted",
-            ),
-            "reflection-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://reflection-gateway.example/reflection/v1",
-                api_key="demo-key-not-persisted",
-            ),
-        },
-        transport=_ScriptedTransport(_respond),
-    )
+    return _StubModelGateway(_respond)
 
 
 def row(key: str, text: str, label: str) -> dspy.Example:
@@ -127,11 +97,6 @@ def main(path: Path) -> None:
     if not quality.ok:
         raise ValueError(quality.errors)
 
-    task_profile = ModelProfile(profile_id="task-v1", endpoint_id="task-ep", model="task-model")
-    reflection_profile = ModelProfile(
-        profile_id="refl-v1", endpoint_id="reflection-ep", model="reflection-model"
-    )
-
     with SQLiteStorage(path) as storage:
         engine = SprintEngine(
             storage=storage,
@@ -139,11 +104,13 @@ def main(path: Path) -> None:
             runtime=RuntimeConfig(capture_search_predictions=True),
             observer=ObserverConfig(),
         )
-        engine.models.register(task_profile)
-        engine.models.register(reflection_profile)
         task = engine.tasks.create(classification)
         task_id = task.task_id
-        seed_program = task.programs.create(task.definition.seed_spec_id, "task-v1")
+        seed_program = task.programs.create(
+            task.definition.seed_spec_id,
+            "task-model",
+            inference=InferenceSpec(),
+        )
         task = task.refresh()
 
         reports = []
@@ -164,7 +131,7 @@ def main(path: Path) -> None:
         opt_plan = task.optimize(
             seed_program.program_id,
             mode="run",
-            reflection_profile="refl-v1",
+            reflection_model_id="reflection-model",
             sample_plan=plan,
         )
         assert opt_plan.ok, opt_plan.errors

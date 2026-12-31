@@ -624,3 +624,94 @@ def test_contrast_feedback_retrieval_and_composite_end_to_end_in_search() -> Non
     assert "Annotation rationale: 依赖摘要补足书名。" in refl_prompt
     assert "Contrast (grp-ab):" in refl_prompt
     assert "不能借用摘要中的书名" in refl_prompt
+
+
+def test_reflection_request_excludes_inference_spec_and_model_id_inv_006() -> None:
+    """INV-006: reflection ModelRequest has response_format='text', response_schema=None, and zero InferenceSpec/model_id metadata."""
+    import json
+
+    from sprint.engine import (
+        InferenceSpec,
+        ModelCapabilities,
+        ModelRequest,
+        ModelResponse,
+        SprintEngine,
+        TokenUsage,
+    )
+    from sprint.engine.storage import MemoryTaskStorage
+
+    task_model_id = "secret-task-model-id-xyz"
+    refl_model_id = "secret-refl-model-id-abc"
+    task_inf = InferenceSpec(temperature=0.35, max_tokens=256, reasoning_effort="low")
+    refl_inf = InferenceSpec(temperature=0.15, max_tokens=128)
+
+    refl_requests: list[ModelRequest] = []
+    task_labels = iter(["B", "B", "A", "A"])
+
+    class _InspectingGateway:
+        def describe(self, model_id: str) -> ModelCapabilities:
+            return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="r1")
+
+        def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.role == "reflection":
+                refl_requests.append(request)
+                text = json.dumps({"new_instruction": "Only cite the review text."})
+            else:
+                text = json.dumps({"label": next(task_labels, "A")})
+            return ModelResponse(
+                text=text,
+                usage=TokenUsage(input_tokens=10, output_tokens=5),
+                provider_request_id="req-inv006",
+                response_model=request.model_id,
+                http_status=200,
+            )
+
+    target = ClassificationTarget("completeness", ("A", "B"))
+    task_def = ClassificationTask(
+        program=dspy.Predict("review -> label"),
+        targets=(target,),
+        dataset=Dataset(
+            train=[dspy.Example(sample_id="t1", review="good", label="A").with_inputs("review")],
+            validation=[dspy.Example(sample_id="v1", review="ok", label="A").with_inputs("review")],
+            version="v1",
+        ),
+        evaluation=EvaluationPolicy(),
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
+    )
+
+    engine = SprintEngine(storage=MemoryTaskStorage(), gateway=_InspectingGateway())
+    task = engine.tasks.create(task_def)
+    seed_program = task.programs.create(
+        task.definition.seed_spec_id, task_model_id, inference=task_inf
+    )
+    res = task.refresh().optimize(
+        seed_program.program_id,
+        mode="search",
+        reflection_model_id=refl_model_id,
+        reflection_inference=refl_inf,
+    ).execute()
+
+    assert len(res.candidates) == 2
+    assert len(refl_requests) == 1
+    req = refl_requests[0]
+    assert req.response_format == "text"
+    assert req.response_schema is None
+
+    prompt_text = json.dumps(
+        [{"role": m.role, "content": str(m.content)} for m in req.messages],
+        ensure_ascii=False,
+    )
+    for forbidden in (
+        task_model_id,
+        refl_model_id,
+        "temperature",
+        "0.35",
+        "max_tokens",
+        "256",
+        "reasoning_effort",
+        "InferenceSpec",
+        "frequency_penalty",
+        "presence_penalty",
+    ):
+        assert forbidden not in prompt_text, f"Reflection prompt leaked {forbidden!r}"
+

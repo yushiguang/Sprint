@@ -39,7 +39,6 @@ from ._bindings import (
     before_reservation,
     request_snapshot,
     runtime_args,
-    validate_profile_binding,
 )
 from ._preparation import (
     validate_program_options,
@@ -80,7 +79,7 @@ def evaluate_program(
     control: Any = None,
     pinned_runtime: RuntimeConfig | None = None,
 ) -> EvaluationReport:
-    """Restore a persisted Program (ClassificationSpec x ModelProfile), evaluate it, and commit."""
+    """Restore a persisted Program (ClassificationSpec x model_id x InferenceSpec), evaluate it, and commit."""
     storage = engine._require_storage()
     _require_nonblank("task_id", task_id)
     _require_nonblank("program_id", program_id)
@@ -102,8 +101,37 @@ def evaluate_program(
     locked_revision = start.revision
     task_def = engine._load_definition(start)
     effective_ds_ver = dataset_version or task_def.current_dataset_version
-    prog, spec, model_profile = engine._load_program_bundle(start, program_id)
+    prog, spec = engine._load_program_bundle(start, program_id)
     runtime = pinned_runtime or engine.runtime
+    if previous is not None:
+        context = engine._context(control=control, mode="evaluate", **runtime_args(pinned_runtime))
+        engine._check_or_fail(context)
+        with before_reservation(context):
+            run_id = previous.run.run_id
+            prev_meta = previous.finish.get(previous.finish.root["run_metadata"][run_id])
+            request_key = _compute_request_key(
+                {
+                    "op": "evaluate",
+                    "revision": locked_revision,
+                    "dataset_version": effective_ds_ver,
+                    "split": split,
+                    "program_id": program_id,
+                    "spec_id": spec.spec_id,
+                    "spec_digest": spec.spec_digest,
+                    "model_id": prog.model_id,
+                    "inference": prog.inference,
+                    "model_fingerprint": prev_meta.model_fingerprint,
+                    "family_id": resolved_family_id,
+                    "runtime": runtime,
+                }
+            )
+            return _redeliver(engine, previous, request_key, context)
+
+    gateway = getattr(engine, "gateway", None)
+    if gateway is None:
+        raise ValueError("ModelGateway is required for evaluate()")
+
+    task_caps, task_fingerprint, _, _ = engine._for_run(prog.model_id, prog.inference)
     request_key = _compute_request_key(
         {
             "op": "evaluate",
@@ -113,22 +141,13 @@ def evaluate_program(
             "program_id": program_id,
             "spec_id": spec.spec_id,
             "spec_digest": spec.spec_digest,
-            "model_profile_id": model_profile.profile_id,
-            "model_profile_digest": model_profile.model_fingerprint,
+            "model_id": prog.model_id,
+            "inference": prog.inference,
+            "model_fingerprint": task_fingerprint,
             "family_id": resolved_family_id,
             "runtime": runtime,
         }
     )
-    if previous is not None:
-        context = engine._context(control=control, mode="evaluate", **runtime_args(pinned_runtime))
-        engine._check_or_fail(context)
-        with before_reservation(context):
-            return _redeliver(engine, previous, request_key, context)
-
-    engine = engine._for_run(model_profile)
-    gateway = getattr(engine, "gateway", None)
-    if gateway is None:
-        raise ValueError("ModelGateway is required for evaluate()")
 
     ds_ref = repo.root["datasets"].get(effective_ds_ver)
     if ds_ref is None:
@@ -136,21 +155,18 @@ def evaluate_program(
     dataset: Dataset = repo.get(ds_ref)
     eval_ds = dataset.partition(split)
 
-    validate_profile_binding(repo, model_profile)
-    gw_errors = gateway.validate_profile(model_profile)
-    if gw_errors:
-        raise ValueError("; ".join(gw_errors))
-
     context = engine._context(
         control=control,
         mode="evaluate",
-        task_profile=model_profile,
+        task_model_id=prog.model_id,
+        task_inference=prog.inference,
+        task_capabilities=task_caps,
         **runtime_args(pinned_runtime),
     )
     engine._check_or_fail(context)
     with before_reservation(context):
         run_id = _require_nonblank("context.run_id", context.run_id)
-        context.profile_id = model_profile.profile_id
+        context.profile_id = prog.model_id
         if split == "test":
             engine._check_holdout(repo, task_def, dataset, spec.search_run_id)
         program = engine._restore_and_verify(spec, task_def)
@@ -200,8 +216,8 @@ def evaluate_program(
                 program_id=program_id,
                 spec_id=prog.spec_id,
                 spec_digest=prog.spec_digest,
-                model_profile_id=model_profile.profile_id,
-                model_profile_digest=model_profile.model_fingerprint,
+                model_id=prog.model_id,
+                model_fingerprint=task_fingerprint,
                 seen_sample_ids=seen_ids,
             )
         )
@@ -233,8 +249,8 @@ def evaluate_program(
                 program_id=program_id,
                 spec_id=prog.spec_id,
                 spec_digest=prog.spec_digest,
-                model_profile_id=model_profile.profile_id,
-                model_profile_digest=model_profile.model_fingerprint,
+                model_id=prog.model_id,
+                model_fingerprint=task_fingerprint,
                 records_digest=report.records_digest,
                 seen_sample_ids=seen_ids,
             )
@@ -334,8 +350,8 @@ def prepare_comparison(
         raise ValueError("Baseline report is missing dataset_version")
     ds_ver = base_report.dataset_version
     split = base_report.split
-    base_profile_id = base_meta.model_profile_id if base_meta is not None else None
-    base_profile_digest = base_meta.model_profile_digest if base_meta is not None else None
+    base_model_id = base_meta.model_id if base_meta is not None else None
+    base_model_fingerprint = base_meta.model_fingerprint if base_meta is not None else None
 
     ds_ref = repo.root["datasets"].get(ds_ver)
     if ds_ref is None:
@@ -353,15 +369,15 @@ def prepare_comparison(
             raise ValueError(f"Duplicate report reference in compare_results: {cand_key!r}")
         seen_cand_keys.add(cand_key)
 
-        cand_profile_digest = cand_meta.model_profile_digest if cand_meta is not None else None
+        cand_model_fingerprint = cand_meta.model_fingerprint if cand_meta is not None else None
         if (
-            base_profile_digest is not None
-            and cand_profile_digest is not None
-            and cand_profile_digest != base_profile_digest
+            base_model_fingerprint is not None
+            and cand_model_fingerprint is not None
+            and cand_model_fingerprint != base_model_fingerprint
         ):
             raise ValueError(
-                f"Incompatible model_profile_digest between baseline ({base_profile_digest!r}) "
-                f"and candidate {cand_key!r} ({cand_profile_digest!r})"
+                f"Incompatible model_fingerprint between baseline ({base_model_fingerprint!r}) "
+                f"and candidate {cand_key!r} ({cand_model_fingerprint!r})"
             )
 
         comp = compare_reports(
@@ -385,8 +401,8 @@ def prepare_comparison(
         baseline=base_key,
         report_refs=tuple(ordered_refs),
         comparisons=comparisons,
-        model_profile_id=base_profile_id,
-        model_profile_digest=base_profile_digest,
+        model_id=base_model_id,
+        model_fingerprint=base_model_fingerprint,
     )
 
 

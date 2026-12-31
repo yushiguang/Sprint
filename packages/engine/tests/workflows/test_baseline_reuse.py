@@ -11,105 +11,98 @@ from typing import Any
 
 import dspy
 import pytest
-from dspy._vendor.lm15.transports import TransportResponse
 
 from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
     DiagnosticPolicy,
-    EndpointConfig,
     EvaluationPolicy,
     ExecutionControl,
     ExecutionFailed,
-    GatewayConfig,
     GEPAConfig,
-    ModelProfile,
+    InferenceSpec,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResponse,
     RuntimeConfig,
     SampleSetPlan,
     SprintEngine,
+    TokenUsage,
 )
 from sprint.engine._contracts import Program
 from sprint.engine._persistence import Repository
+from sprint.engine.gateway import compute_model_fingerprint
 from sprint.engine.metrics import F1, Precision, Recall, records_digest
 from sprint.engine.results import EvaluationResult, OptimizationResult
 from sprint.engine.storage import CommitConflictError, MemoryTaskStorage, ObjectNotFoundError
 from sprint.engine.workflows.baseline_reuse import resolve_baseline_validation
 
 
-class _ScriptedTransport:
-    """Thread-safe deterministic in-memory SyncTransport with request inspection."""
+class _StubModelGateway:
+    """Thread-safe deterministic in-memory ModelGateway with request inspection."""
 
-    def __init__(self, responder: Callable[[Any], dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        responder: Callable[[ModelRequest], str],
+        *,
+        capabilities: dict[str, ModelCapabilities] | None = None,
+    ) -> None:
         self._responder = responder
         self._lock = Lock()
-        self.task_requests: list[dict[str, Any]] = []
-        self.reflection_requests: list[dict[str, Any]] = []
+        self.capabilities: dict[str, ModelCapabilities] = {
+            "task-model": ModelCapabilities(
+                model_id="task-model", supports_response_schema=True, revision="r1"
+            ),
+            "reflection-model": ModelCapabilities(
+                model_id="reflection-model", supports_response_schema=True, revision="r1"
+            ),
+        }
+        if capabilities:
+            self.capabilities.update(capabilities)
+        self.described: list[str] = []
+        self.task_requests: list[ModelRequest] = []
+        self.reflection_requests: list[ModelRequest] = []
 
-    def stream(self, request: Any) -> TransportResponse:
-        body_data = json.loads(request.body.decode("utf-8"))
+    def describe(self, model_id: str) -> ModelCapabilities:
         with self._lock:
-            if "/reflection/" in request.url:
-                self.reflection_requests.append(body_data)
+            self.described.append(model_id)
+            if model_id not in self.capabilities:
+                raise KeyError(f"Unknown model: {model_id}")
+            return self.capabilities[model_id]
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        with self._lock:
+            if request.role == "reflection":
+                self.reflection_requests.append(request)
             else:
-                self.task_requests.append(body_data)
-            payload = self._responder(request)
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        return TransportResponse(
-            status=200,
-            reason="OK",
-            headers=[("content-type", "application/json"), ("x-request-id", "req-br")],
-            http_version="HTTP/1.1",
-            chunks=iter((raw,)),
-            release=lambda _done: None,
+                self.task_requests.append(request)
+            text = self._responder(request)
+        return ModelResponse(
+            text=text,
+            usage=TokenUsage(input_tokens=12, output_tokens=4),
+            provider_request_id="req-br",
+            response_model=request.model_id,
+            http_status=200,
         )
-
-
-def _chat_ok(content: dict[str, Any], model: str = "task-model") -> dict[str, Any]:
-    return {
-        "id": "chatcmpl-br",
-        "object": "chat.completion",
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": json.dumps(content, ensure_ascii=False)},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
-    }
 
 
 def _make_gateway(
     task_labels: list[str],
     reflection_instructions: list[str],
-) -> tuple[GatewayConfig, _ScriptedTransport]:
+    *,
+    capabilities: dict[str, ModelCapabilities] | None = None,
+) -> tuple[_StubModelGateway, _StubModelGateway]:
     t_iter = iter(task_labels)
     r_iter = iter(reflection_instructions)
 
-    def _respond(req: Any) -> dict[str, Any]:
-        if "/reflection/" in req.url:
-            return _chat_ok({"new_instruction": next(r_iter)}, model="reflection-model")
-        return _chat_ok({"label": next(t_iter)}, model="task-model")
+    def _respond(req: ModelRequest) -> str:
+        if req.role == "reflection":
+            return json.dumps({"new_instruction": next(r_iter)}, ensure_ascii=False)
+        return json.dumps({"label": next(t_iter)}, ensure_ascii=False)
 
-    transport = _ScriptedTransport(_respond)
-    cfg = GatewayConfig(
-        endpoints={
-            "task-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://task-gateway.example/v1",
-                api_key="test-key-not-persisted",
-            ),
-            "refl-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://reflection-gateway.example/reflection/v1",
-                api_key="test-key-not-persisted",
-            ),
-        },
-        transport=transport,
-    )
-    return cfg, transport
+    gateway = _StubModelGateway(_respond, capabilities=capabilities)
+    return gateway, gateway
 
 
 def _row(sid: str, review: str, label: str) -> dspy.Example:
@@ -146,7 +139,7 @@ def _build_task(*, version: str = "v1", max_metric_calls: int = 3) -> Classifica
     )
 
 
-def _fixture() -> tuple[MemoryTaskStorage, Any, str, _ScriptedTransport]:
+def _fixture() -> tuple[MemoryTaskStorage, Any, str, _StubModelGateway]:
     storage = MemoryTaskStorage()
     # Two equally wrong seed rows (B, C); only A contributes to recall, never precision.
     gateway, transport = _make_gateway(["B", "C", "A", "C", "A", "B"] * 3, ["change"] * 3)
@@ -154,18 +147,17 @@ def _fixture() -> tuple[MemoryTaskStorage, Any, str, _ScriptedTransport]:
         storage=storage, gateway=gateway,
         runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
     )
-    engine.models.register(ModelProfile("reflection", "refl-ep", "reflection-model"))
     task = engine.tasks.create(_build_task(max_metric_calls=6))
     seed_program = task.programs.create(
         task.definition.seed_spec_id,
-        ModelProfile("task", "task-ep", "task-model"),
+        "task-model",
     )
     return storage, task.refresh(), seed_program.program_id, transport
 
 
 def _capture(task: Any, program_id: str, run_id: str = "s") -> Any:
     return task.optimize(
-        program_id, reflection_profile="reflection", baseline_evaluation=None
+        program_id, reflection_model_id="reflection-model", baseline_evaluation=None
     ).execute(control=ExecutionControl(run_id=run_id))
 
 
@@ -198,7 +190,7 @@ def test_collision_rejected_before_reservation(section: str) -> None:
 
 
 @pytest.mark.parametrize("field", [
-    "report_digest", "metadata_digest", "run_id", "model_profile_id", "prediction_source",
+    "report_digest", "metadata_digest", "run_id", "model_id", "prediction_source",
     "spec_id", "candidate_id", "status", "predicted", "call_ids", "rationale", "custom_metrics",
 ])
 def test_independent_proof_fails_closed_and_retains_auto_warnings(field: str) -> None:
@@ -210,7 +202,7 @@ def test_independent_proof_fails_closed_and_retains_auto_warnings(field: str) ->
     repo = Repository(storage, task.task_id)
     report = repo.get(repo.root["results"]["newer"])
     meta = repo.get(repo.root["run_metadata"]["newer"])
-    if field in {"model_profile_id", "spec_id", "metadata_digest"}:
+    if field in {"model_id", "spec_id", "metadata_digest"}:
         key = "records_digest" if field == "metadata_digest" else field
         meta = dataclasses.replace(meta, **{key: "foreign"})
     elif field in {"status", "predicted", "call_ids", "rationale"}:
@@ -262,7 +254,7 @@ def test_search_proof_shared_with_diagnosis(damage: str) -> None:
     elif damage in {"missing_digest", "model", "different_run"}:
         attrs = {
             "missing_digest": {"validation_records_digests": {}},
-            "model": {"model_profile_digest": "other"},
+            "model": {"model_fingerprint": "other"},
             "different_run": {"run_id": "other"},
         }[damage]
         repo.root["run_metadata"]["s"] = repo.put(dataclasses.replace(meta, **attrs))
@@ -312,7 +304,7 @@ def test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success(
     monkeypatch.setattr(SprintEngine, "_evaluate", fail_test)
     with pytest.raises(ExecutionFailed, match="post-test failed"):
         task.optimize(
-            program_id, mode="run", reflection_profile="reflection", stop_condition=lambda _: True,
+            program_id, mode="run", reflection_model_id="reflection-model", stop_condition=lambda _: True,
         ).execute(control=ExecutionControl("s"))
     repo = Repository(storage, task.task_id)
     failed = repo.get(repo.root["runs"]["s"])
@@ -342,7 +334,7 @@ def test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success(
 def test_successful_run_keeps_sealed_validation_separate_from_post_tests() -> None:
     storage, task, program_id, transport = _fixture()
     task.optimize(
-        program_id, mode="run", reflection_profile="reflection", stop_condition=lambda _: True,
+        program_id, mode="run", reflection_model_id="reflection-model", stop_condition=lambda _: True,
     ).execute(control=ExecutionControl("s"))
     assert storage.find_commit(task.task_id, "finish:s") is not None
     task = task.refresh()
@@ -353,7 +345,7 @@ def test_successful_run_keeps_sealed_validation_separate_from_post_tests() -> No
 
 
 @pytest.mark.parametrize("damage", [
-    "missing_reflection", "swapped_roles", "rebound_snapshot", "run", "result",
+    "missing_reflection", "swapped_roles", "run", "result",
 ])
 def test_search_requires_original_finish_and_both_sealed_roles(damage: str) -> None:
     storage, task, program_id, transport = _fixture()
@@ -364,12 +356,9 @@ def test_search_requires_original_finish_and_both_sealed_roles(damage: str) -> N
         same = damage == "swapped_roles"
         repo.root["run_metadata"]["s"] = repo.put(dataclasses.replace(
             meta,
-            reflection_profile_id=meta.model_profile_id if same else "missing",
-            reflection_profile_digest=meta.model_profile_digest if same else "absent",
+            reflection_model_id=meta.model_id if same else "missing",
+            reflection_model_fingerprint=meta.model_fingerprint if same else "absent",
         ))
-    elif damage == "rebound_snapshot":
-        profile = repo.get(repo.root["models"]["reflection"])
-        repo.root["models"]["reflection"] = repo.put(dataclasses.replace(profile, temperature=0.7))
     elif damage == "run":
         run = repo.get(repo.root["runs"]["s"])
         repo.root["runs"]["s"] = repo.put(dataclasses.replace(run, stop_reason="other"))
@@ -459,17 +448,11 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
         gateway=gw_cfg,
         runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
     )
-    profile_a = ModelProfile(profile_id="prof-a", endpoint_id="task-ep", model="task-model")
-    profile_b = ModelProfile(
-        profile_id="prof-b", endpoint_id="task-ep", model="task-model", temperature=0.7
-    )
-    refl_profile = ModelProfile(profile_id="refl-a", endpoint_id="refl-ep", model="reflection-model")
-    engine.models.register(profile_a)
-    engine.models.register(profile_b)
-    engine.models.register(refl_profile)
+    inf_a = InferenceSpec()
+    inf_b = InferenceSpec(temperature=0.7)
 
     task = engine.tasks.create(_build_task(max_metric_calls=4))
-    prog_a = task.programs.create(task.definition.seed_spec_id, "prof-a")
+    prog_a = task.programs.create(task.definition.seed_spec_id, "task-model", inference=inf_a)
     task = task.refresh()
 
     # Without prior validation evidence, auto reports no_matching_validation and requires > len(val).
@@ -477,7 +460,7 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
         prog_a.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=2, reflection_minibatch_size=1),
-        reflection_profile="refl-a",
+        reflection_model_id="reflection-model",
     )
     assert no_ev_plan.ok is False
     assert no_ev_plan.baseline_reuse.reused is False
@@ -490,18 +473,21 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
 
     task = task.refresh()
 
-    # Create a second Program with same spec but different ModelProfile (B).
-    prog_b = task.programs.create(task.definition.seed_spec_id, "prof-b")
-    assert prog_b.model_profile_digest != profile_a.model_fingerprint
+    # Create a second Program with same spec & model_id but different InferenceSpec (B).
+    prog_b = task.programs.create(task.definition.seed_spec_id, "task-model", inference=inf_b)
     task = task.refresh()
+    caps = gw_cfg.describe("task-model")
+    assert compute_model_fingerprint("task-model", caps, inf_b) != compute_model_fingerprint(
+        "task-model", caps, inf_a
+    )
 
-    # Auto mode under profile B (distinct program_id) does not reuse profile A's eval;
-    # explicit ref fails closed on program_id/model_profile_digest mismatch.
+    # Auto mode under inference B (distinct program_id) does not reuse inference A's eval;
+    # explicit ref fails closed on program_id/model_fingerprint mismatch.
     auto_b = task.optimize(
         program_id=prog_b.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
-        reflection_profile="refl-a",
+        reflection_model_id="reflection-model",
     )
     assert auto_b.baseline_reuse.reused is False
     assert auto_b.baseline_reuse.reason == "no_matching_validation"
@@ -510,31 +496,31 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
         program_id=prog_b.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
-        reflection_profile="refl-a",
+        reflection_model_id="reflection-model",
         baseline_evaluation=eval_report.run_id,
     )
     assert explicit_b.ok is False
-    with pytest.raises(ValueError, match="program_id|model_profile_digest"):
+    with pytest.raises(ValueError, match="program_id|model_fingerprint"):
         explicit_b.execute()
 
     # Test-split evaluation must NOT be reusable as baseline validation (INV-001).
     bad_ref_plan = task.optimize(
         program_id=prog_a.program_id,
         mode="search",
-        reflection_profile="refl-a",
+        reflection_model_id="reflection-model",
         baseline_evaluation="nonexistent-run",
     )
     assert bad_ref_plan.ok is False
     with pytest.raises(ValueError):
         bad_ref_plan.execute()
 
-    # 2. Auto-reuse independent evaluate(validation) for prog_a with profile A.
+    # 2. Auto-reuse independent evaluate(validation) for prog_a with inference A.
     before_calls = len(transport.task_requests)
     reuse_plan = task.optimize(
         program_id=prog_a.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, seed=0),
-        reflection_profile="refl-a",
+        reflection_model_id="reflection-model",
     )
     assert reuse_plan.ok is True
     assert reuse_plan.baseline_reuse.reused is True
@@ -548,7 +534,7 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
     # Zero seed validation task-LM calls executed (only 4 new search calls), and TEST_ONLY never sent.
     new_reqs = transport.task_requests[before_calls:]
     assert len(new_reqs) == 4
-    assert all("TEST_ONLY" not in json.dumps(req) for req in new_reqs)
+    assert all("TEST_ONLY" not in str(req.messages) for req in new_reqs)
     assert search_reused.runtime_statistics.task_requests == 4
     assert search_reused.statistics.metric_calls == 4
     assert search_reused.validation_records is not None
@@ -562,7 +548,7 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
         program_id=prog_a.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=6, reflection_minibatch_size=1, seed=0),
-        reflection_profile="refl-a",
+        reflection_model_id="reflection-model",
         baseline_evaluation=None,
     )
     assert disabled_plan.ok is True
@@ -584,7 +570,7 @@ def test_auto_explicit_and_disabled_baseline_reuse_scope_1() -> None:
         program_id=cand_1.program_id,
         mode="search",
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, seed=0),
-        reflection_profile="refl-a",
+        reflection_model_id="reflection-model",
     )
     assert cont_plan.ok is True
     assert cont_plan.baseline_reuse.reused is True
@@ -605,10 +591,11 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
         gateway=gw_cfg,
         runtime=RuntimeConfig(num_threads=1),
     )
-    profile = ModelProfile(profile_id="prof-p", endpoint_id="task-ep", model="task-model")
-    engine.models.register(profile)
+    inf = InferenceSpec()
+    caps = gw_cfg.describe("task-model")
+    fingerprint = compute_model_fingerprint("task-model", caps, inf)
     task = engine.tasks.create(_build_task(max_metric_calls=3))
-    prog = task.programs.create(task.definition.seed_spec_id, "prof-p")
+    prog = task.programs.create(task.definition.seed_spec_id, "task-model", inference=inf)
     task = task.refresh()
 
     eval_report = task.evaluate(prog.program_id, split="validation").execute()
@@ -625,7 +612,8 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
         targets=task_def.targets,
         evaluation_policy=task_def.evaluation,
         program_id=prog.program_id,
-        model_profile_digest=profile.model_fingerprint,
+        model_id="task-model",
+        model_fingerprint=fingerprint,
         baseline_evaluation=eval_report.run_id,
     )
     assert resolved.reused is True
@@ -633,7 +621,7 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
     assert resolved.records_digest == eval_report.records_digest
     assert len(transport.task_requests) == 2
 
-    # Different model_profile_digest for the same program_id skips under auto with explicit reason
+    # Different model_fingerprint for the same program_id skips under auto with explicit reason
     # and fails closed under explicit ref.
     digest_mismatch_auto = resolve_baseline_validation(
         repo,
@@ -641,19 +629,21 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
         targets=task_def.targets,
         evaluation_policy=task_def.evaluation,
         program_id=prog.program_id,
-        model_profile_digest="0" * 64,
+        model_id="task-model",
+        model_fingerprint="0" * 64,
         baseline_evaluation="auto",
     )
     assert digest_mismatch_auto.reused is False
-    assert digest_mismatch_auto.reason == "model_profile_digest_mismatch"
-    with pytest.raises(ValueError, match="model_profile_digest"):
+    assert digest_mismatch_auto.reason == "model_fingerprint_mismatch"
+    with pytest.raises(ValueError, match="model_fingerprint"):
         resolve_baseline_validation(
             repo,
             dataset=ds,
             targets=task_def.targets,
             evaluation_policy=task_def.evaluation,
             program_id=prog.program_id,
-            model_profile_digest="0" * 64,
+            model_id="task-model",
+            model_fingerprint="0" * 64,
             baseline_evaluation=eval_report.run_id,
         )
 
@@ -674,7 +664,8 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
             targets=task_def.targets,
             evaluation_policy=task_def.evaluation,
             program_id=prog.program_id,
-            model_profile_digest=profile.model_fingerprint,
+            model_id="task-model",
+            model_fingerprint=fingerprint,
             baseline_evaluation=eval_report.run_id,
         )
 
@@ -684,7 +675,8 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
         targets=task_def.targets,
         evaluation_policy=task_def.evaluation,
         program_id=prog.program_id,
-        model_profile_digest=profile.model_fingerprint,
+        model_id="task-model",
+        model_fingerprint=fingerprint,
         baseline_evaluation="auto",
     )
     assert auto_after_tamper.reused is False
@@ -694,7 +686,8 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
     # Confirm test-split evaluate run is never accepted as validation baseline (INV-001).
     bad_prog_ref = check_repo.root["programs"][prog.program_id]
     prog_obj: Program = check_repo.get(bad_prog_ref)
-    assert prog_obj.model_profile_digest == profile.model_fingerprint
+    assert prog_obj.model_id == "task-model"
+    assert prog_obj.inference == inf
     with pytest.raises(ObjectNotFoundError):
         resolve_baseline_validation(
             check_repo,
@@ -702,7 +695,81 @@ def test_reused_records_offline_scoring_and_objective_parity() -> None:
             targets=task_def.targets,
             evaluation_policy=task_def.evaluation,
             program_id=prog.program_id,
-            model_profile_digest=profile.model_fingerprint,
+            model_id="task-model",
+            model_fingerprint=fingerprint,
             baseline_evaluation="search:missing-run:0",
         )
     assert len(transport.task_requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("caps_a", "inf_a", "caps_b", "inf_b"),
+    [
+        (
+            ModelCapabilities("task-model", supports_response_schema=True, revision="r1"),
+            InferenceSpec(temperature=0.0),
+            ModelCapabilities("task-model", supports_response_schema=True, revision="r1"),
+            InferenceSpec(temperature=0.5),
+        ),
+        (
+            ModelCapabilities("task-model", supports_response_schema=True, revision="r1"),
+            InferenceSpec(),
+            ModelCapabilities("task-model", supports_response_schema=True, revision="r2"),
+            InferenceSpec(),
+        ),
+        (
+            ModelCapabilities("task-model", supports_response_schema=True, revision="r1"),
+            InferenceSpec(),
+            ModelCapabilities("task-model", supports_response_schema=False, revision="r1"),
+            InferenceSpec(),
+        ),
+    ],
+)
+def test_baseline_reuse_isolates_inference_revision_and_schema_capability(
+    caps_a: ModelCapabilities,
+    inf_a: InferenceSpec,
+    caps_b: ModelCapabilities,
+    inf_b: InferenceSpec,
+) -> None:
+    storage = MemoryTaskStorage()
+    gw, transport = _make_gateway(["A", "B", "A", "B"], [], capabilities={"task-model": caps_a})
+    engine = SprintEngine(storage=storage, gateway=gw, runtime=RuntimeConfig(num_threads=1))
+    task = engine.tasks.create(_build_task(max_metric_calls=4))
+    prog = task.programs.create(task.definition.seed_spec_id, "task-model", inference=inf_a)
+    task = task.refresh()
+    ev = task.evaluate(prog.program_id, split="validation").execute()
+    assert len(transport.task_requests) == 2
+
+    fp_a = compute_model_fingerprint("task-model", caps_a, inf_a)
+    fp_b = compute_model_fingerprint("task-model", caps_b, inf_b)
+    assert fp_a != fp_b
+
+    gw.capabilities["task-model"] = caps_b
+    task = task.refresh()
+    repo = Repository(storage, task.task_id)
+    ds: Dataset = repo.get(repo.root["datasets"]["v1"])
+    task_def = engine._load_definition(repo)
+
+    auto = resolve_baseline_validation(
+        repo,
+        dataset=ds,
+        targets=task_def.targets,
+        evaluation_policy=task_def.evaluation,
+        program_id=prog.program_id,
+        model_id="task-model",
+        model_fingerprint=fp_b,
+        baseline_evaluation="auto",
+    )
+    assert auto.reused is False
+    assert auto.reason == "model_fingerprint_mismatch"
+    with pytest.raises(ValueError, match="model_fingerprint"):
+        resolve_baseline_validation(
+            repo,
+            dataset=ds,
+            targets=task_def.targets,
+            evaluation_policy=task_def.evaluation,
+            program_id=prog.program_id,
+            model_id="task-model",
+            model_fingerprint=fp_b,
+            baseline_evaluation=ev.run_id,
+        )

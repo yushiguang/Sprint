@@ -21,12 +21,11 @@ from sprint.engine._contracts import (
     Dataset,
     EvaluationPolicy,
     GEPAConfig,
-    ModelProfile,
+    InferenceSpec,
     Program,
     RuntimeConfig,
 )
 from sprint.engine._integrations.callbacks import SearchSnapshot, SearchStatistics
-from sprint.engine._lm15_gateway import InterceptedExchange
 from sprint.engine._persistence import (
     OBJECT_REF_PREFIX,
     SCHEMA_VERSION,
@@ -43,10 +42,11 @@ from sprint.engine._persistence import (
 from sprint.engine._wire_types import WIRE_TYPES
 from sprint.engine.gateway import (
     AttemptRecord,
-    EndpointConfig,
-    GatewayConfig,
-    GatewayEngine,
-    ModelCallExchange,
+    ChatMessage,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResponse,
+    TokenUsage,
     summarize_attempts,
 )
 from sprint.engine.results import (
@@ -138,101 +138,56 @@ def test_schema_v2_wire_roundtrip_and_rejects_v1(value):
     )
 
 
-def test_model_profile_and_program_roundtrip_and_reject_secrets() -> None:
-    profile_a = ModelProfile(
-        profile_id="prof-a",
-        endpoint_id="openai-gateway",
-        model="gpt-4o-mini",
+def test_inference_spec_and_program_roundtrip_and_validation() -> None:
+    inf_a = InferenceSpec(
         temperature=0,
         top_p=0.9,
         max_tokens=512,
         reasoning_effort="low",
         seed=42,
-        adapter_strategy="json",
-        extra_options={"presence_penalty": 0.1, "stop": ["END"]},
+        presence_penalty=0.1,
+        stop=["END"],
     )
-    profile_b = ModelProfile(
-        profile_id="prof-b",
-        endpoint_id="openai-gateway",
-        model="gpt-4o-mini",
+    inf_b = InferenceSpec(
         temperature=0.0,
         top_p=0.9,
         max_tokens=512,
         reasoning_effort="low",
         seed=42,
-        adapter_strategy="json",
-        extra_options={"stop": ("END",), "presence_penalty": 0.1},
+        presence_penalty=0.1,
+        stop=("END",),
     )
-    profile_c = ModelProfile(
-        profile_id="prof-c",
-        endpoint_id="openai-gateway",
-        model="gpt-4o-mini",
-        temperature=0.7,
-    )
+    inf_c = InferenceSpec(temperature=0.7)
 
-    assert profile_a.model_fingerprint == profile_b.model_fingerprint
-    assert profile_a.model_fingerprint != profile_c.model_fingerprint
-    assert isinstance(profile_a.extra_options, MappingProxyType)
-    assert profile_a.extra_options["stop"] == ("END",)
-    assert _roundtrip(profile_a) == profile_a
+    assert inf_a._canonical_dict() == inf_b._canonical_dict()
+    assert inf_a._canonical_dict() != inf_c._canonical_dict()
+    assert inf_a.stop == ("END",)
+    assert _roundtrip(inf_a) == inf_a
 
     program = Program(
         program_id="prog-1",
         spec_id="spec-1",
-        model_profile_id=profile_a.profile_id,
         spec_digest="a" * 64,
-        model_profile_digest=profile_a.model_fingerprint,
+        model_id="gpt-4o-mini",
+        inference=inf_a,
     )
     assert _roundtrip(program) == program
 
-    # Reject secret/URL keys in extra_options (including nested dicts) and URLs in endpoint/model.
-    for bad_key in (
-        "api_key",
-        "base_url",
-        "headers",
-        "token",
-        "secret",
-        "password",
-        "authorization",
-        "cookie",
-        "x-api-key",
-    ):
-        with pytest.raises(ValueError):
-            ModelProfile(
-                profile_id="p-bad",
-                endpoint_id="ep",
-                model="m",
-                extra_options={bad_key: "value"},
-            )
+    # Crafted legacy ModelProfile wire envelope must fail closed (ADR-0006, INV-003).
+    crafted_model_profile = {
+        TYPE_TAG: "dataclass",
+        "module": "sprint.engine._contracts",
+        "name": "ModelProfile",
+        "fields": {"profile_id": "p", "endpoint_id": "ep", "model": "m"},
+    }
+    with pytest.raises(StorageCorruptionError, match="allowlist"):
+        Codec().decode(crafted_model_profile)
+
+    # Validation checks on InferenceSpec.
     with pytest.raises(ValueError):
-        ModelProfile(
-            profile_id="p-bad",
-            endpoint_id="ep",
-            model="m",
-            extra_options={"nested": {"Authorization": "Bearer sk-123"}},
-        )
+        InferenceSpec(temperature=2.5)
     with pytest.raises(ValueError):
-        ModelProfile(profile_id="p-bad", endpoint_id="https://proxy.example/v1", model="m")
-    with pytest.raises(ValueError):
-        ModelProfile(profile_id="p-bad", endpoint_id="ep", model="https://proxy.example/model")
-    with pytest.raises(ValueError):
-        ModelProfile(
-            profile_id="p-bad",
-            endpoint_id="ep",
-            model="m",
-            extra_options={"callback": "https://evil.example/hook"},
-        )
-    # Reject live LM / Module / arbitrary non-JSON objects.
-    for bad_model in (dspy.Predict("review -> label"), object()):
-        with pytest.raises(ValueError):
-            ModelProfile(profile_id="p-bad", endpoint_id="ep", model=bad_model)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        ModelProfile(
-            profile_id="p-bad",
-            endpoint_id="ep",
-            model="m",
-            extra_options={"mod": dspy.Predict("review -> label")},
-        )
+        InferenceSpec(stop=("",))
 
 
 @dataclass(frozen=True)
@@ -316,14 +271,14 @@ def test_policy_protocol_cannot_override_reserved_extension_id_or_base() -> None
         ("builtins", "str"),
         ("sprint.engine.scoring", "Scorer"),
         ("sprint.engine._contracts", "RuntimeConfig"),
-        ("sprint.engine.gateway", "EndpointConfig"),
+        ("sprint.engine.gateway", "ModelRequest"),
         ("classification_engine.scoring", "LegacyScorer"),
         ("dspy.lm15", "Usage"),
     ):
         shadow = type(name, (_LocalScorer,), {"__module__": module})
         with pytest.raises(TypeError):
             Codec(extra_types=(shadow,))
-    for base in (RuntimeConfig, GatewayEngine, Usage):
+    for base in (RuntimeConfig, Usage):
         mixed = type("Mixed", (_LocalScorer, base), {})
         with pytest.raises(TypeError):
             Codec(extra_types=(mixed,))
@@ -351,45 +306,40 @@ def _roundtrip(value: Any, *, extra_types: tuple[type, ...] = ()) -> Any:
 @pytest.mark.parametrize(
     "value",
     [
-        EndpointConfig("openai-chat", "https://example.invalid", api_key="private-marker"),
-        GatewayConfig(),
+        ModelCapabilities(model_id="m1", supports_response_schema=True, revision="r1"),
+        ModelRequest(
+            model_id="m1",
+            messages=(ChatMessage(role="user", content="private-marker"),),
+            inference=InferenceSpec(),
+            response_format="text",
+        ),
+        ModelResponse(text="private-marker"),
         ObserverConfig(),
-        ModelCallExchange(
-            run_id="run",
-            phase="EVALUATING",
-            role="task",
-            endpoint_id="ep",
-            model="m",
-            request_id="request",
-            attempt_id="attempt",
-            attempt_no=1,
-            method="POST",
-            url="https://example.invalid",
-            request_headers={},
-            request_body="private-marker",
-            response_status=200,
-            response_headers={},
-            response_body="private-marker",
-            usage=Usage(),
-            elapsed_seconds=0.1,
-            outcome="ok",
-        ),
-        InterceptedExchange(
-            "POST", "https://example.invalid", {}, "private-marker", 200, {}, "private-marker", None
-        ),
     ],
     ids=lambda value: type(value).__name__,
 )
 def test_runtime_only_types_rejected_by_codec(value: Any) -> None:
     codec = Codec()
     cls = type(value)
-    # Recreate an otherwise valid pre-correction payload without encoding the forbidden type.
-    raw = {
-        TYPE_TAG: "dataclass",
-        "module": cls.__module__,
-        "name": cls.__qualname__,
-        "fields": {f.name: codec.encode(getattr(value, f.name)) for f in fields(value) if f.init},
-    }
+
+    def _raw_fields(obj: Any) -> dict[str, Any]:
+        return {
+            TYPE_TAG: "dataclass",
+            "module": type(obj).__module__,
+            "name": type(obj).__qualname__,
+            "fields": {
+                f.name: (
+                    {"__sprint_type__": "tuple", "items": [_raw_fields(i) for i in getattr(obj, f.name)]}
+                    if f.name == "messages" and isinstance(getattr(obj, f.name), tuple)
+                    else codec.encode(getattr(obj, f.name))
+                )
+                for f in fields(obj)
+                if f.init
+            },
+        }
+
+    # Recreate an otherwise valid payload without encoding the forbidden type.
+    raw = _raw_fields(value)
     for obj in (value, {"nested": [RuntimeStatistics(attempts=(value,))]}):
         with pytest.raises(SerializationError) as write_error:
             encode_object_envelope("task-1", obj)
@@ -429,7 +379,7 @@ def test_wire_admission_requires_canonical_identity_and_kind(
     for module, name in (
         ("sprint.engine._contracts", "FutureRecord"),
         ("sprint.engine._contracts", "RuntimeConfig"),
-        ("sprint.engine.gateway", "EndpointConfig"),
+        ("sprint.engine.gateway", "ModelRequest"),
         ("classification_engine.results", "LegacyRecord"),
         ("dspy.lm15", "Usage"),
     ):
@@ -483,15 +433,16 @@ def test_wire_admission_keeps_metering_and_search_values() -> None:
         attempt_id="a",
         attempt_no=1,
         outcome="ok",
-        usage=Usage(input_tokens=2, output_tokens=3),
+        usage=TokenUsage(input_tokens=2, output_tokens=3),
         elapsed_seconds=0.5,
         http_status=200,
-        model_profile_id="p",
+        model_id="m",
     )
     runtime = RuntimeStatistics(task_requests=1, attempts=(attempt,))
     values = (
         RuntimeConfig(num_threads=2),
-        ModelProfile("p", "ep", "m"),
+        InferenceSpec(temperature=0.2),
+        TokenUsage(input_tokens=2, output_tokens=3),
         runtime,
         summarize_attempts(runtime.attempts),
         SearchSnapshot(0, 1, 1, 0.5, runtime),
@@ -854,9 +805,9 @@ def test_decode_rejects_unallowlisted_classes_and_tampered_envelopes() -> None:
 
 def test_root_envelope_validation_and_integrity() -> None:
     root = empty_root()
-    assert {"specs", "models", "programs", "definition"}.issubset(root.keys())
+    assert {"specs", "programs", "definition"}.issubset(root.keys())
+    assert "models" not in root
     root["specs"]["s1"] = "obj:v2:" + "c" * 64
-    root["models"]["m1"] = "obj:v2:" + "d" * 64
     root["programs"]["p1"] = "obj:v2:" + "e" * 64
     root["runs"]["r2"] = "obj:v2:" + "a" * 64
     root["runs"]["r1"] = "obj:v2:" + "b" * 64
@@ -865,7 +816,6 @@ def test_root_envelope_validation_and_integrity() -> None:
     # Insertion order inside root sections must be preserved!
     assert list(decoded["runs"].keys()) == ["r2", "r1"]
     assert decoded["specs"] == {"s1": "obj:v2:" + "c" * 64}
-    assert decoded["models"] == {"m1": "obj:v2:" + "d" * 64}
     assert decoded["programs"] == {"p1": "obj:v2:" + "e" * 64}
 
     with pytest.raises(StorageCorruptionError):

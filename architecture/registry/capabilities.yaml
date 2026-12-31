@@ -1,7 +1,7 @@
 schema_version: 1
 capabilities:
   - id: CAP-001
-    name: 三层领域模型（ClassificationSpec / ModelProfile / Program）、受控 JSON Adapter 与自定义工厂
+    name: 正交领域模型（ClassificationSpec / InferenceSpec / Program）、受控 JSON Adapter 与自定义工厂
     status: shipped
     module_ids:
       - core
@@ -14,9 +14,9 @@ capabilities:
       - tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration
       - tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance
     notes: >-
-      v0.2 确立纯 JSON 正交三层模型：ClassificationSpec（规则/签名/指令与 demos）、
-      ModelProfile（声明式模型与解码参数，不含 URL 或凭据）与可执行 Program 绑定；
-      支持跨进程恢复的可信自定义模块工厂及严格响应 schema（隐藏解析默认值）。
+      v0.2/ADR-0006 确立纯 JSON 正交领域模型：ClassificationSpec（规则/签名/指令与 demos）、
+      宿主拥有的 model_id 与引擎拥有的不可变 InferenceSpec 值对象（内嵌于 Program 绑定，
+      不含 URL 或凭据）；支持跨进程恢复的可信自定义模块工厂及严格响应 schema（隐藏解析默认值）。
 
   - id: CAP-002
     name: 数据集快照校验、对照库与零推理预检
@@ -122,27 +122,28 @@ capabilities:
       输出 SUSPECTED_LABEL、LOW_MARGIN、LOW_CONFIDENCE 和对照缺口建议，不会自动修改金标。
 
   - id: CAP-008
-    name: 内置 ModelGateway（OpenAI / Azure OpenAI 路由）、去重用量记账、去敏 Trace 与取消控制
+    name: 宿主注入 ModelGateway 协议、InferenceSpec 能力预检、逻辑请求用量记账与取消控制
     status: shipped
     module_ids:
       - runtime
       - engine
     verification_tests:
-      - tests/unit/test_runtime_gateway.py::test_gateway_bind_retries_duplicate_and_failed_attempt_usage
-      - tests/unit/test_runtime_gateway.py::test_gateway_cancellation_interception_and_scope_phase_isolation
-      - tests/unit/test_runtime_gateway.py::test_builtin_gateway_metering_sanitized_trace_and_cancel
-      - tests/unit/test_model_gateway.py::test_openai_and_azure_internal_endpoint_routing
-      - tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls
-      - tests/unit/test_model_gateway.py::test_canonical_profile_behavior_and_protocol_capabilities
-      - tests/unit/test_model_gateway.py::test_trace_allows_only_routing_and_known_metadata
-      - tests/workflows/test_classification_parity.py::test_concurrent_candidate_reports_and_both_trace_sinks_match_worker_attempts
+      - tests/unit/test_runtime_gateway.py::test_logical_request_metering_aggregates_attempt_count_and_token_usage
+      - tests/unit/test_runtime_gateway.py::test_attempt_ledger_deduplicates_by_attempt_id
+      - tests/unit/test_runtime_gateway.py::test_cancellation_before_dispatch_skips_complete
+      - tests/unit/test_model_gateway.py::test_model_gateway_protocol_conformance_and_token_usage
+      - tests/unit/test_model_gateway.py::test_inference_spec_normalization_and_fingerprint_determinism
+      - tests/unit/test_model_gateway.py::test_validate_inference_against_param_specs
+      - tests/unit/test_model_gateway.py::test_supports_response_schema_true_vs_false_and_malformed_json_scores_format_error
+      - tests/unit/test_model_gateway.py::test_reflection_role_excludes_response_format_and_sends_text
+      - tests/unit/test_model_gateway.py::test_gateway_error_aborts_and_cancelled_raises_execution_cancelled
+      - tests/workflows/test_classification_parity.py::test_concurrent_candidate_reports_match_worker_attempts
       - tests/unit/test_runtime.py::test_events_sequence_canonical_payloads_and_nonfatal_handler
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]
     notes: >-
-      基于 dspy.lm15 内置 ModelGateway（零新增运行时依赖），支持静态 endpoints 与动态
-      endpoint_resolver、OpenAI 与内部 Azure OpenAI 路由、ModelProfile 持久化注册表
-      （拒绝 URL 与凭据）、内存去敏 trace_sink、协作式取消与按候选和样本隔离的
-      attempt 级用量去重。重试按同一逻辑请求汇总。
+      ADR-0006 将 ModelGateway 反转为宿主注入的两方法协议（describe / complete），
+      零 dspy.lm15 类型暴露给宿主；宿主负责重试、限流、超时、凭据与原始 HTTP 日志。
+      引擎通过 param_specs 预检 InferenceSpec，并按逻辑请求汇总 attempt_count 与累计 TokenUsage。
 
   - id: CAP-009
     name: V0.1 真实业务试验与上线前验收（Pilot）

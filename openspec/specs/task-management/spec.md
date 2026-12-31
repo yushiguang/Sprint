@@ -7,16 +7,16 @@ Defines task registration, versioned snapshot inspection, optimistic concurrency
 ## Requirements
 
 ### Requirement: Task registration and versioned read views
-`SprintEngine` SHALL expose `engine.models` and `engine.tasks`. `engine.tasks.create(task, ...)` SHALL persist only `TaskDefinition`, dataset, and initial `ClassificationSpec` without any model or `Program`, generating and returning `task_id` and `seed_spec_id` on a lazy, revision-pinned `Task` handle. `engine.tasks.list()` SHALL list tenant-visible tasks on `ListableTaskStorage` (`tests/unit/test_storage_queries.py`, `tests/workflows/test_managed.py`, INV-002, INV-010, INV-011).
+`SprintEngine` SHALL expose `engine.tasks` (removing `engine.models`), where `engine.tasks.create(task, ...)` persists `TaskDefinition`, dataset, and initial `ClassificationSpec` without any model or `Program`, generates `task_id` and `seed_spec_id`, and returns a lazy revision-pinned `Task` handle readable without a gateway. `engine.tasks.list()` SHALL list tenant-visible tasks (`tests/unit/test_storage_queries.py`, INV-002, INV-010, INV-011).
 
 #### Scenario: Creating a task without selecting a model
 - **Given** a `SprintEngine` backed by `TaskStorage` and a valid `ClassificationTask`
-- **When** a caller invokes `task = engine.tasks.create(classification_task)` without passing `task_id`, `model_profile`, `spec_id`, or `program_id`
-- **Then** the engine validates the dataset and rules, generates unique nonblank `task.task_id` and `task.definition.seed_spec_id`, persists `definition`, `datasets`, and `specs[seed_spec_id]` while leaving `models` and `programs` empty, and returns a revision-pinned `Task` handle.
+- **When** a caller invokes `task = engine.tasks.create(classification_task)`
+- **Then** the engine validates the dataset and rules, generates unique nonblank `task.task_id` and `task.definition.seed_spec_id`, persists `definition`, `datasets`, and `specs[seed_spec_id]` while leaving `programs` empty, and returns a revision-pinned `Task` handle.
 
 #### Scenario: Read-only inspection without model adapters
 - **Given** tasks persisted in a `ListableTaskStorage` adapter
-- **When** a caller initializes `SprintEngine(storage=storage)` with no `gateway`, calls `engine.tasks.list()`, and opens `task = engine.tasks.get(task_id)`
+- **When** a caller initializes `SprintEngine(storage=storage)` with `gateway=None`, calls `engine.tasks.list()`, and opens `task = engine.tasks.get(task_id)`
 - **Then** tenant-visible task summaries are returned and `task` pins a single revision with lazy paginated access across `datasets`, `specs`, `programs`, `runs`, `results`, `samples`, and `diagnostics`.
 
 #### Scenario: Multi-tenant isolation through injected storage
@@ -44,14 +44,6 @@ Persisted tasks in `sprint-engine` `0.2.0` SHALL use `SCHEMA_VERSION = 2` with c
 - **Given** a task created under `sprint-engine` `0.2.0` (`SCHEMA_VERSION = 2`)
 - **When** a new Python subprocess opens the task via `SprintEngine(storage=storage).tasks.get(task_id)`
 - **Then** all `ClassificationSpec`, `ModelProfile`, `Program`, dataset, and run artifacts decode cleanly with zero legacy `classification_engine` wire IDs and pass the harness wire guard.
-
-### Requirement: Three-layer ClassificationSpec, ModelProfile, and Program asset catalog
-The engine SHALL store `ClassificationSpec`, `ModelProfile`, and `Program` separately. `task.programs.create(spec_id, model_profile_id, ...)` SHALL accept a profile ID or `ModelProfile`, generate and return a unique `program_id`, and bind them without duplicating rules or mutating dataset versions (`tests/unit/test_program_assets.py`, `tests/workflows/test_managed.py`, INV-010, INV-015).
-
-#### Scenario: Combining a ClassificationSpec with two ModelProfiles
-- **Given** a task created via `engine.tasks.create(classification_task)` with `seed_spec_id = task.definition.seed_spec_id` and two registered `ModelProfile` versions
-- **When** a caller binds `seed_spec_id` via `task.programs.create(seed_spec_id, profile_a_id)` and refreshes to call `task.programs.create(seed_spec_id, profile_b)`
-- **Then** two distinct engine-generated immutable `Program` IDs are stored referencing `seed_spec_id` without duplicating rule assets or mutating the dataset version, and `task.datasets.validate()` and `task.specs.get(seed_spec_id)` work before and after binding.
 
 ### Requirement: Mandatory two-stage synchronous Plan and execute workflow
 Evaluation, optimization, comparison, diagnosis, review and sample addition SHALL prepare a read-only, zero-LM, revision-pinned Plan. Only synchronous `plan.execute(control=...)` MAY perform work; invalid requests MUST yield `ok=False` before writes or inference. Persisted `task.replay` and `ReplayPlan` MUST NOT exist (`tests/workflows/test_managed.py`, `tests/workflows/test_plan_preparation.py`, INV-001, INV-004, INV-011, INV-012).
@@ -106,14 +98,22 @@ For a logical `run_id` in `evaluate`, `search`, or `run`, the engine SHALL compa
 - **Then** only one worker incurs the model work; a successful retry reads the original result, while a different original revision, equal-behavior different profile ID, changed configuration or different reuse binding conflicts.
 
 ### Requirement: Persistence and API migration gates stay closed by default
-The codec and wire generator MUST share one admission table rejecting runtime types (ADR-0003) and removed `ReplayPlan` (ADR-0004). Schema v2 SHALL reject v1, and the API gate MUST allow only ADR-approved migrations (`tests/unit/test_storage_codec.py`, `harness:wire-types-v1`, `griffe:api-snapshot`, INV-003, INV-011, INV-015).
+The codec and wire generator MUST share one admission table admitting `InferenceSpec` and `TokenUsage` while rejecting runtime gateway types and removed `ModelProfile` (ADR-0006). Schema v2 SHALL reject v1, and the API gate MUST allow only ADR-approved migrations (`tests/unit/test_storage_codec.py`, `harness:wire-types-v1`, `griffe:api-snapshot`, INV-003, INV-011, INV-015).
 
 #### Scenario: Runtime values cannot cross the codec
-- **Given** each excluded runtime type, a crafted `ReplayPlan` wire envelope, a nested container and `extra_types`
+- **Given** `ModelCapabilities`, `ModelRequest`, `ModelResponse`, a crafted `ModelProfile` wire envelope, a nested container and `extra_types`
 - **When** attempting direct or nested round trips, legacy reads or registration to bypass admission
-- **Then** runtime objects, `ReplayPlan` and v1 payloads fail closed, while legitimate v2 domain types round-trip; an unrelated wire removal fails the guard.
+- **Then** runtime gateway objects, `ModelProfile` and v1 payloads fail closed, while `InferenceSpec`, `Program`, `TokenUsage`, and aggregated statistics round-trip cleanly.
 
 #### Scenario: No generic breakage waiver
 - **Given** approved migrations recorded in ADRs
 - **When** checking API compatibility, then adding an unapproved break, substituting an unrelated symbol, or simulating tool failure
 - **Then** only approved ADR migrations succeed; any unapproved break fails the gate.
+
+### Requirement: Orthogonal ClassificationSpec and Program with embedded InferenceSpec
+The engine SHALL store immutable `ClassificationSpec` rule assets separately from `Program` bindings (`program_id`, `spec_id`, `spec_digest`, `model_id`, `inference: InferenceSpec`). `task.programs.create(spec_id, model_id, *, inference=InferenceSpec(), ...)` SHALL generate and return a unique `program_id` without duplicating rules or mutating dataset versions (`tests/unit/test_program_assets.py`, `tests/workflows/test_managed.py`, INV-010, INV-015).
+
+#### Scenario: Binding one ClassificationSpec to two model configurations
+- **Given** a persisted `ClassificationSpec` (`seed_spec_id`) and two host model configurations (`model_id="m1"` with `InferenceSpec(temperature=0.0)` and `model_id="m2"` with `InferenceSpec(temperature=0.2)`)
+- **When** a caller creates two `Program` bindings via `task.programs.create(...)`
+- **Then** two distinct engine-generated immutable `Program` IDs are stored with their embedded `InferenceSpec` without duplicating rule assets or mutating the dataset version.

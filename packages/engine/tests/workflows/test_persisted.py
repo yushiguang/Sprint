@@ -8,26 +8,26 @@ import math
 import os
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import dspy
-from dspy._vendor.lm15.transports import TransportResponse
 
 from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
     DiagnosticPolicy,
-    EndpointConfig,
     EvaluationPolicy,
     ExecutionCancelled,
     ExecutionControl,
     ExecutionFailed,
-    GatewayConfig,
     GEPAConfig,
-    ModelProfile,
+    InferenceSpec,
+    ModelCapabilities,
+    ModelGatewayError,
+    ModelRequest,
+    ModelResponse,
     ObserverConfig,
     PredictionStatus,
     ReviewDecision,
@@ -35,13 +35,16 @@ from sprint.engine import (
     SampleSetPlan,
     SprintEngine,
     Task,
+    TokenUsage,
 )
 from sprint.engine.storage import ObjectNotFoundError
 
 PROPOSED_V1 = "先判断评论是否脱离简介自足。"
 PROPOSED_V2 = "结合复核修正规则再判断评论完整性。"
-PROFILE_ID = "persisted-profile-v1"
-REFL_PROFILE_ID = "persisted-refl-v1"
+TASK_MODEL_ID = "task-model"
+REFL_MODEL_ID = "refl-model"
+TASK_INFERENCE = InferenceSpec()
+REFL_INFERENCE = InferenceSpec()
 
 
 def _load_sqlite_storage() -> type[Any]:
@@ -53,50 +56,46 @@ def _load_sqlite_storage() -> type[Any]:
     return module.SQLiteStorage
 
 
-class _MockTransport:
-    """Deterministic in-memory SyncTransport with optional failure injection."""
+class _StubModelGateway:
+    """Deterministic in-memory host ModelGateway with optional failure injection."""
 
     def __init__(
         self,
-        responder: Callable[[Any], dict[str, Any]],
+        task_seq: str,
+        reflection_instructions: list[str],
         *,
         fail_task_on: int | None = None,
     ) -> None:
-        self._responder = responder
+        self._task_iter = iter(task_seq)
+        self._refl_iter = iter(reflection_instructions)
         self._fail_task_on = fail_task_on
         self._task_count = 0
 
-    def stream(self, request: Any) -> TransportResponse:
-        if "/reflection/" not in request.url:
-            self._task_count += 1
-            if self._fail_task_on is not None and self._task_count == self._fail_task_on:
-                raise RuntimeError("simulated model outage")
-        payload = self._responder(request)
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        return TransportResponse(
-            status=200,
-            reason="OK",
-            headers=[("content-type", "application/json"), ("x-request-id", "persisted-req")],
-            http_version="HTTP/1.1",
-            chunks=iter((raw,)),
-            release=lambda _done: None,
+    def describe(self, model_id: str) -> ModelCapabilities:
+        if model_id not in (TASK_MODEL_ID, REFL_MODEL_ID):
+            raise KeyError(f"Unknown model_id: {model_id!r}")
+        return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="r1")
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        if request.role == "reflection":
+            text = json.dumps({"new_instruction": next(self._refl_iter)}, ensure_ascii=False)
+            return ModelResponse(
+                text=text,
+                usage=TokenUsage(input_tokens=10, output_tokens=4, total_tokens=14),
+                provider_request_id="persisted-refl-req",
+                response_model=request.model_id,
+                http_status=200,
+            )
+        self._task_count += 1
+        if self._fail_task_on is not None and self._task_count == self._fail_task_on:
+            raise ModelGatewayError("simulated model outage", error_code="UPSTREAM_ERROR")
+        return ModelResponse(
+            text=json.dumps({"label": next(self._task_iter)}, ensure_ascii=False),
+            usage=TokenUsage(input_tokens=10, output_tokens=4, total_tokens=14),
+            provider_request_id="persisted-task-req",
+            response_model=request.model_id,
+            http_status=200,
         )
-
-
-def _chat_ok(content: dict[str, Any], model: str) -> dict[str, Any]:
-    return {
-        "id": "chatcmpl-persisted",
-        "object": "chat.completion",
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": json.dumps(content, ensure_ascii=False)},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
-    }
 
 
 def _make_gateway(
@@ -104,40 +103,10 @@ def _make_gateway(
     reflection_instructions: list[str],
     *,
     fail_task_on: int | None = None,
-) -> GatewayConfig:
-    t_iter = iter(task_seq)
-    r_iter = iter(reflection_instructions)
-
-    def _respond(request: Any) -> dict[str, Any]:
-        if "/reflection/" in request.url:
-            return _chat_ok({"new_instruction": next(r_iter)}, "refl-model")
-        return _chat_ok({"label": next(t_iter)}, "task-model")
-
-    return GatewayConfig(
-        endpoints={
-            "task-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://task-gateway.example/v1",
-                api_key="ephemeral-key",
-                max_retries=0,
-            ),
-            "refl-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://reflection-gateway.example/reflection/v1",
-                api_key="ephemeral-key",
-                max_retries=0,
-            ),
-        },
-        transport=_MockTransport(_respond, fail_task_on=fail_task_on),
+) -> _StubModelGateway:
+    return _StubModelGateway(
+        task_seq, reflection_instructions, fail_task_on=fail_task_on
     )
-
-
-def _task_profile() -> ModelProfile:
-    return ModelProfile(profile_id=PROFILE_ID, endpoint_id="task-ep", model="task-model")
-
-
-def _refl_profile() -> ModelProfile:
-    return ModelProfile(profile_id=REFL_PROFILE_ID, endpoint_id="refl-ep", model="refl-model")
 
 
 def _row(sample_id: str, review: str, label: str, synopsis: str = "") -> dspy.Example:
@@ -199,11 +168,11 @@ def _stage_a(db_path: Path, _task_id: str) -> dict[str, Any]:
             gateway=_make_gateway(eval_seq + search_seq + post_eval_seq, [PROPOSED_V1]),
             runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
         )
-        engine.models.register(_task_profile())
-        engine.models.register(_refl_profile())
         task = engine.tasks.create(_build_task())
         assert task.revision == 1
-        seed_prog = task.programs.create(task.definition.seed_spec_id, PROFILE_ID)
+        seed_prog = task.programs.create(
+            task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+        )
         task = task.refresh()
         assert task.revision == 2
         task_id = task.task_id
@@ -227,7 +196,8 @@ def _stage_a(db_path: Path, _task_id: str) -> dict[str, Any]:
         opt = task.optimize(
             seed_prog.program_id,
             mode="run",
-            reflection_profile=REFL_PROFILE_ID,
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
             sample_plan=plan,
         ).execute()
         assert len(opt.search.candidates) == 2
@@ -262,7 +232,8 @@ def _stage_a(db_path: Path, _task_id: str) -> dict[str, Any]:
             fail_engine.tasks.get(task_id).optimize(
                 seed_prog.program_id,
                 mode="run",
-                reflection_profile=REFL_PROFILE_ID,
+                reflection_model_id=REFL_MODEL_ID,
+                reflection_inference=REFL_INFERENCE,
                 baseline_evaluation=None,
             ).execute(control=fail_ctrl)
         except ExecutionFailed as exc:
@@ -287,7 +258,8 @@ def _stage_a(db_path: Path, _task_id: str) -> dict[str, Any]:
             cancel_engine.tasks.get(task_id).optimize(
                 seed_prog.program_id,
                 mode="run",
-                reflection_profile=REFL_PROFILE_ID,
+                reflection_model_id=REFL_MODEL_ID,
+                reflection_inference=REFL_INFERENCE,
                 baseline_evaluation=None,
             ).execute(control=cancel_ctrl)
         except ExecutionCancelled as exc:
@@ -457,7 +429,8 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
         opt2 = updated.optimize(
             program_id=selected_pid,
             mode="run",
-            reflection_profile=REFL_PROFILE_ID,
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
         ).execute()
         assert opt2.search.candidates[0].program is not None
         assert opt2.search.candidates[1].program is not None
@@ -537,12 +510,14 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
         gateway=_make_gateway("BACB", [PROPOSED_V1]),
         runtime=runtime,
     )
-    engine.models.register(_task_profile())
-    engine.models.register(_refl_profile())
     task = engine.tasks.create(_build_task())
-    prog = task.programs.create(task.definition.seed_spec_id, PROFILE_ID)
+    prog = task.programs.create(task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE)
     task = task.refresh()
-    plan = task.optimize(prog.program_id, reflection_profile=REFL_PROFILE_ID)
+    plan = task.optimize(
+        prog.program_id,
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+    )
     search = plan.execute(control=ExecutionControl(run_id="s:1"))
     assert search.validation_records is not None
     assert search.runtime_statistics.task_requests == 4
@@ -563,7 +538,8 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
         task.task_id,
         program_id=prog.program_id,
         expected_revision=task.revision,
-        reflection_profile=_refl_profile(),
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
         control=ExecutionControl(run_id="s:1"),
     )
     assert retry.validation_records == search.validation_records
@@ -573,7 +549,8 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
             SprintEngine(storage=storage),
             task.task_id,
             program_id=prog.program_id,
-            reflection_profile=_refl_profile(),
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
             control=ExecutionControl(run_id="s:1"),
         )
 
@@ -622,12 +599,14 @@ def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
         gateway=_make_gateway("BACB", [PROPOSED_V1]),
         runtime=runtime,
     )
-    engine.models.register(_task_profile())
-    engine.models.register(_refl_profile())
     task = engine.tasks.create(_build_task())
-    prog = task.programs.create(task.definition.seed_spec_id, PROFILE_ID)
+    prog = task.programs.create(task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE)
     task = task.refresh()
-    plan = task.optimize(prog.program_id, reflection_profile=REFL_PROFILE_ID)
+    plan = task.optimize(
+        prog.program_id,
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+    )
     with pytest.raises(CommitUnconfirmed) as error:
         plan.execute(control=ExecutionControl(run_id="captured"))
     storage.offline = False
@@ -645,7 +624,10 @@ def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
         runtime=RuntimeConfig(),
     )
     no_capture.tasks.get(task.task_id).optimize(
-        prog.program_id, reflection_profile=REFL_PROFILE_ID, baseline_evaluation=None
+        prog.program_id,
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        baseline_evaluation=None,
     ).execute(control=ExecutionControl(run_id="legacy"))
     refreshed = reader.tasks.get(task.task_id)
     with pytest.raises(ObjectNotFoundError, match="unavailable"):
@@ -675,11 +657,9 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
         gateway=_make_gateway("BACB", [PROPOSED_V1]),
         runtime=RuntimeConfig(capture_search_predictions=True),
     )
-    engine.models.register(_task_profile())
-    engine.models.register(_refl_profile())
     control = ExecutionControl(run_id="cancel-seal")
     task = engine.tasks.create(_build_task())
-    prog = task.programs.create(task.definition.seed_spec_id, PROFILE_ID)
+    prog = task.programs.create(task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE)
     task = task.refresh()
     stage = validation.stage_validation
 
@@ -689,7 +669,11 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
 
     monkeypatch.setattr(validation, "stage_validation", cancel)
     with pytest.raises(ExecutionCancelled):
-        task.optimize(prog.program_id, reflection_profile=REFL_PROFILE_ID).execute(control=control)
+        task.optimize(
+            prog.program_id,
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+        ).execute(control=control)
     assert not Repository(storage, task.task_id).root.get("validation_records")
     assert engine.tasks.get(task.task_id).runs.get("cancel-seal").partial.search is None
 

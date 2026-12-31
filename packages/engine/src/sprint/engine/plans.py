@@ -40,7 +40,8 @@ class BaselineReusePlan:
     reused: bool
     dataset_version: str
     program_id: str
-    model_profile_digest: str
+    model_id: str
+    model_fingerprint: str
     source_ref: str | None = None
     source_kind: Literal["evaluate", "search"] | None = None
     baseline_score: float | None = None
@@ -94,8 +95,8 @@ class EvaluationPlan:
     program_id: str
     split: str
     spec_id: str | None = None
-    model_profile_id: str | None = None
-    model_profile_digest: str | None = None
+    model_id: str | None = None
+    model_fingerprint: str | None = None
     sample_count: int = 0
     estimated_task_calls: int = 0
     _executor: Callable[[ExecutionControl | None], Any] | None = field(
@@ -123,9 +124,10 @@ class OptimizationPlan:
     baseline_reuse: BaselineReusePlan
     budget: BudgetPlan
     spec_id: str | None = None
-    model_profile_id: str | None = None
-    model_profile_digest: str | None = None
-    reflection_profile_id: str | None = None
+    model_id: str | None = None
+    model_fingerprint: str | None = None
+    reflection_model_id: str | None = None
+    reflection_model_fingerprint: str | None = None
     estimated_task_calls: int = 0
     _executor: Callable[[ExecutionControl | None], Any] | None = field(
         default=None, repr=False, compare=False

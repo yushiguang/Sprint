@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
-from .._contracts import Dataset, EvaluationDataset, ModelProfile, Program
+from .._contracts import Dataset, EvaluationDataset, Program
 from .._evaluation import SampleEvaluator, prediction_input_from_record
 from .._persistence import Repository
 from ..assets import ClassificationSpec
@@ -36,7 +36,7 @@ def _unchanged(repo: Repository, original: Repository, section: str, key: str) -
 
 def load_program_bundle(
     repo: Repository, program_id: str, *, original: Repository | None = None
-) -> tuple[Program, ClassificationSpec, ModelProfile]:
+) -> tuple[Program, ClassificationSpec]:
     prog = _entry(repo, "programs", program_id)
     if not isinstance(prog, Program) or prog.program_id != program_id:
         raise StorageCorruptionError(f"Program identity mismatch for {program_id!r}")
@@ -47,20 +47,10 @@ def load_program_bundle(
         or spec.spec_digest != prog.spec_digest
     ):
         raise StorageCorruptionError(f"Program {program_id!r} spec_id or spec_digest mismatch")
-    profile = _entry(repo, "models", prog.model_profile_id)
-    if (
-        not isinstance(profile, ModelProfile)
-        or profile.profile_id != prog.model_profile_id
-        or not profile._matches_program_digest(prog.model_profile_digest)
-    ):
-        raise StorageCorruptionError(
-            f"Program {program_id!r} model_profile_id or model_profile_digest mismatch"
-        )
     if original is not None:
         _unchanged(repo, original, "programs", program_id)
         _unchanged(repo, original, "specs", prog.spec_id)
-        _unchanged(repo, original, "models", prog.model_profile_id)
-    return prog, spec, profile
+    return prog, spec
 
 
 def _history(
@@ -91,7 +81,7 @@ def _history(
             or run_id in repo.root["results"] or run.result_ref is not None
         ):
             raise ValueError("Unconfirmed evidence run")
-        _verify_search_profiles(repo, sealed, run_id, meta)
+        _verify_search_models(repo, sealed, run_id, meta)
     else:
         sealed = _evidence_finish(repo, run, run.revision)
     original = Repository(repo._storage, repo.task_id, run.revision)
@@ -113,15 +103,14 @@ def _history(
 
     if not run.program_id:
         raise ValueError("Missing historical program_id")
-    program, spec, profile = load_program_bundle(repo, run.program_id, original=original)
+    program, spec = load_program_bundle(repo, run.program_id, original=original)
     if (
         program.spec_id != meta.spec_id
         or (search or meta.spec_digest is not None) and program.spec_digest != meta.spec_digest
-        or program.model_profile_id != meta.model_profile_id
-        # A legacy Program may run again, but only current behavior can prove a run.
-        or profile.model_fingerprint != meta.model_profile_digest
+        or program.model_id != meta.model_id
+        or not meta.model_fingerprint
     ):
-        raise ValueError("Historical spec or model_profile_digest mismatch")
+        raise ValueError("Historical spec, model_id or model_fingerprint mismatch")
     return run, meta, spec, sealed
 
 
@@ -164,23 +153,24 @@ def verified_finish(repo: Repository, run: RunRecord, after_revision: int) -> Re
     return finished
 
 
-def _verify_search_profiles(repo: Repository, sealed: Repository, run_id: str, meta: Any) -> None:
+def _verify_search_models(repo: Repository, sealed: Repository, run_id: str, meta: Any) -> None:
     original = _entry(sealed, "run_metadata", run_id)
-    for profile_id, digest, original_id, original_digest in (
-        (meta.model_profile_id, meta.model_profile_digest,
-         original.model_profile_id, original.model_profile_digest),
-        (meta.reflection_profile_id, meta.reflection_profile_digest,
-         original.reflection_profile_id, original.reflection_profile_digest),
+    for model_id, fingerprint, original_id, original_fp in (
+        (
+            meta.model_id,
+            meta.model_fingerprint,
+            original.model_id,
+            original.model_fingerprint,
+        ),
+        (
+            meta.reflection_model_id,
+            meta.reflection_model_fingerprint,
+            original.reflection_model_id,
+            original.reflection_model_fingerprint,
+        ),
     ):
-        if not profile_id or (profile_id, digest) != (original_id, original_digest):
+        if not model_id or not fingerprint or (model_id, fingerprint) != (original_id, original_fp):
             raise ValueError("Search model role differs from its sealed binding")
-        profile = _entry(repo, "models", profile_id)
-        _unchanged(repo, sealed, "models", profile_id)
-        if (
-            not isinstance(profile, ModelProfile) or profile.profile_id != profile_id
-            or profile.model_fingerprint != digest
-        ):
-            raise ValueError("Invalid sealed model snapshot")
 
 
 def _score_rows(
@@ -276,7 +266,7 @@ def stage_validation(
         cid = candidate.candidate_id
         key = f"{run_id}:{cid}"
         require_unbound(repo, "validation_records", key)
-        records = _verify_candidate(candidate, rows[cid], dataset, evaluator, meta.model_profile_id)
+        records = _verify_candidate(candidate, rows[cid], dataset, evaluator, meta.model_id)
         digests[cid] = records_digest(records)
         refs[key] = repo.put(records)
     repo.root.setdefault("validation_records", {}).update(refs)
@@ -355,7 +345,7 @@ def report_evidence(
     dataset, evaluator = _inputs(repo, version, dataset, evaluator)
     checked = _score_rows(
         rows, report.candidate_id, dataset.partition(split), evaluator,
-        profile_id=meta.model_profile_id,
+        profile_id=meta.model_id,
     )
     accumulator = EvaluationAccumulator(evaluator.targets)
     accumulator.update(checked)
@@ -368,7 +358,7 @@ def report_evidence(
     return EvidenceSource(
         report=report, records=checked, source_ref=key, family_id=meta.family_id,
         seen_sample_ids=meta.seen_sample_ids, program_id=meta.program_id,
-        model_profile_digest=meta.model_profile_digest,
+        model_profile_digest=meta.model_fingerprint,
     )
 
 
@@ -413,12 +403,13 @@ def _candidate_bundle(
     cid = candidate.candidate_id
     key = f"{run_id}:{cid}"
     prog_id = f"prog:{key}"
-    prog, spec, profile = load_program_bundle(repo, prog_id, original=sealed)
+    prog, spec = load_program_bundle(repo, prog_id, original=sealed)
+    seed_prog, _ = load_program_bundle(sealed, meta.program_id)
     if (
         candidate.program_id != prog_id or spec.spec_id != f"spec:{key}"
         or spec.search_run_id != run_id or spec.candidate_id != cid
-        or profile.profile_id != meta.model_profile_id
-        or prog.model_profile_digest != meta.model_profile_digest
+        or prog.model_id != meta.model_id
+        or prog.inference != seed_prog.inference
         or cid == "0" and prog.spec_digest != meta.spec_digest
     ):
         raise ValueError("Search candidate program_id, spec or model binding mismatch")
@@ -451,7 +442,7 @@ def search_evidence(
             or original_meta.validation_records_digests.get(cid) != digest
         ):
             raise ValueError("Sealed search records_digest mismatch")
-        records = _verify_candidate(candidate, rows, dataset, evaluator, prog.model_profile_id)
+        records = _verify_candidate(candidate, rows, dataset, evaluator, prog.model_id)
         sources.append(
             SearchEvidence(
                 run_id,
@@ -460,7 +451,7 @@ def search_evidence(
                 records,
                 ref,
                 program_id=prog.program_id,
-                model_profile_digest=prog.model_profile_digest,
+                model_profile_digest=meta.model_fingerprint,
             )
         )
     return tuple(sources)

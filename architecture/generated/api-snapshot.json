@@ -2,6 +2,7 @@
   "exports": [
     "BaselineReusePlan",
     "BudgetPlan",
+    "ChatMessage",
     "ClassificationSpec",
     "ClassificationTarget",
     "ClassificationTask",
@@ -13,7 +14,6 @@
     "DatasetMutationPlan",
     "DiagnosticPlan",
     "DiagnosticPolicy",
-    "EndpointConfig",
     "EvaluationDataset",
     "EvaluationPlan",
     "EvaluationPolicy",
@@ -23,11 +23,16 @@
     "ExecutionControl",
     "ExecutionFailed",
     "GEPAConfig",
-    "GatewayConfig",
+    "ImageContent",
+    "InferenceSpec",
     "ListableTaskStorage",
-    "ModelCallExchange",
+    "ModelCapabilities",
     "ModelGateway",
-    "ModelProfile",
+    "ModelGatewayError",
+    "ModelRequest",
+    "ModelRequestCancelled",
+    "ModelResponse",
+    "NumericRange",
     "ObserverConfig",
     "OptimizationPlan",
     "PredictionInput",
@@ -42,6 +47,8 @@
     "TargetSignal",
     "Task",
     "TaskStorage",
+    "TextContent",
+    "TokenUsage",
     "compare_reports",
     "diagnose_dataset",
     "validate_dataset"
@@ -64,7 +71,11 @@
           "annotation": "Literal['auto', 'explicit', 'disabled']",
           "default": null
         },
-        "model_profile_digest": {
+        "model_fingerprint": {
+          "annotation": "str",
+          "default": null
+        },
+        "model_id": {
           "annotation": "str",
           "default": null
         },
@@ -133,7 +144,13 @@
               "annotation": "str",
               "default": null,
               "kind": "positional or keyword",
-              "name": "model_profile_digest"
+              "name": "model_id"
+            },
+            {
+              "annotation": "str",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "model_fingerprint"
             },
             {
               "annotation": "str | None",
@@ -167,7 +184,7 @@
             }
           ],
           "returns": "None",
-          "signature": "(self, mode: Literal['auto', 'explicit', 'disabled'], reused: bool, dataset_version: str, program_id: str, model_profile_digest: str, source_ref: str | None = None, source_kind: Literal['evaluate', 'search'] | None = None, baseline_score: float | None = None, records_digest: str | None = None, reason: str | None = None) -> None",
+          "signature": "(self, mode: Literal['auto', 'explicit', 'disabled'], reused: bool, dataset_version: str, program_id: str, model_id: str, model_fingerprint: str, source_ref: str | None = None, source_kind: Literal['evaluate', 'search'] | None = None, baseline_score: float | None = None, records_digest: str | None = None, reason: str | None = None) -> None",
           "summary": ""
         }
       },
@@ -259,6 +276,52 @@
       },
       "source_path": "packages/engine/src/sprint/engine/plans.py",
       "summary": "Task sample evaluations, excluding retries and reflection."
+    },
+    "ChatMessage": {
+      "bases": [],
+      "canonical_path": "sprint.engine.gateway.ChatMessage",
+      "fields": {
+        "content": {
+          "annotation": "str | tuple[TextContent | ImageContent, ...]",
+          "default": null
+        },
+        "role": {
+          "annotation": "ChatRole",
+          "default": null
+        }
+      },
+      "is_dataclass": true,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {
+        "__init__": {
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "self"
+            },
+            {
+              "annotation": "ChatRole",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "role"
+            },
+            {
+              "annotation": "str | tuple[TextContent | ImageContent, ...]",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "content"
+            }
+          ],
+          "returns": "None",
+          "signature": "(self, role: ChatRole, content: str | tuple[TextContent | ImageContent, ...]) -> None",
+          "summary": ""
+        }
+      },
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Provider-agnostic chat message passed to ``ModelGateway.complete``."
     },
     "ClassificationSpec": {
       "bases": [],
@@ -920,6 +983,10 @@
           "annotation": null,
           "default": "batch_size"
         },
+        "capabilities": {
+          "annotation": null,
+          "default": "capabilities"
+        },
         "evaluation": {
           "annotation": "EvaluationPolicy",
           "default": "self.sample_evaluator.evaluation"
@@ -932,9 +999,13 @@
           "annotation": null,
           "default": "gateway"
         },
-        "model_profile": {
+        "inference": {
           "annotation": null,
-          "default": "model_profile"
+          "default": "inference"
+        },
+        "model_id": {
+          "annotation": null,
+          "default": "model_id"
         },
         "prediction_sink": {
           "annotation": null,
@@ -963,10 +1034,6 @@
         "task_lm": {
           "annotation": null,
           "default": "task_lm"
-        },
-        "trace_sink": {
-          "annotation": null,
-          "default": "trace_sink"
         }
       },
       "is_dataclass": false,
@@ -1012,16 +1079,22 @@
               "name": "gateway"
             },
             {
-              "annotation": "ModelProfile | None",
+              "annotation": "str | None",
               "default": "None",
               "kind": "keyword-only",
-              "name": "model_profile"
+              "name": "model_id"
+            },
+            {
+              "annotation": "InferenceSpec | None",
+              "default": "None",
+              "kind": "keyword-only",
+              "name": "inference"
             },
             {
               "annotation": "Any",
               "default": "None",
               "kind": "keyword-only",
-              "name": "trace_sink"
+              "name": "capabilities"
             },
             {
               "annotation": "RuntimeConfig | None",
@@ -1055,7 +1128,7 @@
             }
           ],
           "returns": "None",
-          "signature": "(self, targets: Sequence[ClassificationTarget], evaluation: EvaluationPolicy | None = None, task_lm: Any = None, task_adapter: Any = None, gateway: Any = None, model_profile: ModelProfile | None = None, trace_sink: Any = None, runtime: RuntimeConfig | None = None, event_handler: Any = None, prediction_sink: PredictionSink | None = None, batch_size: int = 100, profile_id: str | None = None) -> None",
+          "signature": "(self, targets: Sequence[ClassificationTarget], evaluation: EvaluationPolicy | None = None, task_lm: Any = None, task_adapter: Any = None, gateway: Any = None, model_id: str | None = None, inference: InferenceSpec | None = None, capabilities: Any = None, runtime: RuntimeConfig | None = None, event_handler: Any = None, prediction_sink: PredictionSink | None = None, batch_size: int = 100, profile_id: str | None = None) -> None",
           "summary": ""
         },
         "evaluate": {
@@ -1097,20 +1170,26 @@
               "name": "gateway"
             },
             {
-              "annotation": "ModelProfile | None",
+              "annotation": "str | None",
               "default": "None",
               "kind": "keyword-only",
-              "name": "model_profile"
+              "name": "model_id"
+            },
+            {
+              "annotation": "InferenceSpec | None",
+              "default": "None",
+              "kind": "keyword-only",
+              "name": "inference"
             },
             {
               "annotation": "Any",
               "default": "None",
               "kind": "keyword-only",
-              "name": "trace_sink"
+              "name": "capabilities"
             }
           ],
           "returns": "EvaluationReport",
-          "signature": "(self, program: dspy.Module, dataset: EvaluationDataset, candidate_ref: tuple[str, str] | None = None, control: Any = None, gateway: Any = None, model_profile: ModelProfile | None = None, trace_sink: Any = None) -> EvaluationReport",
+          "signature": "(self, program: dspy.Module, dataset: EvaluationDataset, candidate_ref: tuple[str, str] | None = None, control: Any = None, gateway: Any = None, model_id: str | None = None, inference: InferenceSpec | None = None, capabilities: Any = None) -> EvaluationReport",
           "summary": "Evaluate a classification program over a labeled ``EvaluationDataset``."
         },
         "evaluate_predictions": {
@@ -1562,122 +1641,6 @@
       "source_path": "packages/engine/src/sprint/engine/diagnostics.py",
       "summary": ""
     },
-    "EndpointConfig": {
-      "bases": [],
-      "canonical_path": "sprint.engine.gateway.EndpointConfig",
-      "fields": {
-        "api_key": {
-          "annotation": "str | Callable[[], str] | None",
-          "default": "field(default=None, repr=False)"
-        },
-        "api_version": {
-          "annotation": "str | None",
-          "default": "None"
-        },
-        "auth_header": {
-          "annotation": "AuthHeaderMode",
-          "default": "'bearer'"
-        },
-        "base_url": {
-          "annotation": "str",
-          "default": null
-        },
-        "default_headers": {
-          "annotation": "Mapping[str, str]",
-          "default": "field(default_factory=lambda: MappingProxyType({}), repr=False)"
-        },
-        "max_retries": {
-          "annotation": "int",
-          "default": "3"
-        },
-        "path_mode": {
-          "annotation": "PathMode",
-          "default": "'direct'"
-        },
-        "protocol": {
-          "annotation": "EndpointProtocol",
-          "default": null
-        },
-        "timeout": {
-          "annotation": "float",
-          "default": "60.0"
-        }
-      },
-      "is_dataclass": true,
-      "is_enum": false,
-      "kind": "class",
-      "methods": {
-        "__init__": {
-          "parameters": [
-            {
-              "annotation": null,
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "self"
-            },
-            {
-              "annotation": "EndpointProtocol",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "protocol"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "base_url"
-            },
-            {
-              "annotation": "str | Callable[[], str] | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "api_key"
-            },
-            {
-              "annotation": "PathMode",
-              "default": "'direct'",
-              "kind": "positional or keyword",
-              "name": "path_mode"
-            },
-            {
-              "annotation": "str | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "api_version"
-            },
-            {
-              "annotation": "AuthHeaderMode",
-              "default": "'bearer'",
-              "kind": "positional or keyword",
-              "name": "auth_header"
-            },
-            {
-              "annotation": "Mapping[str, str]",
-              "default": "(lambda: MappingProxyType({}))()",
-              "kind": "positional or keyword",
-              "name": "default_headers"
-            },
-            {
-              "annotation": "float",
-              "default": "60.0",
-              "kind": "positional or keyword",
-              "name": "timeout"
-            },
-            {
-              "annotation": "int",
-              "default": "3",
-              "kind": "positional or keyword",
-              "name": "max_retries"
-            }
-          ],
-          "returns": "None",
-          "signature": "(self, protocol: EndpointProtocol, base_url: str, api_key: str | Callable[[], str] | None = None, path_mode: PathMode = 'direct', api_version: str | None = None, auth_header: AuthHeaderMode = 'bearer', default_headers: Mapping[str, str] = (lambda: MappingProxyType({}))(), timeout: float = 60.0, max_retries: int = 3) -> None",
-          "summary": ""
-        }
-      },
-      "source_path": "packages/engine/src/sprint/engine/gateway.py",
-      "summary": "Runtime-only endpoint routing and credential config (never persisted in TaskStorage)."
-    },
     "EvaluationDataset": {
       "bases": [],
       "canonical_path": "sprint.engine._contracts.EvaluationDataset",
@@ -1760,11 +1723,11 @@
           "annotation": "int",
           "default": "0"
         },
-        "model_profile_digest": {
+        "model_fingerprint": {
           "annotation": "str | None",
           "default": "None"
         },
-        "model_profile_id": {
+        "model_id": {
           "annotation": "str | None",
           "default": "None"
         },
@@ -1871,13 +1834,13 @@
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "model_profile_id"
+              "name": "model_id"
             },
             {
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "model_profile_digest"
+              "name": "model_fingerprint"
             },
             {
               "annotation": "int",
@@ -1899,7 +1862,7 @@
             }
           ],
           "returns": "None",
-          "signature": "(self, ok: bool, errors: tuple[str, ...], warnings: tuple[str, ...], task_id: str, revision: int, dataset_version: str, program_id: str, split: str, spec_id: str | None = None, model_profile_id: str | None = None, model_profile_digest: str | None = None, sample_count: int = 0, estimated_task_calls: int = 0, _executor: Callable[[ExecutionControl | None], Any] | None = None) -> None",
+          "signature": "(self, ok: bool, errors: tuple[str, ...], warnings: tuple[str, ...], task_id: str, revision: int, dataset_version: str, program_id: str, split: str, spec_id: str | None = None, model_id: str | None = None, model_fingerprint: str | None = None, sample_count: int = 0, estimated_task_calls: int = 0, _executor: Callable[[ExecutionControl | None], Any] | None = None) -> None",
           "summary": ""
         },
         "execute": {
@@ -2626,20 +2589,24 @@
       "source_path": "packages/engine/src/sprint/engine/_contracts.py",
       "summary": ""
     },
-    "GatewayConfig": {
+    "ImageContent": {
       "bases": [],
-      "canonical_path": "sprint.engine.gateway.GatewayConfig",
+      "canonical_path": "sprint.engine.gateway.ImageContent",
       "fields": {
-        "endpoint_resolver": {
-          "annotation": "Callable[[str], EndpointConfig] | None",
+        "data": {
+          "annotation": "bytes | None",
           "default": "None"
         },
-        "endpoints": {
-          "annotation": "Mapping[str, EndpointConfig]",
-          "default": "field(default_factory=lambda: MappingProxyType({}), repr=False)"
+        "detail": {
+          "annotation": "ImageDetail | None",
+          "default": "None"
         },
-        "transport": {
-          "annotation": "Any",
+        "media_type": {
+          "annotation": "str",
+          "default": "'image/png'"
+        },
+        "url": {
+          "annotation": "str | None",
           "default": "None"
         }
       },
@@ -2656,29 +2623,80 @@
               "name": "self"
             },
             {
-              "annotation": "Mapping[str, EndpointConfig]",
-              "default": "(lambda: MappingProxyType({}))()",
-              "kind": "positional or keyword",
-              "name": "endpoints"
-            },
-            {
-              "annotation": "Callable[[str], EndpointConfig] | None",
+              "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "endpoint_resolver"
+              "name": "url"
             },
             {
-              "annotation": "Any",
+              "annotation": "bytes | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "transport"
+              "name": "data"
+            },
+            {
+              "annotation": "str",
+              "default": "'image/png'",
+              "kind": "positional or keyword",
+              "name": "media_type"
+            },
+            {
+              "annotation": "ImageDetail | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "detail"
             }
           ],
           "returns": "None",
-          "signature": "(self, endpoints: Mapping[str, EndpointConfig] = (lambda: MappingProxyType({}))(), endpoint_resolver: Callable[[str], EndpointConfig] | None = None, transport: Any = None) -> None",
+          "signature": "(self, url: str | None = None, data: bytes | None = None, media_type: str = 'image/png', detail: ImageDetail | None = None) -> None",
           "summary": ""
+        }
+      },
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Image content part inside a ``ChatMessage`` (exactly one of ``url`` or ``data``)."
+    },
+    "InferenceSpec": {
+      "bases": [],
+      "canonical_path": "sprint.engine._contracts.InferenceSpec",
+      "fields": {
+        "frequency_penalty": {
+          "annotation": "float | None",
+          "default": "None"
         },
-        "resolve_endpoint": {
+        "max_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "presence_penalty": {
+          "annotation": "float | None",
+          "default": "None"
+        },
+        "reasoning_effort": {
+          "annotation": "str | None",
+          "default": "None"
+        },
+        "seed": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "stop": {
+          "annotation": "tuple[str, ...] | None",
+          "default": "None"
+        },
+        "temperature": {
+          "annotation": "float | None",
+          "default": "None"
+        },
+        "top_p": {
+          "annotation": "float | None",
+          "default": "None"
+        }
+      },
+      "is_dataclass": true,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {
+        "__init__": {
           "parameters": [
             {
               "annotation": null,
@@ -2687,19 +2705,61 @@
               "name": "self"
             },
             {
-              "annotation": "str",
-              "default": null,
+              "annotation": "float | None",
+              "default": "None",
               "kind": "positional or keyword",
-              "name": "endpoint_id"
+              "name": "temperature"
+            },
+            {
+              "annotation": "float | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "top_p"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "max_tokens"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "reasoning_effort"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "seed"
+            },
+            {
+              "annotation": "float | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "frequency_penalty"
+            },
+            {
+              "annotation": "float | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "presence_penalty"
+            },
+            {
+              "annotation": "tuple[str, ...] | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "stop"
             }
           ],
-          "returns": "EndpointConfig",
-          "signature": "(self, endpoint_id: str) -> EndpointConfig",
-          "summary": "Resolve an ``endpoint_id`` from static ``endpoints`` or dynamic ``endpoint_resolver``."
+          "returns": "None",
+          "signature": "(self, temperature: float | None = None, top_p: float | None = None, max_tokens: int | None = None, reasoning_effort: str | None = None, seed: int | None = None, frequency_penalty: float | None = None, presence_penalty: float | None = None, stop: tuple[str, ...] | None = None) -> None",
+          "summary": ""
         }
       },
-      "source_path": "packages/engine/src/sprint/engine/gateway.py",
-      "summary": "Runtime gateway routing configuration injected into ``SprintEngine`` / ``ModelGateway``."
+      "source_path": "packages/engine/src/sprint/engine/_contracts.py",
+      "summary": "Immutable pure-JSON decoding specification owned by the engine."
     },
     "ListableTaskStorage": {
       "bases": [
@@ -2740,105 +2800,25 @@
       "source_path": "packages/engine/src/sprint/engine/storage.py",
       "summary": "Optional :class:`TaskStorage` extension for tenant-transparent task discovery."
     },
-    "ModelCallExchange": {
+    "ModelCapabilities": {
       "bases": [],
-      "canonical_path": "sprint.engine.gateway.ModelCallExchange",
+      "canonical_path": "sprint.engine.gateway.ModelCapabilities",
       "fields": {
-        "attempt_id": {
+        "model_id": {
           "annotation": "str",
           "default": null
         },
-        "attempt_no": {
-          "annotation": "int",
-          "default": null
+        "param_specs": {
+          "annotation": "Mapping[str, NumericRange | frozenset[str] | None] | None",
+          "default": "None"
         },
-        "candidate_id": {
+        "revision": {
           "annotation": "str | None",
           "default": "None"
         },
-        "elapsed_seconds": {
-          "annotation": "float",
-          "default": null
-        },
-        "endpoint_id": {
-          "annotation": "str",
-          "default": null
-        },
-        "error_code": {
-          "annotation": "str | None",
-          "default": "None"
-        },
-        "method": {
-          "annotation": "str",
-          "default": null
-        },
-        "model": {
-          "annotation": "str",
-          "default": null
-        },
-        "model_profile_id": {
-          "annotation": "str | None",
-          "default": "None"
-        },
-        "outcome": {
-          "annotation": "AttemptOutcome",
-          "default": null
-        },
-        "phase": {
-          "annotation": "ExecutionPhase",
-          "default": null
-        },
-        "provider_request_id": {
-          "annotation": "str | None",
-          "default": "None"
-        },
-        "request_body": {
-          "annotation": "str",
-          "default": null
-        },
-        "request_headers": {
-          "annotation": "Mapping[str, str]",
-          "default": null
-        },
-        "request_id": {
-          "annotation": "str",
-          "default": null
-        },
-        "response_body": {
-          "annotation": "str | None",
-          "default": null
-        },
-        "response_headers": {
-          "annotation": "Mapping[str, str]",
-          "default": null
-        },
-        "response_model": {
-          "annotation": "str | None",
-          "default": "None"
-        },
-        "response_status": {
-          "annotation": "int | None",
-          "default": null
-        },
-        "role": {
-          "annotation": "ModelRole",
-          "default": null
-        },
-        "run_id": {
-          "annotation": "str",
-          "default": null
-        },
-        "sample_id": {
-          "annotation": "str | None",
-          "default": "None"
-        },
-        "url": {
-          "annotation": "str",
-          "default": null
-        },
-        "usage": {
-          "annotation": "Usage",
-          "default": null
+        "supports_response_schema": {
+          "annotation": "bool",
+          "default": "True"
         }
       },
       "is_dataclass": true,
@@ -2857,166 +2837,116 @@
               "annotation": "str",
               "default": null,
               "kind": "positional or keyword",
-              "name": "run_id"
+              "name": "model_id"
             },
             {
-              "annotation": "ExecutionPhase",
-              "default": null,
+              "annotation": "bool",
+              "default": "True",
               "kind": "positional or keyword",
-              "name": "phase"
-            },
-            {
-              "annotation": "ModelRole",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "role"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "endpoint_id"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "model"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "request_id"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "attempt_id"
-            },
-            {
-              "annotation": "int",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "attempt_no"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "method"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "url"
-            },
-            {
-              "annotation": "Mapping[str, str]",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "request_headers"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "request_body"
-            },
-            {
-              "annotation": "int | None",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "response_status"
-            },
-            {
-              "annotation": "Mapping[str, str]",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "response_headers"
-            },
-            {
-              "annotation": "str | None",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "response_body"
-            },
-            {
-              "annotation": "Usage",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "usage"
-            },
-            {
-              "annotation": "float",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "elapsed_seconds"
-            },
-            {
-              "annotation": "AttemptOutcome",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "outcome"
+              "name": "supports_response_schema"
             },
             {
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "provider_request_id"
+              "name": "revision"
             },
             {
-              "annotation": "str | None",
+              "annotation": "Mapping[str, NumericRange | frozenset[str] | None] | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "model_profile_id"
-            },
-            {
-              "annotation": "str | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "candidate_id"
-            },
-            {
-              "annotation": "str | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "sample_id"
-            },
-            {
-              "annotation": "str | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "error_code"
-            },
-            {
-              "annotation": "str | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "response_model"
+              "name": "param_specs"
             }
           ],
           "returns": "None",
-          "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, endpoint_id: str, model: str, request_id: str, attempt_id: str, attempt_no: int, method: str, url: str, request_headers: Mapping[str, str], request_body: str, response_status: int | None, response_headers: Mapping[str, str], response_body: str | None, usage: Usage, elapsed_seconds: float, outcome: AttemptOutcome, provider_request_id: str | None = None, model_profile_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None, response_model: str | None = None) -> None",
+          "signature": "(self, model_id: str, supports_response_schema: bool = True, revision: str | None = None, param_specs: Mapping[str, NumericRange | frozenset[str] | None] | None = None) -> None",
           "summary": ""
         }
       },
       "source_path": "packages/engine/src/sprint/engine/gateway.py",
-      "summary": "Sanitized full HTTP exchange record emitted to an optional ``trace_sink``."
+      "summary": "Pure-data capability description returned by ``ModelGateway.describe(model_id)``."
     },
     "ModelGateway": {
-      "bases": [],
+      "bases": [
+        "Protocol"
+      ],
       "canonical_path": "sprint.engine.gateway.ModelGateway",
-      "fields": {
-        "config": {
-          "annotation": "GatewayConfig",
-          "default": null
+      "fields": {},
+      "is_dataclass": false,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {
+        "complete": {
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "self"
+            },
+            {
+              "annotation": "ModelRequest",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "request"
+            }
+          ],
+          "returns": "ModelResponse",
+          "signature": "(self, request: ModelRequest) -> ModelResponse",
+          "summary": ""
         },
-        "trace_sink": {
-          "annotation": "Callable[[ModelCallExchange], None] | None",
-          "default": null
+        "describe": {
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "self"
+            },
+            {
+              "annotation": "str",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "model_id"
+            }
+          ],
+          "returns": "ModelCapabilities",
+          "signature": "(self, model_id: str) -> ModelCapabilities",
+          "summary": ""
+        }
+      },
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Host-implemented, thread-safe model gateway port injected into ``SprintEngine``."
+    },
+    "ModelGatewayError": {
+      "bases": [
+        "Exception"
+      ],
+      "canonical_path": "sprint.engine.gateway.ModelGatewayError",
+      "fields": {
+        "attempt_count": {
+          "annotation": null,
+          "default": "attempt_count"
+        },
+        "elapsed_seconds": {
+          "annotation": null,
+          "default": "elapsed"
+        },
+        "error_code": {
+          "annotation": null,
+          "default": "error_code"
+        },
+        "http_status": {
+          "annotation": null,
+          "default": "http_status"
+        },
+        "provider_request_id": {
+          "annotation": null,
+          "default": "provider_request_id"
+        },
+        "usage": {
+          "annotation": null,
+          "default": "usage"
         }
       },
       "is_dataclass": false,
@@ -3032,191 +2962,106 @@
               "name": "self"
             },
             {
-              "annotation": "GatewayConfig | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "config"
-            },
-            {
-              "annotation": "Callable[[ModelCallExchange], None] | None",
-              "default": "None",
-              "kind": "keyword-only",
-              "name": "trace_sink"
-            }
-          ],
-          "returns": "None",
-          "signature": "(self, config: GatewayConfig | None = None, trace_sink: Callable[[ModelCallExchange], None] | None = None) -> None",
-          "summary": ""
-        },
-        "bind_profile": {
-          "parameters": [
-            {
-              "annotation": null,
+              "annotation": "str",
               "default": null,
               "kind": "positional or keyword",
-              "name": "self"
-            },
-            {
-              "annotation": "ModelProfile",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "profile"
-            },
-            {
-              "annotation": "Any",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "context"
-            },
-            {
-              "annotation": "ExecutionPhase",
-              "default": null,
-              "kind": "keyword-only",
-              "name": "phase"
-            },
-            {
-              "annotation": "ModelRole",
-              "default": null,
-              "kind": "keyword-only",
-              "name": "role"
+              "name": "message"
             },
             {
               "annotation": "str | None",
               "default": "None",
               "kind": "keyword-only",
-              "name": "candidate_id"
-            }
-          ],
-          "returns": "BaseLM",
-          "signature": "(self, profile: ModelProfile, context: Any, phase: ExecutionPhase, role: ModelRole, candidate_id: str | None = None) -> BaseLM",
-          "summary": "Create and bind a per-run ``dspy.LM`` for ``profile`` onto ``context``."
-        },
-        "create_template_lm": {
-          "parameters": [
-            {
-              "annotation": null,
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "self"
+              "name": "error_code"
             },
             {
-              "annotation": "ModelProfile",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "profile"
-            }
-          ],
-          "returns": "BaseLM",
-          "signature": "(self, profile: ModelProfile) -> BaseLM",
-          "summary": "Construct an unbound bindable ``dspy.LM`` template for ``profile`` (zero network I/O)."
-        },
-        "has_endpoint": {
-          "parameters": [
-            {
-              "annotation": null,
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "self"
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "keyword-only",
+              "name": "http_status"
             },
             {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "endpoint_id"
-            }
-          ],
-          "returns": "bool",
-          "signature": "(self, endpoint_id: str) -> bool",
-          "summary": "Return True when ``endpoint_id`` can be resolved from this gateway's config."
-        },
-        "resolve_endpoint": {
-          "parameters": [
-            {
-              "annotation": null,
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "self"
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "keyword-only",
+              "name": "provider_request_id"
             },
             {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "endpoint_id"
-            }
-          ],
-          "returns": "EndpointConfig",
-          "signature": "(self, endpoint_id: str) -> EndpointConfig",
-          "summary": "Resolve an ``EndpointConfig`` in memory without persisting URLs or credentials."
-        },
-        "validate_profile": {
-          "parameters": [
-            {
-              "annotation": null,
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "self"
+              "annotation": "TokenUsage | None",
+              "default": "None",
+              "kind": "keyword-only",
+              "name": "usage"
             },
             {
-              "annotation": "ModelProfile",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "profile"
+              "annotation": "int",
+              "default": "1",
+              "kind": "keyword-only",
+              "name": "attempt_count"
+            },
+            {
+              "annotation": "float | None",
+              "default": "None",
+              "kind": "keyword-only",
+              "name": "elapsed_seconds"
             }
           ],
-          "returns": "tuple[str, ...]",
-          "signature": "(self, profile: ModelProfile) -> tuple[str, ...]",
-          "summary": "Read-only preflight check returning error messages (empty tuple when valid)."
+          "returns": "None",
+          "signature": "(self, message: str, error_code: str | None = None, http_status: int | None = None, provider_request_id: str | None = None, usage: TokenUsage | None = None, attempt_count: int = 1, elapsed_seconds: float | None = None) -> None",
+          "summary": ""
         }
       },
       "source_path": "packages/engine/src/sprint/engine/gateway.py",
-      "summary": "Engine-owned built-in model gateway on top of ``dspy.lm15`` (zero new dependencies)."
+      "summary": "Infrastructure/provider error raised by a host ``ModelGateway.complete`` implementation."
     },
-    "ModelProfile": {
+    "ModelRequest": {
       "bases": [],
-      "canonical_path": "sprint.engine._contracts.ModelProfile",
+      "canonical_path": "sprint.engine.gateway.ModelRequest",
       "fields": {
-        "adapter_strategy": {
+        "cancelled": {
+          "annotation": "Callable[[], bool] | None",
+          "default": "None"
+        },
+        "candidate_id": {
           "annotation": "str | None",
           "default": "None"
         },
-        "endpoint_id": {
+        "inference": {
+          "annotation": "InferenceSpec",
+          "default": "field(default_factory=InferenceSpec)"
+        },
+        "messages": {
+          "annotation": "tuple[ChatMessage, ...]",
+          "default": null
+        },
+        "model_id": {
           "annotation": "str",
           "default": null
         },
-        "extra_options": {
-          "annotation": "Mapping[str, Any]",
-          "default": "field(default_factory=lambda: MappingProxyType({}))"
-        },
-        "max_tokens": {
-          "annotation": "int | None",
+        "phase": {
+          "annotation": "ExecutionPhase | None",
           "default": "None"
         },
-        "model": {
-          "annotation": "str",
-          "default": null
-        },
-        "model_fingerprint": {
-          "annotation": "str",
-          "default": null
-        },
-        "profile_id": {
-          "annotation": "str",
-          "default": null
-        },
-        "reasoning_effort": {
+        "request_id": {
           "annotation": "str | None",
           "default": "None"
         },
-        "seed": {
-          "annotation": "int | None",
+        "response_format": {
+          "annotation": "ResponseFormatMode",
+          "default": "'text'"
+        },
+        "response_schema": {
+          "annotation": "Mapping[str, Any] | None",
           "default": "None"
         },
-        "temperature": {
-          "annotation": "float | None",
+        "role": {
+          "annotation": "ModelRole | None",
           "default": "None"
         },
-        "top_p": {
-          "annotation": "float | None",
+        "run_id": {
+          "annotation": "str | None",
+          "default": "None"
+        },
+        "sample_id": {
+          "annotation": "str | None",
           "default": "None"
         }
       },
@@ -3236,70 +3081,268 @@
               "annotation": "str",
               "default": null,
               "kind": "positional or keyword",
-              "name": "profile_id"
+              "name": "model_id"
             },
             {
-              "annotation": "str",
+              "annotation": "tuple[ChatMessage, ...]",
               "default": null,
               "kind": "positional or keyword",
-              "name": "endpoint_id"
+              "name": "messages"
             },
             {
-              "annotation": "str",
-              "default": null,
+              "annotation": "InferenceSpec",
+              "default": "InferenceSpec()",
               "kind": "positional or keyword",
-              "name": "model"
+              "name": "inference"
             },
             {
-              "annotation": "float | None",
+              "annotation": "ResponseFormatMode",
+              "default": "'text'",
+              "kind": "positional or keyword",
+              "name": "response_format"
+            },
+            {
+              "annotation": "Mapping[str, Any] | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "temperature"
-            },
-            {
-              "annotation": "float | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "top_p"
-            },
-            {
-              "annotation": "int | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "max_tokens"
+              "name": "response_schema"
             },
             {
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "reasoning_effort"
-            },
-            {
-              "annotation": "int | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "seed"
+              "name": "run_id"
             },
             {
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "adapter_strategy"
+              "name": "request_id"
             },
             {
-              "annotation": "Mapping[str, Any]",
-              "default": "(lambda: MappingProxyType({}))()",
+              "annotation": "ExecutionPhase | None",
+              "default": "None",
               "kind": "positional or keyword",
-              "name": "extra_options"
+              "name": "phase"
+            },
+            {
+              "annotation": "ModelRole | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "role"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "candidate_id"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "sample_id"
+            },
+            {
+              "annotation": "Callable[[], bool] | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "cancelled"
             }
           ],
           "returns": "None",
-          "signature": "(self, profile_id: str, endpoint_id: str, model: str, temperature: float | None = None, top_p: float | None = None, max_tokens: int | None = None, reasoning_effort: str | None = None, seed: int | None = None, adapter_strategy: str | None = None, extra_options: Mapping[str, Any] = (lambda: MappingProxyType({}))()) -> None",
+          "signature": "(self, model_id: str, messages: tuple[ChatMessage, ...], inference: InferenceSpec = InferenceSpec(), response_format: ResponseFormatMode = 'text', response_schema: Mapping[str, Any] | None = None, run_id: str | None = None, request_id: str | None = None, phase: ExecutionPhase | None = None, role: ModelRole | None = None, candidate_id: str | None = None, sample_id: str | None = None, cancelled: Callable[[], bool] | None = None) -> None",
           "summary": ""
         }
       },
-      "source_path": "packages/engine/src/sprint/engine/_contracts.py",
-      "summary": "Immutable declarative model behavioral specification without credentials or URLs."
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Thread-safe model invocation request sent to ``ModelGateway.complete``."
+    },
+    "ModelRequestCancelled": {
+      "bases": [
+        "Exception"
+      ],
+      "canonical_path": "sprint.engine.gateway.ModelRequestCancelled",
+      "fields": {
+        "request_id": {
+          "annotation": null,
+          "default": "request_id"
+        }
+      },
+      "is_dataclass": false,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {
+        "__init__": {
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "self"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "request_id"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "message"
+            }
+          ],
+          "returns": "None",
+          "signature": "(self, request_id: str | None = None, message: str | None = None) -> None",
+          "summary": ""
+        }
+      },
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Raised when an outbound request is aborted due to cooperative cancellation."
+    },
+    "ModelResponse": {
+      "bases": [],
+      "canonical_path": "sprint.engine.gateway.ModelResponse",
+      "fields": {
+        "attempt_count": {
+          "annotation": "int",
+          "default": "1"
+        },
+        "elapsed_seconds": {
+          "annotation": "float | None",
+          "default": "None"
+        },
+        "http_status": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "provider_request_id": {
+          "annotation": "str | None",
+          "default": "None"
+        },
+        "response_model": {
+          "annotation": "str | None",
+          "default": "None"
+        },
+        "text": {
+          "annotation": "str",
+          "default": null
+        },
+        "usage": {
+          "annotation": "TokenUsage | None",
+          "default": "None"
+        }
+      },
+      "is_dataclass": true,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {
+        "__init__": {
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "self"
+            },
+            {
+              "annotation": "str",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "text"
+            },
+            {
+              "annotation": "TokenUsage | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "usage"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "provider_request_id"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "response_model"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "http_status"
+            },
+            {
+              "annotation": "int",
+              "default": "1",
+              "kind": "positional or keyword",
+              "name": "attempt_count"
+            },
+            {
+              "annotation": "float | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "elapsed_seconds"
+            }
+          ],
+          "returns": "None",
+          "signature": "(self, text: str, usage: TokenUsage | None = None, provider_request_id: str | None = None, response_model: str | None = None, http_status: int | None = None, attempt_count: int = 1, elapsed_seconds: float | None = None) -> None",
+          "summary": ""
+        }
+      },
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Result returned by ``ModelGateway.complete``."
+    },
+    "NumericRange": {
+      "bases": [],
+      "canonical_path": "sprint.engine.gateway.NumericRange",
+      "fields": {
+        "max": {
+          "annotation": "float | None",
+          "default": "None"
+        },
+        "min": {
+          "annotation": "float | None",
+          "default": "None"
+        }
+      },
+      "is_dataclass": true,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {
+        "__init__": {
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "self"
+            },
+            {
+              "annotation": "float | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "min"
+            },
+            {
+              "annotation": "float | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "max"
+            }
+          ],
+          "returns": "None",
+          "signature": "(self, min: float | None = None, max: float | None = None) -> None",
+          "summary": ""
+        }
+      },
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Inclusive numeric bounds declared by a host gateway for an inference parameter."
     },
     "ObserverConfig": {
       "bases": [],
@@ -3307,10 +3350,6 @@
       "fields": {
         "event_handler": {
           "annotation": "Callable[[Any], None] | None",
-          "default": "None"
-        },
-        "trace_sink": {
-          "annotation": "Callable[[ModelCallExchange], None] | None",
           "default": "None"
         }
       },
@@ -3331,21 +3370,15 @@
               "default": "None",
               "kind": "positional or keyword",
               "name": "event_handler"
-            },
-            {
-              "annotation": "Callable[[ModelCallExchange], None] | None",
-              "default": "None",
-              "kind": "positional or keyword",
-              "name": "trace_sink"
             }
           ],
           "returns": "None",
-          "signature": "(self, event_handler: Callable[[Any], None] | None = None, trace_sink: Callable[[ModelCallExchange], None] | None = None) -> None",
+          "signature": "(self, event_handler: Callable[[Any], None] | None = None) -> None",
           "summary": ""
         }
       },
       "source_path": "packages/engine/src/sprint/engine/_engine.py",
-      "summary": "Optional observability hooks for engine events and sanitized gateway exchanges."
+      "summary": "Optional observability hooks for engine events."
     },
     "OptimizationPlan": {
       "bases": [],
@@ -3375,11 +3408,11 @@
           "annotation": "Literal['search', 'run']",
           "default": null
         },
-        "model_profile_digest": {
+        "model_fingerprint": {
           "annotation": "str | None",
           "default": "None"
         },
-        "model_profile_id": {
+        "model_id": {
           "annotation": "str | None",
           "default": "None"
         },
@@ -3391,7 +3424,11 @@
           "annotation": "str",
           "default": null
         },
-        "reflection_profile_id": {
+        "reflection_model_fingerprint": {
+          "annotation": "str | None",
+          "default": "None"
+        },
+        "reflection_model_id": {
           "annotation": "str | None",
           "default": "None"
         },
@@ -3494,19 +3531,25 @@
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "model_profile_id"
+              "name": "model_id"
             },
             {
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "model_profile_digest"
+              "name": "model_fingerprint"
             },
             {
               "annotation": "str | None",
               "default": "None",
               "kind": "positional or keyword",
-              "name": "reflection_profile_id"
+              "name": "reflection_model_id"
+            },
+            {
+              "annotation": "str | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "reflection_model_fingerprint"
             },
             {
               "annotation": "int",
@@ -3522,7 +3565,7 @@
             }
           ],
           "returns": "None",
-          "signature": "(self, ok: bool, errors: tuple[str, ...], warnings: tuple[str, ...], task_id: str, revision: int, dataset_version: str, program_id: str, mode: Literal['search', 'run'], baseline_reuse: BaselineReusePlan, budget: BudgetPlan, spec_id: str | None = None, model_profile_id: str | None = None, model_profile_digest: str | None = None, reflection_profile_id: str | None = None, estimated_task_calls: int = 0, _executor: Callable[[ExecutionControl | None], Any] | None = None) -> None",
+          "signature": "(self, ok: bool, errors: tuple[str, ...], warnings: tuple[str, ...], task_id: str, revision: int, dataset_version: str, program_id: str, mode: Literal['search', 'run'], baseline_reuse: BaselineReusePlan, budget: BudgetPlan, spec_id: str | None = None, model_id: str | None = None, model_fingerprint: str | None = None, reflection_model_id: str | None = None, reflection_model_fingerprint: str | None = None, estimated_task_calls: int = 0, _executor: Callable[[ExecutionControl | None], Any] | None = None) -> None",
           "summary": ""
         },
         "execute": {
@@ -3677,11 +3720,11 @@
       "bases": [],
       "canonical_path": "sprint.engine._contracts.Program",
       "fields": {
-        "model_profile_digest": {
-          "annotation": "str",
-          "default": null
+        "inference": {
+          "annotation": "InferenceSpec",
+          "default": "field(default_factory=InferenceSpec)"
         },
-        "model_profile_id": {
+        "model_id": {
           "annotation": "str",
           "default": null
         },
@@ -3726,28 +3769,28 @@
               "annotation": "str",
               "default": null,
               "kind": "positional or keyword",
-              "name": "model_profile_id"
-            },
-            {
-              "annotation": "str",
-              "default": null,
-              "kind": "positional or keyword",
               "name": "spec_digest"
             },
             {
               "annotation": "str",
               "default": null,
               "kind": "positional or keyword",
-              "name": "model_profile_digest"
+              "name": "model_id"
+            },
+            {
+              "annotation": "InferenceSpec",
+              "default": "InferenceSpec()",
+              "kind": "positional or keyword",
+              "name": "inference"
             }
           ],
           "returns": "None",
-          "signature": "(self, program_id: str, spec_id: str, model_profile_id: str, spec_digest: str, model_profile_digest: str) -> None",
+          "signature": "(self, program_id: str, spec_id: str, spec_digest: str, model_id: str, inference: InferenceSpec = InferenceSpec()) -> None",
           "summary": ""
         }
       },
       "source_path": "packages/engine/src/sprint/engine/_contracts.py",
-      "summary": "Immutable executable unit binding a ClassificationSpec and ModelProfile."
+      "summary": "Immutable executable unit binding a ClassificationSpec, model_id, and InferenceSpec."
     },
     "ReviewDecision": {
       "bases": [],
@@ -4223,10 +4266,6 @@
           "annotation": "ModelGateway | None",
           "default": "None"
         },
-        "models": {
-          "annotation": "ModelRegistry",
-          "default": null
-        },
         "observer": {
           "annotation": null,
           "default": "observer or ObserverConfig()"
@@ -4263,7 +4302,7 @@
               "name": "storage"
             },
             {
-              "annotation": "GatewayConfig | ModelGateway | None",
+              "annotation": "ModelGateway | None",
               "default": "None",
               "kind": "keyword-only",
               "name": "gateway"
@@ -4288,12 +4327,12 @@
             }
           ],
           "returns": "None",
-          "signature": "(self, storage: TaskStorage | None = None, gateway: GatewayConfig | ModelGateway | None = None, runtime: RuntimeConfig | None = None, observer: ObserverConfig | None = None, factories: Any = None) -> None",
+          "signature": "(self, storage: TaskStorage | None = None, gateway: ModelGateway | None = None, runtime: RuntimeConfig | None = None, observer: ObserverConfig | None = None, factories: Any = None) -> None",
           "summary": ""
         }
       },
       "source_path": "packages/engine/src/sprint/engine/_engine.py",
-      "summary": "Unified v0.2 entrypoint managing declarative models, tasks, and two-stage plans."
+      "summary": "Unified v0.2 entrypoint managing tasks, programs, and two-stage plans."
     },
     "TargetSignal": {
       "bases": [],
@@ -4379,10 +4418,6 @@
         },
         "diagnostics": {
           "annotation": "TaskDiagnostics",
-          "default": null
-        },
-        "models": {
-          "annotation": "TaskModels",
           "default": null
         },
         "programs": {
@@ -4697,10 +4732,16 @@
               "name": "optimizer"
             },
             {
-              "annotation": "str | ModelProfile | None",
+              "annotation": "str | None",
               "default": "None",
               "kind": "keyword-only",
-              "name": "reflection_profile"
+              "name": "reflection_model_id"
+            },
+            {
+              "annotation": "InferenceSpec | None",
+              "default": "None",
+              "kind": "keyword-only",
+              "name": "reflection_inference"
             },
             {
               "annotation": "str | None",
@@ -4722,7 +4763,7 @@
             }
           ],
           "returns": "Any",
-          "signature": "(self, program_id: str, mode: str = 'search', optimizer: GEPAConfig | None = None, reflection_profile: str | ModelProfile | None = None, baseline_evaluation: str | None = 'auto', sample_plan: Any = None, stop_condition: Any = None) -> Any",
+          "signature": "(self, program_id: str, mode: str = 'search', optimizer: GEPAConfig | None = None, reflection_model_id: str | None = None, reflection_inference: InferenceSpec | None = None, baseline_evaluation: str | None = 'auto', sample_plan: Any = None, stop_condition: Any = None) -> Any",
           "summary": "Build a read-only ``OptimizationPlan`` pinned to this task's revision."
         },
         "refresh": {
@@ -4917,6 +4958,148 @@
       },
       "source_path": "packages/engine/src/sprint/engine/storage.py",
       "summary": "Low-level storage protocol implemented by business adapters."
+    },
+    "TextContent": {
+      "bases": [],
+      "canonical_path": "sprint.engine.gateway.TextContent",
+      "fields": {
+        "text": {
+          "annotation": "str",
+          "default": null
+        }
+      },
+      "is_dataclass": true,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {
+        "__init__": {
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "self"
+            },
+            {
+              "annotation": "str",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "text"
+            }
+          ],
+          "returns": "None",
+          "signature": "(self, text: str) -> None",
+          "summary": ""
+        }
+      },
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Plain text content part inside a ``ChatMessage``."
+    },
+    "TokenUsage": {
+      "bases": [],
+      "canonical_path": "sprint.engine.gateway.TokenUsage",
+      "fields": {
+        "cache_read_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "cache_write_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "input_audio_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "input_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "output_audio_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "output_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "reasoning_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        },
+        "total_tokens": {
+          "annotation": "int | None",
+          "default": "None"
+        }
+      },
+      "is_dataclass": true,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {
+        "__init__": {
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "self"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "input_tokens"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "output_tokens"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "total_tokens"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "cache_read_tokens"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "cache_write_tokens"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "reasoning_tokens"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "input_audio_tokens"
+            },
+            {
+              "annotation": "int | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "output_audio_tokens"
+            }
+          ],
+          "returns": "None",
+          "signature": "(self, input_tokens: int | None = None, output_tokens: int | None = None, total_tokens: int | None = None, cache_read_tokens: int | None = None, cache_write_tokens: int | None = None, reasoning_tokens: int | None = None, input_audio_tokens: int | None = None, output_audio_tokens: int | None = None) -> None",
+          "summary": ""
+        }
+      },
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Canonical provider-agnostic token usage (parts-of semantics matching lm15)."
     },
     "compare_reports": {
       "canonical_path": "sprint.engine.metrics.compare_reports",
@@ -5888,16 +6071,22 @@
               "name": "spec"
             },
             {
-              "annotation": "ModelProfile",
+              "annotation": "str",
               "default": null,
               "kind": "positional or keyword",
-              "name": "model_profile"
+              "name": "model_id"
+            },
+            {
+              "annotation": "InferenceSpec | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "inference"
             }
           ],
           "returns": "Program",
-          "signature": "(program_id: str, spec: ClassificationSpec, model_profile: ModelProfile) -> Program",
+          "signature": "(program_id: str, spec: ClassificationSpec, model_id: str, inference: InferenceSpec | None = None) -> Program",
           "source_path": "packages/engine/src/sprint/engine/assets.py",
-          "summary": "Bind an immutable ClassificationSpec and ModelProfile into an executable Program."
+          "summary": "Bind an immutable ClassificationSpec, model_id, and InferenceSpec into a Program."
         },
         "build_verification_cases": {
           "canonical_path": "sprint.engine.assets.build_verification_cases",
@@ -9368,23 +9557,26 @@
       "exports": [
         "AttemptLedger",
         "AttemptRecord",
-        "AuthHeaderMode",
-        "BoundGatewayEngine",
-        "EndpointConfig",
-        "EndpointProtocol",
-        "GatewayConfig",
-        "GatewayEngine",
-        "ModelCallExchange",
+        "ChatMessage",
+        "ImageContent",
+        "ModelCapabilities",
         "ModelGateway",
+        "ModelGatewayError",
+        "ModelRequest",
         "ModelRequestCancelled",
+        "ModelResponse",
         "ModelStatistics",
-        "PathMode",
+        "NumericRange",
+        "TextContent",
         "TokenCount",
+        "TokenUsage",
         "USAGE_FIELDS",
         "bind_lm",
+        "compute_model_fingerprint",
+        "create_template_lm",
         "is_bindable_engine",
-        "sanitize_headers",
-        "summarize_attempts"
+        "summarize_attempts",
+        "validate_inference"
       ],
       "source_path": "packages/engine/src/sprint/engine/gateway.py",
       "symbols": {
@@ -9509,6 +9701,10 @@
           "bases": [],
           "canonical_path": "sprint.engine.gateway.AttemptRecord",
           "fields": {
+            "attempt_count": {
+              "annotation": "int",
+              "default": "1"
+            },
             "attempt_id": {
               "annotation": "str",
               "default": null
@@ -9541,7 +9737,7 @@
               "annotation": "str",
               "default": null
             },
-            "model_profile_id": {
+            "model_id": {
               "annotation": "str | None",
               "default": "None"
             },
@@ -9578,7 +9774,7 @@
               "default": "None"
             },
             "usage": {
-              "annotation": "Usage",
+              "annotation": "TokenUsage",
               "default": null
             }
           },
@@ -9643,7 +9839,7 @@
                   "name": "outcome"
                 },
                 {
-                  "annotation": "Usage",
+                  "annotation": "TokenUsage",
                   "default": null,
                   "kind": "positional or keyword",
                   "name": "usage"
@@ -9694,36 +9890,212 @@
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "model_profile_id"
+                  "name": "model_id"
                 },
                 {
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
                   "name": "response_model"
+                },
+                {
+                  "annotation": "int",
+                  "default": "1",
+                  "kind": "positional or keyword",
+                  "name": "attempt_count"
                 }
               ],
               "returns": "None",
-              "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, model: str, request_id: str, attempt_id: str, attempt_no: int, outcome: AttemptOutcome, usage: Usage, elapsed_seconds: float, provider_request_id: str | None = None, call_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None, http_status: int | None = None, model_profile_id: str | None = None, response_model: str | None = None) -> None",
+              "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, model: str, request_id: str, attempt_id: str, attempt_no: int, outcome: AttemptOutcome, usage: TokenUsage, elapsed_seconds: float, provider_request_id: str | None = None, call_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None, http_status: int | None = None, model_id: str | None = None, response_model: str | None = None, attempt_count: int = 1) -> None",
               "summary": ""
             }
           },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "Per-attempt gateway metering record reported via ``on_attempt`` (no raw prompts)."
+          "summary": "Logical gateway request metering record reported via ``on_attempt`` (no raw prompts)."
         },
-        "AuthHeaderMode": {
-          "annotation": null,
-          "canonical_path": "sprint.engine.gateway.AuthHeaderMode",
-          "kind": "attribute",
+        "ChatMessage": {
+          "bases": [],
+          "canonical_path": "sprint.engine.gateway.ChatMessage",
+          "fields": {
+            "content": {
+              "annotation": "str | tuple[TextContent | ImageContent, ...]",
+              "default": null
+            },
+            "role": {
+              "annotation": "ChatRole",
+              "default": null
+            }
+          },
+          "is_dataclass": true,
+          "is_enum": false,
+          "kind": "class",
+          "methods": {
+            "__init__": {
+              "parameters": [
+                {
+                  "annotation": null,
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "self"
+                },
+                {
+                  "annotation": "ChatRole",
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "role"
+                },
+                {
+                  "annotation": "str | tuple[TextContent | ImageContent, ...]",
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "content"
+                }
+              ],
+              "returns": "None",
+              "signature": "(self, role: ChatRole, content: str | tuple[TextContent | ImageContent, ...]) -> None",
+              "summary": ""
+            }
+          },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "",
-          "value": "Literal['bearer', 'api-key']"
+          "summary": "Provider-agnostic chat message passed to ``ModelGateway.complete``."
         },
-        "BoundGatewayEngine": {
+        "ImageContent": {
+          "bases": [],
+          "canonical_path": "sprint.engine.gateway.ImageContent",
+          "fields": {
+            "data": {
+              "annotation": "bytes | None",
+              "default": "None"
+            },
+            "detail": {
+              "annotation": "ImageDetail | None",
+              "default": "None"
+            },
+            "media_type": {
+              "annotation": "str",
+              "default": "'image/png'"
+            },
+            "url": {
+              "annotation": "str | None",
+              "default": "None"
+            }
+          },
+          "is_dataclass": true,
+          "is_enum": false,
+          "kind": "class",
+          "methods": {
+            "__init__": {
+              "parameters": [
+                {
+                  "annotation": null,
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "self"
+                },
+                {
+                  "annotation": "str | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "url"
+                },
+                {
+                  "annotation": "bytes | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "data"
+                },
+                {
+                  "annotation": "str",
+                  "default": "'image/png'",
+                  "kind": "positional or keyword",
+                  "name": "media_type"
+                },
+                {
+                  "annotation": "ImageDetail | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "detail"
+                }
+              ],
+              "returns": "None",
+              "signature": "(self, url: str | None = None, data: bytes | None = None, media_type: str = 'image/png', detail: ImageDetail | None = None) -> None",
+              "summary": ""
+            }
+          },
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Image content part inside a ``ChatMessage`` (exactly one of ``url`` or ``data``)."
+        },
+        "ModelCapabilities": {
+          "bases": [],
+          "canonical_path": "sprint.engine.gateway.ModelCapabilities",
+          "fields": {
+            "model_id": {
+              "annotation": "str",
+              "default": null
+            },
+            "param_specs": {
+              "annotation": "Mapping[str, NumericRange | frozenset[str] | None] | None",
+              "default": "None"
+            },
+            "revision": {
+              "annotation": "str | None",
+              "default": "None"
+            },
+            "supports_response_schema": {
+              "annotation": "bool",
+              "default": "True"
+            }
+          },
+          "is_dataclass": true,
+          "is_enum": false,
+          "kind": "class",
+          "methods": {
+            "__init__": {
+              "parameters": [
+                {
+                  "annotation": null,
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "self"
+                },
+                {
+                  "annotation": "str",
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "model_id"
+                },
+                {
+                  "annotation": "bool",
+                  "default": "True",
+                  "kind": "positional or keyword",
+                  "name": "supports_response_schema"
+                },
+                {
+                  "annotation": "str | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "revision"
+                },
+                {
+                  "annotation": "Mapping[str, NumericRange | frozenset[str] | None] | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "param_specs"
+                }
+              ],
+              "returns": "None",
+              "signature": "(self, model_id: str, supports_response_schema: bool = True, revision: str | None = None, param_specs: Mapping[str, NumericRange | frozenset[str] | None] | None = None) -> None",
+              "summary": ""
+            }
+          },
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Pure-data capability description returned by ``ModelGateway.describe(model_id)``."
+        },
+        "ModelGateway": {
           "bases": [
             "Protocol"
           ],
-          "canonical_path": "sprint.engine.gateway.BoundGatewayEngine",
+          "canonical_path": "sprint.engine.gateway.ModelGateway",
           "fields": {},
           "is_dataclass": false,
           "is_enum": false,
@@ -9738,197 +10110,17 @@
                   "name": "self"
                 },
                 {
-                  "annotation": "Request",
+                  "annotation": "ModelRequest",
                   "default": null,
                   "kind": "positional or keyword",
                   "name": "request"
                 }
               ],
-              "returns": "Response",
-              "signature": "(self, request: Request) -> Response",
-              "summary": ""
-            }
-          },
-          "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "Per-run DSPy engine interface returned by :meth:`GatewayEngine.bind`."
-        },
-        "EndpointConfig": {
-          "bases": [],
-          "canonical_path": "sprint.engine.gateway.EndpointConfig",
-          "fields": {
-            "api_key": {
-              "annotation": "str | Callable[[], str] | None",
-              "default": "field(default=None, repr=False)"
-            },
-            "api_version": {
-              "annotation": "str | None",
-              "default": "None"
-            },
-            "auth_header": {
-              "annotation": "AuthHeaderMode",
-              "default": "'bearer'"
-            },
-            "base_url": {
-              "annotation": "str",
-              "default": null
-            },
-            "default_headers": {
-              "annotation": "Mapping[str, str]",
-              "default": "field(default_factory=lambda: MappingProxyType({}), repr=False)"
-            },
-            "max_retries": {
-              "annotation": "int",
-              "default": "3"
-            },
-            "path_mode": {
-              "annotation": "PathMode",
-              "default": "'direct'"
-            },
-            "protocol": {
-              "annotation": "EndpointProtocol",
-              "default": null
-            },
-            "timeout": {
-              "annotation": "float",
-              "default": "60.0"
-            }
-          },
-          "is_dataclass": true,
-          "is_enum": false,
-          "kind": "class",
-          "methods": {
-            "__init__": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "EndpointProtocol",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "protocol"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "base_url"
-                },
-                {
-                  "annotation": "str | Callable[[], str] | None",
-                  "default": "None",
-                  "kind": "positional or keyword",
-                  "name": "api_key"
-                },
-                {
-                  "annotation": "PathMode",
-                  "default": "'direct'",
-                  "kind": "positional or keyword",
-                  "name": "path_mode"
-                },
-                {
-                  "annotation": "str | None",
-                  "default": "None",
-                  "kind": "positional or keyword",
-                  "name": "api_version"
-                },
-                {
-                  "annotation": "AuthHeaderMode",
-                  "default": "'bearer'",
-                  "kind": "positional or keyword",
-                  "name": "auth_header"
-                },
-                {
-                  "annotation": "Mapping[str, str]",
-                  "default": "(lambda: MappingProxyType({}))()",
-                  "kind": "positional or keyword",
-                  "name": "default_headers"
-                },
-                {
-                  "annotation": "float",
-                  "default": "60.0",
-                  "kind": "positional or keyword",
-                  "name": "timeout"
-                },
-                {
-                  "annotation": "int",
-                  "default": "3",
-                  "kind": "positional or keyword",
-                  "name": "max_retries"
-                }
-              ],
-              "returns": "None",
-              "signature": "(self, protocol: EndpointProtocol, base_url: str, api_key: str | Callable[[], str] | None = None, path_mode: PathMode = 'direct', api_version: str | None = None, auth_header: AuthHeaderMode = 'bearer', default_headers: Mapping[str, str] = (lambda: MappingProxyType({}))(), timeout: float = 60.0, max_retries: int = 3) -> None",
-              "summary": ""
-            }
-          },
-          "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "Runtime-only endpoint routing and credential config (never persisted in TaskStorage)."
-        },
-        "EndpointProtocol": {
-          "annotation": null,
-          "canonical_path": "sprint.engine.gateway.EndpointProtocol",
-          "kind": "attribute",
-          "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "",
-          "value": "Literal['openai-chat', 'openai-responses', 'azure-openai']"
-        },
-        "GatewayConfig": {
-          "bases": [],
-          "canonical_path": "sprint.engine.gateway.GatewayConfig",
-          "fields": {
-            "endpoint_resolver": {
-              "annotation": "Callable[[str], EndpointConfig] | None",
-              "default": "None"
-            },
-            "endpoints": {
-              "annotation": "Mapping[str, EndpointConfig]",
-              "default": "field(default_factory=lambda: MappingProxyType({}), repr=False)"
-            },
-            "transport": {
-              "annotation": "Any",
-              "default": "None"
-            }
-          },
-          "is_dataclass": true,
-          "is_enum": false,
-          "kind": "class",
-          "methods": {
-            "__init__": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "Mapping[str, EndpointConfig]",
-                  "default": "(lambda: MappingProxyType({}))()",
-                  "kind": "positional or keyword",
-                  "name": "endpoints"
-                },
-                {
-                  "annotation": "Callable[[str], EndpointConfig] | None",
-                  "default": "None",
-                  "kind": "positional or keyword",
-                  "name": "endpoint_resolver"
-                },
-                {
-                  "annotation": "Any",
-                  "default": "None",
-                  "kind": "positional or keyword",
-                  "name": "transport"
-                }
-              ],
-              "returns": "None",
-              "signature": "(self, endpoints: Mapping[str, EndpointConfig] = (lambda: MappingProxyType({}))(), endpoint_resolver: Callable[[str], EndpointConfig] | None = None, transport: Any = None) -> None",
+              "returns": "ModelResponse",
+              "signature": "(self, request: ModelRequest) -> ModelResponse",
               "summary": ""
             },
-            "resolve_endpoint": {
+            "describe": {
               "parameters": [
                 {
                   "annotation": null,
@@ -9940,28 +10132,53 @@
                   "annotation": "str",
                   "default": null,
                   "kind": "positional or keyword",
-                  "name": "endpoint_id"
+                  "name": "model_id"
                 }
               ],
-              "returns": "EndpointConfig",
-              "signature": "(self, endpoint_id: str) -> EndpointConfig",
-              "summary": "Resolve an ``endpoint_id`` from static ``endpoints`` or dynamic ``endpoint_resolver``."
+              "returns": "ModelCapabilities",
+              "signature": "(self, model_id: str) -> ModelCapabilities",
+              "summary": ""
             }
           },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "Runtime gateway routing configuration injected into ``SprintEngine`` / ``ModelGateway``."
+          "summary": "Host-implemented, thread-safe model gateway port injected into ``SprintEngine``."
         },
-        "GatewayEngine": {
+        "ModelGatewayError": {
           "bases": [
-            "Protocol"
+            "Exception"
           ],
-          "canonical_path": "sprint.engine.gateway.GatewayEngine",
-          "fields": {},
+          "canonical_path": "sprint.engine.gateway.ModelGatewayError",
+          "fields": {
+            "attempt_count": {
+              "annotation": null,
+              "default": "attempt_count"
+            },
+            "elapsed_seconds": {
+              "annotation": null,
+              "default": "elapsed"
+            },
+            "error_code": {
+              "annotation": null,
+              "default": "error_code"
+            },
+            "http_status": {
+              "annotation": null,
+              "default": "http_status"
+            },
+            "provider_request_id": {
+              "annotation": null,
+              "default": "provider_request_id"
+            },
+            "usage": {
+              "annotation": null,
+              "default": "usage"
+            }
+          },
           "is_dataclass": false,
           "is_enum": false,
           "kind": "class",
           "methods": {
-            "bind": {
+            "__init__": {
               "parameters": [
                 {
                   "annotation": null,
@@ -9972,159 +10189,105 @@
                 {
                   "annotation": "str",
                   "default": null,
-                  "kind": "keyword-only",
-                  "name": "run_id"
-                },
-                {
-                  "annotation": "ExecutionPhase",
-                  "default": null,
-                  "kind": "keyword-only",
-                  "name": "phase"
-                },
-                {
-                  "annotation": "ModelRole",
-                  "default": null,
-                  "kind": "keyword-only",
-                  "name": "role"
+                  "kind": "positional or keyword",
+                  "name": "message"
                 },
                 {
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "keyword-only",
-                  "name": "candidate_id"
+                  "name": "error_code"
                 },
                 {
-                  "annotation": "Callable[[], bool]",
-                  "default": null,
+                  "annotation": "int | None",
+                  "default": "None",
                   "kind": "keyword-only",
-                  "name": "cancelled"
+                  "name": "http_status"
                 },
                 {
-                  "annotation": "Callable[[str], None]",
-                  "default": null,
+                  "annotation": "str | None",
+                  "default": "None",
                   "kind": "keyword-only",
-                  "name": "on_cancel"
+                  "name": "provider_request_id"
                 },
                 {
-                  "annotation": "Callable[[AttemptRecord], None]",
-                  "default": null,
+                  "annotation": "TokenUsage | None",
+                  "default": "None",
                   "kind": "keyword-only",
-                  "name": "on_attempt"
+                  "name": "usage"
                 },
                 {
-                  "annotation": "Callable[[Exception], None]",
-                  "default": null,
+                  "annotation": "int",
+                  "default": "1",
                   "kind": "keyword-only",
-                  "name": "on_failure"
+                  "name": "attempt_count"
+                },
+                {
+                  "annotation": "float | None",
+                  "default": "None",
+                  "kind": "keyword-only",
+                  "name": "elapsed_seconds"
                 }
               ],
-              "returns": "BoundGatewayEngine",
-              "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, candidate_id: str | None = None, cancelled: Callable[[], bool], on_cancel: Callable[[str], None], on_attempt: Callable[[AttemptRecord], None], on_failure: Callable[[Exception], None]) -> BoundGatewayEngine",
+              "returns": "None",
+              "signature": "(self, message: str, error_code: str | None = None, http_status: int | None = None, provider_request_id: str | None = None, usage: TokenUsage | None = None, attempt_count: int = 1, elapsed_seconds: float | None = None) -> None",
               "summary": ""
             }
           },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "Bindable gateway engine protocol implemented by production model backends."
+          "summary": "Infrastructure/provider error raised by a host ``ModelGateway.complete`` implementation."
         },
-        "ModelCallExchange": {
+        "ModelRequest": {
           "bases": [],
-          "canonical_path": "sprint.engine.gateway.ModelCallExchange",
+          "canonical_path": "sprint.engine.gateway.ModelRequest",
           "fields": {
-            "attempt_id": {
-              "annotation": "str",
-              "default": null
-            },
-            "attempt_no": {
-              "annotation": "int",
-              "default": null
+            "cancelled": {
+              "annotation": "Callable[[], bool] | None",
+              "default": "None"
             },
             "candidate_id": {
               "annotation": "str | None",
               "default": "None"
             },
-            "elapsed_seconds": {
-              "annotation": "float",
+            "inference": {
+              "annotation": "InferenceSpec",
+              "default": "field(default_factory=InferenceSpec)"
+            },
+            "messages": {
+              "annotation": "tuple[ChatMessage, ...]",
               "default": null
             },
-            "endpoint_id": {
+            "model_id": {
               "annotation": "str",
-              "default": null
-            },
-            "error_code": {
-              "annotation": "str | None",
-              "default": "None"
-            },
-            "method": {
-              "annotation": "str",
-              "default": null
-            },
-            "model": {
-              "annotation": "str",
-              "default": null
-            },
-            "model_profile_id": {
-              "annotation": "str | None",
-              "default": "None"
-            },
-            "outcome": {
-              "annotation": "AttemptOutcome",
               "default": null
             },
             "phase": {
-              "annotation": "ExecutionPhase",
-              "default": null
-            },
-            "provider_request_id": {
-              "annotation": "str | None",
+              "annotation": "ExecutionPhase | None",
               "default": "None"
-            },
-            "request_body": {
-              "annotation": "str",
-              "default": null
-            },
-            "request_headers": {
-              "annotation": "Mapping[str, str]",
-              "default": null
             },
             "request_id": {
-              "annotation": "str",
-              "default": null
-            },
-            "response_body": {
-              "annotation": "str | None",
-              "default": null
-            },
-            "response_headers": {
-              "annotation": "Mapping[str, str]",
-              "default": null
-            },
-            "response_model": {
               "annotation": "str | None",
               "default": "None"
             },
-            "response_status": {
-              "annotation": "int | None",
-              "default": null
+            "response_format": {
+              "annotation": "ResponseFormatMode",
+              "default": "'text'"
+            },
+            "response_schema": {
+              "annotation": "Mapping[str, Any] | None",
+              "default": "None"
             },
             "role": {
-              "annotation": "ModelRole",
-              "default": null
+              "annotation": "ModelRole | None",
+              "default": "None"
             },
             "run_id": {
-              "annotation": "str",
-              "default": null
+              "annotation": "str | None",
+              "default": "None"
             },
             "sample_id": {
               "annotation": "str | None",
               "default": "None"
-            },
-            "url": {
-              "annotation": "str",
-              "default": null
-            },
-            "usage": {
-              "annotation": "Usage",
-              "default": null
             }
           },
           "is_dataclass": true,
@@ -10143,121 +10306,55 @@
                   "annotation": "str",
                   "default": null,
                   "kind": "positional or keyword",
+                  "name": "model_id"
+                },
+                {
+                  "annotation": "tuple[ChatMessage, ...]",
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "messages"
+                },
+                {
+                  "annotation": "InferenceSpec",
+                  "default": "InferenceSpec()",
+                  "kind": "positional or keyword",
+                  "name": "inference"
+                },
+                {
+                  "annotation": "ResponseFormatMode",
+                  "default": "'text'",
+                  "kind": "positional or keyword",
+                  "name": "response_format"
+                },
+                {
+                  "annotation": "Mapping[str, Any] | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "response_schema"
+                },
+                {
+                  "annotation": "str | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
                   "name": "run_id"
                 },
                 {
-                  "annotation": "ExecutionPhase",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "phase"
-                },
-                {
-                  "annotation": "ModelRole",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "role"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "endpoint_id"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "model"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
+                  "annotation": "str | None",
+                  "default": "None",
                   "kind": "positional or keyword",
                   "name": "request_id"
                 },
                 {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "attempt_id"
-                },
-                {
-                  "annotation": "int",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "attempt_no"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "method"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "url"
-                },
-                {
-                  "annotation": "Mapping[str, str]",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "request_headers"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "request_body"
-                },
-                {
-                  "annotation": "int | None",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "response_status"
-                },
-                {
-                  "annotation": "Mapping[str, str]",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "response_headers"
-                },
-                {
-                  "annotation": "str | None",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "response_body"
-                },
-                {
-                  "annotation": "Usage",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "usage"
-                },
-                {
-                  "annotation": "float",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "elapsed_seconds"
-                },
-                {
-                  "annotation": "AttemptOutcome",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "outcome"
-                },
-                {
-                  "annotation": "str | None",
+                  "annotation": "ExecutionPhase | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "provider_request_id"
+                  "name": "phase"
                 },
                 {
-                  "annotation": "str | None",
+                  "annotation": "ModelRole | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "model_profile_id"
+                  "name": "role"
                 },
                 {
                   "annotation": "str | None",
@@ -10272,190 +10369,19 @@
                   "name": "sample_id"
                 },
                 {
-                  "annotation": "str | None",
+                  "annotation": "Callable[[], bool] | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "error_code"
-                },
-                {
-                  "annotation": "str | None",
-                  "default": "None",
-                  "kind": "positional or keyword",
-                  "name": "response_model"
+                  "name": "cancelled"
                 }
               ],
               "returns": "None",
-              "signature": "(self, run_id: str, phase: ExecutionPhase, role: ModelRole, endpoint_id: str, model: str, request_id: str, attempt_id: str, attempt_no: int, method: str, url: str, request_headers: Mapping[str, str], request_body: str, response_status: int | None, response_headers: Mapping[str, str], response_body: str | None, usage: Usage, elapsed_seconds: float, outcome: AttemptOutcome, provider_request_id: str | None = None, model_profile_id: str | None = None, candidate_id: str | None = None, sample_id: str | None = None, error_code: str | None = None, response_model: str | None = None) -> None",
+              "signature": "(self, model_id: str, messages: tuple[ChatMessage, ...], inference: InferenceSpec = InferenceSpec(), response_format: ResponseFormatMode = 'text', response_schema: Mapping[str, Any] | None = None, run_id: str | None = None, request_id: str | None = None, phase: ExecutionPhase | None = None, role: ModelRole | None = None, candidate_id: str | None = None, sample_id: str | None = None, cancelled: Callable[[], bool] | None = None) -> None",
               "summary": ""
             }
           },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "Sanitized full HTTP exchange record emitted to an optional ``trace_sink``."
-        },
-        "ModelGateway": {
-          "bases": [],
-          "canonical_path": "sprint.engine.gateway.ModelGateway",
-          "fields": {
-            "config": {
-              "annotation": "GatewayConfig",
-              "default": null
-            },
-            "trace_sink": {
-              "annotation": "Callable[[ModelCallExchange], None] | None",
-              "default": null
-            }
-          },
-          "is_dataclass": false,
-          "is_enum": false,
-          "kind": "class",
-          "methods": {
-            "__init__": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "GatewayConfig | None",
-                  "default": "None",
-                  "kind": "positional or keyword",
-                  "name": "config"
-                },
-                {
-                  "annotation": "Callable[[ModelCallExchange], None] | None",
-                  "default": "None",
-                  "kind": "keyword-only",
-                  "name": "trace_sink"
-                }
-              ],
-              "returns": "None",
-              "signature": "(self, config: GatewayConfig | None = None, trace_sink: Callable[[ModelCallExchange], None] | None = None) -> None",
-              "summary": ""
-            },
-            "bind_profile": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "ModelProfile",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "profile"
-                },
-                {
-                  "annotation": "Any",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "context"
-                },
-                {
-                  "annotation": "ExecutionPhase",
-                  "default": null,
-                  "kind": "keyword-only",
-                  "name": "phase"
-                },
-                {
-                  "annotation": "ModelRole",
-                  "default": null,
-                  "kind": "keyword-only",
-                  "name": "role"
-                },
-                {
-                  "annotation": "str | None",
-                  "default": "None",
-                  "kind": "keyword-only",
-                  "name": "candidate_id"
-                }
-              ],
-              "returns": "BaseLM",
-              "signature": "(self, profile: ModelProfile, context: Any, phase: ExecutionPhase, role: ModelRole, candidate_id: str | None = None) -> BaseLM",
-              "summary": "Create and bind a per-run ``dspy.LM`` for ``profile`` onto ``context``."
-            },
-            "create_template_lm": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "ModelProfile",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "profile"
-                }
-              ],
-              "returns": "BaseLM",
-              "signature": "(self, profile: ModelProfile) -> BaseLM",
-              "summary": "Construct an unbound bindable ``dspy.LM`` template for ``profile`` (zero network I/O)."
-            },
-            "has_endpoint": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "endpoint_id"
-                }
-              ],
-              "returns": "bool",
-              "signature": "(self, endpoint_id: str) -> bool",
-              "summary": "Return True when ``endpoint_id`` can be resolved from this gateway's config."
-            },
-            "resolve_endpoint": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "endpoint_id"
-                }
-              ],
-              "returns": "EndpointConfig",
-              "signature": "(self, endpoint_id: str) -> EndpointConfig",
-              "summary": "Resolve an ``EndpointConfig`` in memory without persisting URLs or credentials."
-            },
-            "validate_profile": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "ModelProfile",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "profile"
-                }
-              ],
-              "returns": "tuple[str, ...]",
-              "signature": "(self, profile: ModelProfile) -> tuple[str, ...]",
-              "summary": "Read-only preflight check returning error messages (empty tuple when valid)."
-            }
-          },
-          "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "Engine-owned built-in model gateway on top of ``dspy.lm15`` (zero new dependencies)."
+          "summary": "Thread-safe model invocation request sent to ``ModelGateway.complete``."
         },
         "ModelRequestCancelled": {
           "bases": [
@@ -10499,7 +10425,103 @@
             }
           },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "Raised by a bound gateway backend when an outbound request is aborted due to cancellation."
+          "summary": "Raised when an outbound request is aborted due to cooperative cancellation."
+        },
+        "ModelResponse": {
+          "bases": [],
+          "canonical_path": "sprint.engine.gateway.ModelResponse",
+          "fields": {
+            "attempt_count": {
+              "annotation": "int",
+              "default": "1"
+            },
+            "elapsed_seconds": {
+              "annotation": "float | None",
+              "default": "None"
+            },
+            "http_status": {
+              "annotation": "int | None",
+              "default": "None"
+            },
+            "provider_request_id": {
+              "annotation": "str | None",
+              "default": "None"
+            },
+            "response_model": {
+              "annotation": "str | None",
+              "default": "None"
+            },
+            "text": {
+              "annotation": "str",
+              "default": null
+            },
+            "usage": {
+              "annotation": "TokenUsage | None",
+              "default": "None"
+            }
+          },
+          "is_dataclass": true,
+          "is_enum": false,
+          "kind": "class",
+          "methods": {
+            "__init__": {
+              "parameters": [
+                {
+                  "annotation": null,
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "self"
+                },
+                {
+                  "annotation": "str",
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "text"
+                },
+                {
+                  "annotation": "TokenUsage | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "usage"
+                },
+                {
+                  "annotation": "str | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "provider_request_id"
+                },
+                {
+                  "annotation": "str | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "response_model"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "http_status"
+                },
+                {
+                  "annotation": "int",
+                  "default": "1",
+                  "kind": "positional or keyword",
+                  "name": "attempt_count"
+                },
+                {
+                  "annotation": "float | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "elapsed_seconds"
+                }
+              ],
+              "returns": "None",
+              "signature": "(self, text: str, usage: TokenUsage | None = None, provider_request_id: str | None = None, response_model: str | None = None, http_status: int | None = None, attempt_count: int = 1, elapsed_seconds: float | None = None) -> None",
+              "summary": ""
+            }
+          },
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Result returned by ``ModelGateway.complete``."
         },
         "ModelStatistics": {
           "bases": [],
@@ -10617,13 +10639,87 @@
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
           "summary": "Per-(phase, role, model) deduplicated attempt and token summary."
         },
-        "PathMode": {
-          "annotation": null,
-          "canonical_path": "sprint.engine.gateway.PathMode",
-          "kind": "attribute",
+        "NumericRange": {
+          "bases": [],
+          "canonical_path": "sprint.engine.gateway.NumericRange",
+          "fields": {
+            "max": {
+              "annotation": "float | None",
+              "default": "None"
+            },
+            "min": {
+              "annotation": "float | None",
+              "default": "None"
+            }
+          },
+          "is_dataclass": true,
+          "is_enum": false,
+          "kind": "class",
+          "methods": {
+            "__init__": {
+              "parameters": [
+                {
+                  "annotation": null,
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "self"
+                },
+                {
+                  "annotation": "float | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "min"
+                },
+                {
+                  "annotation": "float | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "max"
+                }
+              ],
+              "returns": "None",
+              "signature": "(self, min: float | None = None, max: float | None = None) -> None",
+              "summary": ""
+            }
+          },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
-          "summary": "",
-          "value": "Literal['direct', 'azure-deployment']"
+          "summary": "Inclusive numeric bounds declared by a host gateway for an inference parameter."
+        },
+        "TextContent": {
+          "bases": [],
+          "canonical_path": "sprint.engine.gateway.TextContent",
+          "fields": {
+            "text": {
+              "annotation": "str",
+              "default": null
+            }
+          },
+          "is_dataclass": true,
+          "is_enum": false,
+          "kind": "class",
+          "methods": {
+            "__init__": {
+              "parameters": [
+                {
+                  "annotation": null,
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "self"
+                },
+                {
+                  "annotation": "str",
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "text"
+                }
+              ],
+              "returns": "None",
+              "signature": "(self, text: str) -> None",
+              "summary": ""
+            }
+          },
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Plain text content part inside a ``ChatMessage``."
         },
         "TokenCount": {
           "bases": [],
@@ -10670,6 +10766,112 @@
           },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
           "summary": "Aggregated token count preserving known sum and reporting coverage."
+        },
+        "TokenUsage": {
+          "bases": [],
+          "canonical_path": "sprint.engine.gateway.TokenUsage",
+          "fields": {
+            "cache_read_tokens": {
+              "annotation": "int | None",
+              "default": "None"
+            },
+            "cache_write_tokens": {
+              "annotation": "int | None",
+              "default": "None"
+            },
+            "input_audio_tokens": {
+              "annotation": "int | None",
+              "default": "None"
+            },
+            "input_tokens": {
+              "annotation": "int | None",
+              "default": "None"
+            },
+            "output_audio_tokens": {
+              "annotation": "int | None",
+              "default": "None"
+            },
+            "output_tokens": {
+              "annotation": "int | None",
+              "default": "None"
+            },
+            "reasoning_tokens": {
+              "annotation": "int | None",
+              "default": "None"
+            },
+            "total_tokens": {
+              "annotation": "int | None",
+              "default": "None"
+            }
+          },
+          "is_dataclass": true,
+          "is_enum": false,
+          "kind": "class",
+          "methods": {
+            "__init__": {
+              "parameters": [
+                {
+                  "annotation": null,
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "self"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "input_tokens"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "output_tokens"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "total_tokens"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "cache_read_tokens"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "cache_write_tokens"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "reasoning_tokens"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "input_audio_tokens"
+                },
+                {
+                  "annotation": "int | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "output_audio_tokens"
+                }
+              ],
+              "returns": "None",
+              "signature": "(self, input_tokens: int | None = None, output_tokens: int | None = None, total_tokens: int | None = None, cache_read_tokens: int | None = None, cache_write_tokens: int | None = None, reasoning_tokens: int | None = None, input_audio_tokens: int | None = None, output_audio_tokens: int | None = None) -> None",
+              "summary": ""
+            }
+          },
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Canonical provider-agnostic token usage (parts-of semantics matching lm15)."
         },
         "USAGE_FIELDS": {
           "annotation": "tuple[str, ...]",
@@ -10719,6 +10921,74 @@
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
           "summary": "Bind a gateway-backed template LM to ``context`` without mutating ``template``."
         },
+        "compute_model_fingerprint": {
+          "canonical_path": "sprint.engine.gateway.compute_model_fingerprint",
+          "kind": "function",
+          "parameters": [
+            {
+              "annotation": "str",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "model_id"
+            },
+            {
+              "annotation": "ModelCapabilities",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "capabilities"
+            },
+            {
+              "annotation": "InferenceSpec",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "inference"
+            }
+          ],
+          "returns": "str",
+          "signature": "(model_id: str, capabilities: ModelCapabilities, inference: InferenceSpec) -> str",
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Compute canonical SHA-256 fingerprint over model identity, capabilities, and inference."
+        },
+        "create_template_lm": {
+          "canonical_path": "sprint.engine.gateway.create_template_lm",
+          "kind": "function",
+          "parameters": [
+            {
+              "annotation": "ModelGateway",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "gateway"
+            },
+            {
+              "annotation": "str",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "model_id"
+            },
+            {
+              "annotation": "InferenceSpec | None",
+              "default": "None",
+              "kind": "positional or keyword",
+              "name": "inference"
+            },
+            {
+              "annotation": "ModelCapabilities | None",
+              "default": "None",
+              "kind": "keyword-only",
+              "name": "capabilities"
+            },
+            {
+              "annotation": "ModelRole",
+              "default": "'task'",
+              "kind": "keyword-only",
+              "name": "role"
+            }
+          ],
+          "returns": "BaseLM",
+          "signature": "(gateway: ModelGateway, model_id: str, inference: InferenceSpec | None = None, capabilities: ModelCapabilities | None = None, role: ModelRole = 'task') -> BaseLM",
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Construct an unbound bindable ``BaseLM`` template backed by ``gateway`` (zero inference)."
+        },
         "is_bindable_engine": {
           "canonical_path": "sprint.engine.gateway.is_bindable_engine",
           "kind": "function",
@@ -10734,22 +11004,6 @@
           "signature": "(engine: Any) -> bool",
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
           "summary": "Return True when ``engine`` exposes the gateway ``bind(...)`` interface."
-        },
-        "sanitize_headers": {
-          "canonical_path": "sprint.engine._lm15_gateway.sanitize_headers",
-          "kind": "function",
-          "parameters": [
-            {
-              "annotation": "Mapping[str, str] | Iterable[tuple[str, str]] | None",
-              "default": null,
-              "kind": "positional or keyword",
-              "name": "headers"
-            }
-          ],
-          "returns": "Mapping[str, str]",
-          "signature": "(headers: Mapping[str, str] | Iterable[tuple[str, str]] | None) -> Mapping[str, str]",
-          "source_path": "packages/engine/src/sprint/engine/_lm15_gateway.py",
-          "summary": "Return an immutable header mapping with auth, cookie, and secret headers stripped."
         },
         "summarize_attempts": {
           "canonical_path": "sprint.engine.gateway.summarize_attempts",
@@ -10772,6 +11026,28 @@
           "signature": "(attempts: Iterable[AttemptRecord], accounting_complete: bool = True) -> Mapping[tuple[str, str, str], ModelStatistics]",
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
           "summary": "Deduplicate and aggregate attempts by ``(phase, role, model)``."
+        },
+        "validate_inference": {
+          "canonical_path": "sprint.engine.gateway.validate_inference",
+          "kind": "function",
+          "parameters": [
+            {
+              "annotation": "ModelCapabilities",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "capabilities"
+            },
+            {
+              "annotation": "InferenceSpec",
+              "default": null,
+              "kind": "positional or keyword",
+              "name": "inference"
+            }
+          ],
+          "returns": "tuple[str, ...]",
+          "signature": "(capabilities: ModelCapabilities, inference: InferenceSpec) -> tuple[str, ...]",
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Validate every non-None ``InferenceSpec`` field against ``capabilities.param_specs``."
         }
       }
     },
@@ -12510,7 +12786,11 @@
               "annotation": "Literal['auto', 'explicit', 'disabled']",
               "default": null
             },
-            "model_profile_digest": {
+            "model_fingerprint": {
+              "annotation": "str",
+              "default": null
+            },
+            "model_id": {
               "annotation": "str",
               "default": null
             },
@@ -12579,7 +12859,13 @@
                   "annotation": "str",
                   "default": null,
                   "kind": "positional or keyword",
-                  "name": "model_profile_digest"
+                  "name": "model_id"
+                },
+                {
+                  "annotation": "str",
+                  "default": null,
+                  "kind": "positional or keyword",
+                  "name": "model_fingerprint"
                 },
                 {
                   "annotation": "str | None",
@@ -12613,7 +12899,7 @@
                 }
               ],
               "returns": "None",
-              "signature": "(self, mode: Literal['auto', 'explicit', 'disabled'], reused: bool, dataset_version: str, program_id: str, model_profile_digest: str, source_ref: str | None = None, source_kind: Literal['evaluate', 'search'] | None = None, baseline_score: float | None = None, records_digest: str | None = None, reason: str | None = None) -> None",
+              "signature": "(self, mode: Literal['auto', 'explicit', 'disabled'], reused: bool, dataset_version: str, program_id: str, model_id: str, model_fingerprint: str, source_ref: str | None = None, source_kind: Literal['evaluate', 'search'] | None = None, baseline_score: float | None = None, records_digest: str | None = None, reason: str | None = None) -> None",
               "summary": ""
             }
           },
@@ -13175,11 +13461,11 @@
               "annotation": "int",
               "default": "0"
             },
-            "model_profile_digest": {
+            "model_fingerprint": {
               "annotation": "str | None",
               "default": "None"
             },
-            "model_profile_id": {
+            "model_id": {
               "annotation": "str | None",
               "default": "None"
             },
@@ -13286,13 +13572,13 @@
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "model_profile_id"
+                  "name": "model_id"
                 },
                 {
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "model_profile_digest"
+                  "name": "model_fingerprint"
                 },
                 {
                   "annotation": "int",
@@ -13314,7 +13600,7 @@
                 }
               ],
               "returns": "None",
-              "signature": "(self, ok: bool, errors: tuple[str, ...], warnings: tuple[str, ...], task_id: str, revision: int, dataset_version: str, program_id: str, split: str, spec_id: str | None = None, model_profile_id: str | None = None, model_profile_digest: str | None = None, sample_count: int = 0, estimated_task_calls: int = 0, _executor: Callable[[ExecutionControl | None], Any] | None = None) -> None",
+              "signature": "(self, ok: bool, errors: tuple[str, ...], warnings: tuple[str, ...], task_id: str, revision: int, dataset_version: str, program_id: str, split: str, spec_id: str | None = None, model_id: str | None = None, model_fingerprint: str | None = None, sample_count: int = 0, estimated_task_calls: int = 0, _executor: Callable[[ExecutionControl | None], Any] | None = None) -> None",
               "summary": ""
             },
             "execute": {
@@ -13368,11 +13654,11 @@
               "annotation": "Literal['search', 'run']",
               "default": null
             },
-            "model_profile_digest": {
+            "model_fingerprint": {
               "annotation": "str | None",
               "default": "None"
             },
-            "model_profile_id": {
+            "model_id": {
               "annotation": "str | None",
               "default": "None"
             },
@@ -13384,7 +13670,11 @@
               "annotation": "str",
               "default": null
             },
-            "reflection_profile_id": {
+            "reflection_model_fingerprint": {
+              "annotation": "str | None",
+              "default": "None"
+            },
+            "reflection_model_id": {
               "annotation": "str | None",
               "default": "None"
             },
@@ -13487,19 +13777,25 @@
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "model_profile_id"
+                  "name": "model_id"
                 },
                 {
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "model_profile_digest"
+                  "name": "model_fingerprint"
                 },
                 {
                   "annotation": "str | None",
                   "default": "None",
                   "kind": "positional or keyword",
-                  "name": "reflection_profile_id"
+                  "name": "reflection_model_id"
+                },
+                {
+                  "annotation": "str | None",
+                  "default": "None",
+                  "kind": "positional or keyword",
+                  "name": "reflection_model_fingerprint"
                 },
                 {
                   "annotation": "int",
@@ -13515,7 +13811,7 @@
                 }
               ],
               "returns": "None",
-              "signature": "(self, ok: bool, errors: tuple[str, ...], warnings: tuple[str, ...], task_id: str, revision: int, dataset_version: str, program_id: str, mode: Literal['search', 'run'], baseline_reuse: BaselineReusePlan, budget: BudgetPlan, spec_id: str | None = None, model_profile_id: str | None = None, model_profile_digest: str | None = None, reflection_profile_id: str | None = None, estimated_task_calls: int = 0, _executor: Callable[[ExecutionControl | None], Any] | None = None) -> None",
+              "signature": "(self, ok: bool, errors: tuple[str, ...], warnings: tuple[str, ...], task_id: str, revision: int, dataset_version: str, program_id: str, mode: Literal['search', 'run'], baseline_reuse: BaselineReusePlan, budget: BudgetPlan, spec_id: str | None = None, model_id: str | None = None, model_fingerprint: str | None = None, reflection_model_id: str | None = None, reflection_model_fingerprint: str | None = None, estimated_task_calls: int = 0, _executor: Callable[[ExecutionControl | None], Any] | None = None) -> None",
               "summary": ""
             },
             "execute": {
@@ -17344,7 +17640,6 @@
         "Task",
         "TaskDatasets",
         "TaskDiagnostics",
-        "TaskModels",
         "TaskNotFoundError",
         "TaskPrograms",
         "TaskResults",
@@ -18357,10 +18652,6 @@
               "annotation": "TaskDiagnostics",
               "default": null
             },
-            "models": {
-              "annotation": "TaskModels",
-              "default": null
-            },
             "programs": {
               "annotation": "TaskPrograms",
               "default": null
@@ -18673,10 +18964,16 @@
                   "name": "optimizer"
                 },
                 {
-                  "annotation": "str | ModelProfile | None",
+                  "annotation": "str | None",
                   "default": "None",
                   "kind": "keyword-only",
-                  "name": "reflection_profile"
+                  "name": "reflection_model_id"
+                },
+                {
+                  "annotation": "InferenceSpec | None",
+                  "default": "None",
+                  "kind": "keyword-only",
+                  "name": "reflection_inference"
                 },
                 {
                   "annotation": "str | None",
@@ -18698,7 +18995,7 @@
                 }
               ],
               "returns": "Any",
-              "signature": "(self, program_id: str, mode: str = 'search', optimizer: GEPAConfig | None = None, reflection_profile: str | ModelProfile | None = None, baseline_evaluation: str | None = 'auto', sample_plan: Any = None, stop_condition: Any = None) -> Any",
+              "signature": "(self, program_id: str, mode: str = 'search', optimizer: GEPAConfig | None = None, reflection_model_id: str | None = None, reflection_inference: InferenceSpec | None = None, baseline_evaluation: str | None = 'auto', sample_plan: Any = None, stop_condition: Any = None) -> Any",
               "summary": "Build a read-only ``OptimizationPlan`` pinned to this task's revision."
             },
             "refresh": {
@@ -19029,81 +19326,6 @@
           "source_path": "packages/engine/src/sprint/engine/tasks.py",
           "summary": "Lazy version-pinned access to diagnostic reports."
         },
-        "TaskModels": {
-          "bases": [],
-          "canonical_path": "sprint.engine.tasks.TaskModels",
-          "fields": {},
-          "is_dataclass": false,
-          "is_enum": false,
-          "kind": "class",
-          "methods": {
-            "__init__": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "Task",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "view"
-                }
-              ],
-              "returns": "None",
-              "signature": "(self, view: Task) -> None",
-              "summary": ""
-            },
-            "get": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "str",
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "profile_id"
-                }
-              ],
-              "returns": "ModelProfile",
-              "signature": "(self, profile_id: str) -> ModelProfile",
-              "summary": ""
-            },
-            "list": {
-              "parameters": [
-                {
-                  "annotation": null,
-                  "default": null,
-                  "kind": "positional or keyword",
-                  "name": "self"
-                },
-                {
-                  "annotation": "str | None",
-                  "default": "None",
-                  "kind": "keyword-only",
-                  "name": "cursor"
-                },
-                {
-                  "annotation": "int",
-                  "default": "100",
-                  "kind": "keyword-only",
-                  "name": "limit"
-                }
-              ],
-              "returns": "Page[ModelProfile]",
-              "signature": "(self, cursor: str | None = None, limit: int = 100) -> Page[ModelProfile]",
-              "summary": ""
-            }
-          },
-          "source_path": "packages/engine/src/sprint/engine/tasks.py",
-          "summary": "Lazy version-pinned access to ``ModelProfile`` snapshots referenced by this task."
-        },
         "TaskNotFoundError": {
           "bases": [
             "StorageError",
@@ -19201,10 +19423,16 @@
                   "name": "spec_id"
                 },
                 {
-                  "annotation": "str | ModelProfile",
+                  "annotation": "str",
                   "default": null,
                   "kind": "positional or keyword",
-                  "name": "model_profile_id"
+                  "name": "model_id"
+                },
+                {
+                  "annotation": "InferenceSpec | None",
+                  "default": "None",
+                  "kind": "keyword-only",
+                  "name": "inference"
                 },
                 {
                   "annotation": "int | None",
@@ -19220,8 +19448,8 @@
                 }
               ],
               "returns": "Program",
-              "signature": "(self, spec_id: str, model_profile_id: str | ModelProfile, expected_revision: int | None = None, commit_id: str | None = None) -> Program",
-              "summary": "Bind a persisted ``ClassificationSpec`` and ``ModelProfile`` into a new ``Program``."
+              "signature": "(self, spec_id: str, model_id: str, inference: InferenceSpec | None = None, expected_revision: int | None = None, commit_id: str | None = None) -> Program",
+              "summary": "Bind a persisted ``ClassificationSpec``, ``model_id``, and ``InferenceSpec``."
             },
             "get": {
               "parameters": [

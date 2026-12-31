@@ -26,20 +26,20 @@ from threading import Barrier, Lock
 from typing import Any
 
 import dspy
-from dspy._vendor.lm15.transports import TransportResponse
 from dspy.utils import DummyLM
 
 from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
-    EndpointConfig,
     EvaluationPolicy,
-    GatewayConfig,
     GEPAConfig,
-    ModelProfile,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResponse,
     RuntimeConfig,
     SprintEngine,
+    TokenUsage,
 )
 from sprint.engine.storage import MemoryTaskStorage
 
@@ -47,76 +47,49 @@ PROPOSED_INSTRUCTION = "先判断原文是否自足。"
 PRIVATE_MARKER = "PRIVATE_NOTE"
 
 
-class _MockTransport:
-    """Thread-safe deterministic SyncTransport recording every outbound wire request."""
+class _StubGateway:
+    """Thread-safe deterministic ModelGateway recording every outbound request."""
 
-    def __init__(self, responder: Callable[[Any], dict[str, Any]]) -> None:
+    def __init__(self, responder: Callable[[ModelRequest], str]) -> None:
         self._responder = responder
         self._lock = Lock()
         self.calls: list[tuple[str, str]] = []
 
-    def stream(self, request: Any) -> TransportResponse:
-        role = "reflection" if "/reflection/" in request.url else "task"
-        body_text = request.body.decode("utf-8")
+    def describe(self, model_id: str) -> ModelCapabilities:
+        return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="r1")
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        role = request.role or "task"
+        body_text = json.dumps(
+            [{"role": m.role, "content": str(m.content)} for m in request.messages],
+            ensure_ascii=False,
+        )
         with self._lock:
             self.calls.append((role, body_text))
-            payload = self._responder(request)
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        return TransportResponse(
-            status=200,
-            reason="OK",
-            headers=[("content-type", "application/json"), ("x-request-id", "acc-req")],
-            http_version="HTTP/1.1",
-            chunks=iter((raw,)),
-            release=lambda _done: None,
+            text = self._responder(request)
+        return ModelResponse(
+            text=text,
+            usage=TokenUsage(input_tokens=11, output_tokens=4),
+            provider_request_id="acc-req",
+            response_model=request.model_id,
+            http_status=200,
         )
-
-
-def _chat_payload(content: dict[str, Any], model: str) -> dict[str, Any]:
-    return {
-        "id": "chatcmpl-acc",
-        "object": "chat.completion",
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": json.dumps(content, ensure_ascii=False)},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
-    }
 
 
 def _make_gateway(
     task_answers: list[dict[str, Any]],
     reflection_answers: list[dict[str, Any]],
-) -> tuple[GatewayConfig, _MockTransport]:
+) -> tuple[_StubGateway, _StubGateway]:
     t_iter = iter(task_answers)
     r_iter = iter(reflection_answers)
 
-    def _respond(request: Any) -> dict[str, Any]:
-        if "/reflection/" in request.url:
-            return _chat_payload(next(r_iter), "refl-model")
-        return _chat_payload(next(t_iter), "task-model")
+    def _respond(request: ModelRequest) -> str:
+        if request.role == "reflection":
+            return json.dumps(next(r_iter), ensure_ascii=False)
+        return json.dumps(next(t_iter), ensure_ascii=False)
 
-    transport = _MockTransport(_respond)
-    cfg = GatewayConfig(
-        endpoints={
-            "task-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://task-gateway.example/v1",
-                api_key="ephemeral-key",
-            ),
-            "refl-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://reflection-gateway.example/reflection/v1",
-                api_key="ephemeral-key",
-            ),
-        },
-        transport=transport,
-    )
-    return cfg, transport
+    gateway = _StubGateway(_respond)
+    return gateway, gateway
 
 
 def _row(sample_id: str, review: str, label: str, synopsis: str = "") -> dspy.Example:
@@ -179,20 +152,16 @@ def _create_engine_and_task(
     reflection_answers: list[dict[str, Any]],
     *,
     include_test: bool = True,
-) -> tuple[SprintEngine, Any, str, _MockTransport]:
+) -> tuple[SprintEngine, Any, str, _StubGateway]:
     storage = MemoryTaskStorage()
-    gw_cfg, transport = _make_gateway(task_answers, reflection_answers)
+    gateway, transport = _make_gateway(task_answers, reflection_answers)
     engine = SprintEngine(
         storage=storage,
-        gateway=gw_cfg,
+        gateway=gateway,
         runtime=RuntimeConfig(num_threads=1),
     )
-    task_profile = ModelProfile(profile_id="task-p1", endpoint_id="task-ep", model="task-model")
-    refl_profile = ModelProfile(profile_id="refl-p1", endpoint_id="refl-ep", model="refl-model")
-    engine.models.register(task_profile)
-    engine.models.register(refl_profile)
     handle = engine.tasks.create(_build_acceptance_task(include_test=include_test))
-    seed_program = handle.programs.create(handle.definition.seed_spec_id, "task-p1")
+    seed_program = handle.programs.create(handle.definition.seed_spec_id, "task-model")
     handle = handle.refresh()
     return engine, handle, seed_program.program_id, transport
 
@@ -203,7 +172,7 @@ def test_search_workflow_requests_lineage_and_no_leakage() -> None:
         [{"new_instruction": PROPOSED_INSTRUCTION}],
     )
 
-    plan = task.optimize(program_id, mode="search", reflection_profile="refl-p1")
+    plan = task.optimize(program_id, mode="search", reflection_model_id="refl-model")
     assert plan.ok is True
     assert len(transport.calls) == 0  # zero LM calls during planning
     search = plan.execute()
@@ -241,7 +210,7 @@ def test_evaluate_candidate_standalone_workflow() -> None:
         [{"new_instruction": PROPOSED_INSTRUCTION}],
     )
 
-    search = task.optimize(program_id, mode="search", reflection_profile="refl-p1").execute()
+    search = task.optimize(program_id, mode="search", reflection_model_id="refl-model").execute()
     candidate_1 = search.candidates[1]
     assert candidate_1.program is not None and candidate_1.program_id is not None
     instr_1 = _candidate_instruction(candidate_1.program)
@@ -282,7 +251,7 @@ def test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage() ->
         [{"new_instruction": PROPOSED_INSTRUCTION}],
     )
 
-    result = task.optimize(program_id, mode="run", reflection_profile="refl-p1").execute()
+    result = task.optimize(program_id, mode="run", reflection_model_id="refl-model").execute()
 
     assert len(result.search.candidates) == 2
     assert result.search.baseline is result.search.candidates[0]

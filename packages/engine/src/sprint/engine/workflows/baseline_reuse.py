@@ -27,7 +27,8 @@ class BaselineReuseResolution:
     reused: bool
     dataset_version: str
     program_id: str
-    model_profile_digest: str
+    model_id: str
+    model_fingerprint: str
     source_ref: str | None = None
     source_kind: Literal["evaluate", "search"] | None = None
     baseline_score: float | None = None
@@ -43,7 +44,7 @@ def _require_nonblank(name: str, value: object) -> str:
     return value
 
 
-class _ProfileMismatch(ValueError):
+class _ModelMismatch(ValueError):
     pass
 
 
@@ -54,16 +55,24 @@ def resolve_baseline_validation(
     targets: tuple[ClassificationTarget, ...],
     evaluation_policy: EvaluationPolicy,
     program_id: str,
-    model_profile_digest: str,
+    model_id: str,
+    model_fingerprint: str,
     baseline_evaluation: str | None = "auto",
 ) -> BaselineReuseResolution:
     """Resolve exactly one explicit source, or the newest verifiable auto match."""
     _require_nonblank("program_id", program_id)
-    _require_nonblank("model_profile_digest", model_profile_digest)
+    _require_nonblank("model_id", model_id)
+    _require_nonblank("model_fingerprint", model_fingerprint)
     version = _require_nonblank("dataset.version", dataset.version)
     if baseline_evaluation is None:
         return BaselineReuseResolution(
-            "disabled", False, version, program_id, model_profile_digest, reason="disabled"
+            "disabled",
+            False,
+            version,
+            program_id,
+            model_id,
+            model_fingerprint,
+            reason="disabled",
         )
 
     _require_nonblank("baseline_evaluation", baseline_evaluation)
@@ -79,7 +88,9 @@ def resolve_baseline_validation(
             )
             rows = source.records
             actual_program = source.program_id
-            actual_digest = source.model_profile_digest
+            actual_fingerprint = source.model_profile_digest
+            meta = repo.get(repo.root["run_metadata"][source.run_id])
+            actual_model_id = meta.model_id
         else:
             kind = "evaluate"
             report = validation.report_evidence(
@@ -89,17 +100,20 @@ def resolve_baseline_validation(
                 raise ValueError("Missing validation rows")
             rows = tuple(report.records)
             actual_program = report.program_id
-            actual_digest = report.model_profile_digest
+            actual_fingerprint = report.model_profile_digest
+            meta = repo.get(repo.root["run_metadata"][report.report.run_id])
+            actual_model_id = meta.model_id
         if actual_program != program_id:
             raise ValueError("Baseline program_id mismatch")
-        if actual_digest != model_profile_digest:
-            raise _ProfileMismatch("Baseline model_profile_digest mismatch")
+        if actual_model_id != model_id or actual_fingerprint != model_fingerprint:
+            raise _ModelMismatch("Baseline model_id or model_fingerprint mismatch")
         return BaselineReuseResolution(
             mode="auto" if baseline_evaluation == "auto" else "explicit",
             reused=True,
             dataset_version=version,
             program_id=program_id,
-            model_profile_digest=model_profile_digest,
+            model_id=model_id,
+            model_fingerprint=model_fingerprint,
             source_ref=ref,
             source_kind=kind,
             baseline_score=sum(row.score for row in rows) / len(rows),
@@ -146,16 +160,22 @@ def resolve_baseline_validation(
             # Read failures are local to this source during auto selection. Never expose
             # backing-store exception text or suppress failures in explicit verification.
             reason = (
-                "model_profile_digest_mismatch"
-                if isinstance(exc, _ProfileMismatch)
+                "model_fingerprint_mismatch"
+                if isinstance(exc, _ModelMismatch)
                 else "verification_failed"
             )
             warnings.append(f"Skipped baseline {ref!r}: {reason}")
             reasons.add(reason)
 
-    priority = ("verification_failed", "model_profile_digest_mismatch", "dataset_version_mismatch")
+    priority = ("verification_failed", "model_fingerprint_mismatch", "dataset_version_mismatch")
     reason = next((r for r in priority if r in reasons), "no_matching_validation")
     return BaselineReuseResolution(
-        "auto", False, version, program_id, model_profile_digest,
-        reason=reason, warnings=tuple(warnings),
+        "auto",
+        False,
+        version,
+        program_id,
+        model_id,
+        model_fingerprint,
+        reason=reason,
+        warnings=tuple(warnings),
     )

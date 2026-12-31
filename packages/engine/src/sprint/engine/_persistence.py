@@ -58,14 +58,11 @@ OBJECT_REF_PREFIX = "obj:v2:"
 TYPE_TAG = "__sprint_type__"
 MAX_CODEC_DEPTH = 64
 
-# Temporary bridge: legacy v0.1 root keys ("definition", "programs") remain
-# alongside v0.2 catalog sections ("specs", "models", "programs") while upper
-# waves migrate to ClassificationSpec / ModelProfile / Program (ADR-0002).
+# Schema v2 root catalog sections (ADR-0006 removed "models").
 REQUIRED_ROOT_KEYS = (
     "definition",
     "datasets",
     "specs",
-    "models",
     "programs",
     "runs",
     "results",
@@ -76,7 +73,6 @@ REQUIRED_ROOT_KEYS = (
 ROOT_MAP_KEYS = (
     "datasets",
     "specs",
-    "models",
     "programs",
     "runs",
     "results",
@@ -595,7 +591,6 @@ def empty_root() -> dict[str, Any]:
         "definition": None,
         "datasets": {},
         "specs": {},
-        "models": {},
         "programs": {},
         "runs": {},
         "results": {},
@@ -610,7 +605,6 @@ def _copy_root(root: Mapping[str, Any]) -> dict[str, Any]:
         "definition": root["definition"],
         "datasets": dict(root["datasets"]),
         "specs": dict(root["specs"]),
-        "models": dict(root["models"]),
         "programs": dict(root["programs"]),
         "runs": dict(root["runs"]),
         "results": dict(root["results"]),
@@ -630,7 +624,6 @@ def freeze_root(root: Mapping[str, Any]) -> Mapping[str, Any]:
         "definition": root["definition"],
         "datasets": MappingProxyType(dict(root["datasets"])),
         "specs": MappingProxyType(dict(root["specs"])),
-        "models": MappingProxyType(dict(root["models"])),
         "programs": MappingProxyType(dict(root["programs"])),
         "runs": MappingProxyType(dict(root["runs"])),
         "results": MappingProxyType(dict(root["results"])),

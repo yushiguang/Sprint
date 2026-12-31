@@ -10,7 +10,7 @@ from .._contracts import (
     ClassificationTask,
     Dataset,
     GEPAConfig,
-    ModelProfile,
+    InferenceSpec,
     RuntimeConfig,
 )
 from .._evaluation import SampleEvaluator
@@ -53,7 +53,7 @@ from ..storage import (
 )
 from ..tasks import RunRecord
 from . import validation
-from ._bindings import before_reservation, request_snapshot, runtime_args, validate_profile_binding
+from ._bindings import before_reservation, request_snapshot, runtime_args
 from ._preparation import validate_program_options
 from .baseline_reuse import resolve_baseline_validation
 
@@ -74,7 +74,10 @@ class _BaselineDecision(Protocol):
     def program_id(self) -> str: ...
 
     @property
-    def model_profile_digest(self) -> str: ...
+    def model_id(self) -> str: ...
+
+    @property
+    def model_fingerprint(self) -> str: ...
 
     @property
     def source_ref(self) -> str | None: ...
@@ -132,7 +135,8 @@ def optimize(
     sample_plan: SampleSetPlan | None = None,
     control: Any = None,
     optimizer: GEPAConfig | None = None,
-    reflection_profile: ModelProfile | None = None,
+    reflection_model_id: str | None = None,
+    reflection_inference: InferenceSpec | None = None,
     baseline_evaluation: str | None = "auto",
     pinned_reuse: _BaselineDecision | None = None,
     pinned_runtime: RuntimeConfig | None = None,
@@ -151,9 +155,12 @@ def optimize(
         raise ValueError("Search validation evidence is only available via explicit diagnose()")
     if optimizer is not None and not isinstance(optimizer, GEPAConfig):
         raise TypeError(f"optimizer must be GEPAConfig or None, got {type(optimizer).__name__}")
-    if reflection_profile is not None and not isinstance(reflection_profile, ModelProfile):
+    if reflection_model_id is not None:
+        _require_nonblank("reflection_model_id", reflection_model_id)
+    if reflection_inference is not None and not isinstance(reflection_inference, InferenceSpec):
         raise TypeError(
-            f"reflection_profile must be ModelProfile or None, got {type(reflection_profile).__name__}"
+            f"reflection_inference must be InferenceSpec or None, "
+            f"got {type(reflection_inference).__name__}"
         )
     if baseline_evaluation is not None:
         _require_nonblank("baseline_evaluation", baseline_evaluation)
@@ -171,12 +178,21 @@ def optimize(
     task_def = engine._load_definition(start)
     dataset_version = task_def.current_dataset_version
     effective_program_id = program_id
-    prog, baseline_spec, task_model_profile = engine._load_program_bundle(
-        start, effective_program_id
+    prog, baseline_spec = engine._load_program_bundle(start, effective_program_id)
+    effective_refl_model_id = (
+        prog.model_id if reflection_model_id is None else reflection_model_id
     )
-    effective_reflection_profile = reflection_profile or task_model_profile
+    if reflection_inference is not None:
+        effective_refl_inference = reflection_inference
+    elif effective_refl_model_id == prog.model_id:
+        effective_refl_inference = prog.inference
+    else:
+        effective_refl_inference = InferenceSpec()
     effective_optimizer = optimizer if optimizer is not None else task_def.optimizer
-    if pinned_reuse is not None:
+
+    def _validate_pinned_reuse(expected_model_fingerprint: str) -> None:
+        if pinned_reuse is None:
+            return
         requested_mode = (
             "disabled"
             if baseline_evaluation is None
@@ -187,7 +203,8 @@ def optimize(
         if (
             pinned_reuse.dataset_version != dataset_version
             or pinned_reuse.program_id != effective_program_id
-            or pinned_reuse.model_profile_digest != task_model_profile.model_fingerprint
+            or pinned_reuse.model_id != prog.model_id
+            or pinned_reuse.model_fingerprint != expected_model_fingerprint
             or pinned_reuse.mode != requested_mode
             or pinned_reuse.reused != (pinned_reuse.source_ref is not None)
             or pinned_reuse.source_ref == "auto"
@@ -198,7 +215,12 @@ def optimize(
                 "Baseline decision does not match the request; replan before executing"
             )
 
-    def key_for(decision: _BaselineDecision | _RunMetadata) -> str:
+    def key_for(
+        decision: _BaselineDecision | _RunMetadata,
+        *,
+        task_fp: str,
+        refl_fp: str,
+    ) -> str:
         return _compute_request_key(
             {
                 "op": "optimize",
@@ -208,10 +230,12 @@ def optimize(
                 "program_id": effective_program_id,
                 "spec_id": prog.spec_id,
                 "spec_digest": prog.spec_digest,
-                "model_profile_id": task_model_profile.profile_id,
-                "model_profile_digest": task_model_profile.model_fingerprint,
-                "reflection_profile_id": effective_reflection_profile.profile_id,
-                "reflection_profile_digest": effective_reflection_profile.model_fingerprint,
+                "model_id": prog.model_id,
+                "inference": prog.inference,
+                "model_fingerprint": task_fp,
+                "reflection_model_id": effective_refl_model_id,
+                "reflection_inference": effective_refl_inference,
+                "reflection_model_fingerprint": refl_fp,
                 "optimizer": effective_optimizer,
                 "runtime": runtime,
                 "baseline_evaluation": baseline_evaluation,
@@ -228,8 +252,16 @@ def optimize(
         with before_reservation(probe_context):
             run_id = previous.run.run_id
             finish = previous.finish
-            decision = pinned_reuse or finish.get(finish.root["run_metadata"][run_id])
-            committed = previous.result(key_for(decision))
+            prev_meta = finish.get(finish.root["run_metadata"][run_id])
+            _validate_pinned_reuse(prev_meta.model_fingerprint)
+            decision = pinned_reuse or prev_meta
+            committed = previous.result(
+                key_for(
+                    decision,
+                    task_fp=prev_meta.model_fingerprint,
+                    refl_fp=prev_meta.reflection_model_fingerprint,
+                )
+            )
             if isinstance(committed, SearchResult) and mode == "search" and committed.run_id == run_id:
                 hydrated: SearchResult | OptimizationResult = engine._hydrate_search_result(
                     finish, task_def, committed
@@ -257,35 +289,39 @@ def optimize(
             probe_context.finish()
             return hydrated
 
-    engine = engine._for_run(task_model_profile, effective_reflection_profile)
     gateway = getattr(engine, "gateway", None)
     if gateway is None:
         raise ValueError("ModelGateway is required for optimize()")
+
+    task_caps, task_fp, refl_caps, refl_fp = engine._for_run(
+        prog.model_id,
+        prog.inference,
+        effective_refl_model_id,
+        effective_refl_inference,
+    )
+    assert refl_caps is not None and refl_fp is not None
+    _validate_pinned_reuse(task_fp)
 
     ds_ref = repo.root["datasets"].get(dataset_version)
     if ds_ref is None:
         raise ObjectNotFoundError(task_id, f"datasets:{dataset_version}")
     dataset: Dataset = repo.get(ds_ref)
 
-    validate_profile_binding(repo, task_model_profile)
-    if effective_reflection_profile is not task_model_profile:
-        validate_profile_binding(repo, effective_reflection_profile)
-    gw_errors = list(gateway.validate_profile(task_model_profile))
-    gw_errors.extend(gateway.validate_profile(effective_reflection_profile))
-    if gw_errors:
-        raise ValueError("; ".join(dict.fromkeys(gw_errors)))
-
     context = engine._context(
         control=control,
         mode=mode,
-        task_profile=task_model_profile,
-        reflection_profile=effective_reflection_profile,
+        task_model_id=prog.model_id,
+        task_inference=prog.inference,
+        task_capabilities=task_caps,
+        reflection_model_id=effective_refl_model_id,
+        reflection_inference=effective_refl_inference,
+        reflection_capabilities=refl_caps,
         **runtime_args(pinned_runtime),
     )
     engine._check_or_fail(context)
     with before_reservation(context):
         run_id = _require_nonblank("context.run_id", context.run_id)
-        context.profile_id = task_model_profile.profile_id
+        context.profile_id = prog.model_id
         _check_search_keys(repo, run_id)
         for section in ("results", "run_metadata"):
             validation.require_unbound(repo, section, run_id)
@@ -321,7 +357,8 @@ def optimize(
                 targets=task_def.targets,
                 evaluation_policy=evaluation_policy,
                 program_id=effective_program_id,
-                model_profile_digest=task_model_profile.model_fingerprint,
+                model_id=prog.model_id,
+                model_fingerprint=task_fp,
                 baseline_evaluation=selected,
             )
         except Exception as exc:
@@ -334,7 +371,8 @@ def optimize(
             reuse.reused != pinned_reuse.reused
             or reuse.dataset_version != pinned_reuse.dataset_version
             or reuse.program_id != pinned_reuse.program_id
-            or reuse.model_profile_digest != pinned_reuse.model_profile_digest
+            or reuse.model_id != pinned_reuse.model_id
+            or reuse.model_fingerprint != pinned_reuse.model_fingerprint
             or _proof_binding(reuse) != _proof_binding(pinned_reuse)
         ):
             raise ValueError("Selected baseline changed; replan before executing")
@@ -375,7 +413,7 @@ def optimize(
             summary_sample_set = dataclasses.replace(published_sample_set, members=None)
             published_diag = dataclasses.replace(diag_report, sample_sets=published_sample_set)
 
-        request_key = key_for(reuse)
+        request_key = key_for(reuse, task_fp=task_fp, refl_fp=refl_fp)
         context.check()
 
         # Commit 1: Reserve active run atomically BEFORE any model call.
@@ -390,10 +428,6 @@ def optimize(
             revision=locked_revision,
             phase="VALIDATING",
         )
-        if effective_reflection_profile.profile_id not in repo.root.get("models", {}):
-            repo.root.setdefault("models", {})[effective_reflection_profile.profile_id] = repo.put(
-                effective_reflection_profile
-            )
         repo.root["runs"][run_id] = repo.put(initial_run)
         repo.root["active"] = run_id
         run_metadata = _RunMetadata(
@@ -404,10 +438,10 @@ def optimize(
             program_id=effective_program_id,
             spec_id=prog.spec_id,
             spec_digest=prog.spec_digest,
-            model_profile_id=task_model_profile.profile_id,
-            model_profile_digest=task_model_profile.model_fingerprint,
-            reflection_profile_id=effective_reflection_profile.profile_id,
-            reflection_profile_digest=effective_reflection_profile.model_fingerprint,
+            model_id=prog.model_id,
+            model_fingerprint=task_fp,
+            reflection_model_id=effective_refl_model_id,
+            reflection_model_fingerprint=refl_fp,
             baseline_evaluation_ref=reuse.source_ref,
             baseline_records_digest=reuse.records_digest,
             baseline_source_kind=reuse.source_kind,
@@ -461,10 +495,6 @@ def optimize(
                 )
             live_cands: list[SearchCandidate] = []
             stripped_cands: list[SearchCandidate] = []
-            if task_model_profile.profile_id not in repo.root.get("models", {}):
-                repo.root.setdefault("models", {})[task_model_profile.profile_id] = repo.put(
-                    task_model_profile
-                )
             for cand in search_res.candidates:
                 _validate_candidate_id(cand.candidate_id)
                 if cand.program is None:
@@ -484,7 +514,7 @@ def optimize(
                 )
                 if cand.candidate_id == "0" and exported_spec.spec_digest != prog.spec_digest:
                     raise AssetError("Search seed does not match the original ClassificationSpec")
-                bound_prog = bind_program(pid, exported_spec, task_model_profile)
+                bound_prog = bind_program(pid, exported_spec, prog.model_id, prog.inference)
                 repo.root.setdefault("specs", {})[spec_id] = repo.put(exported_spec)
                 repo.root["programs"][pid] = repo.put(bound_prog)
                 live_cands.append(dataclasses.replace(cand, program_id=pid))

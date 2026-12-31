@@ -976,7 +976,7 @@ def search(
         contrast_library=task.contrast_library,
         has_objectives=bool(objectives),
         capture=capture,
-        profile_id=getattr(getattr(context, "task_profile", None), "profile_id", None),
+        profile_id=getattr(context, "task_model_id", None),
         budget=budget,
     )
     guarded_metric = guard_metric(

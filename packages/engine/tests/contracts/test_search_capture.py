@@ -426,7 +426,7 @@ def test_search_scopes_real_workers_and_uses_bound_profile(reuse):
         reflection_lm=RecordingDummyLM([{"new_instruction": "Check."}]),
         runtime=RuntimeConfig(num_threads=2, capture_search_predictions=True),
     )
-    ctx.task_profile = SimpleNamespace(profile_id="bound-model")
+    ctx.task_model_id = "bound-model"
     ctx.prediction_scope = scope
     result = search(task, ctx, precomputed_seed_validation=seed)
     if not reuse:

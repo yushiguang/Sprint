@@ -6,74 +6,49 @@ Defines declarative model profile lifecycle management, built-in OpenAI and Azur
 
 ## Requirements
 
-### Requirement: Declarative ModelProfile registry without persisted secrets
-The engine SHALL manage versioned, pure-JSON `ModelProfile` records via `engine.models` storing only declarative behavioral fields (`endpoint_id`, `model`, decoding/adapter options) and a deterministic `model_fingerprint`. Persistence MUST reject API keys, tokens, URLs, and live LM objects (`tests/unit/test_model_gateway.py::test_model_profile_registry_rejects_secrets_and_urls`, `INV-015`).
+### Requirement: Host-injected ModelGateway port contract
+`SprintEngine` SHALL accept a host-implemented `ModelGateway` protocol with thread-safe `describe(model_id) -> ModelCapabilities` (zero network I/O) and `complete(request: ModelRequest) -> ModelResponse`. Port types MUST require zero `dspy` or `lm15` imports (`tests/unit/test_model_gateway.py`, `packaging-verify`, INV-011, INV-015).
 
-#### Scenario: Registering a valid ModelProfile
-- **Given** a `SprintEngine` backed by `TaskStorage`
-- **When** a caller registers a `ModelProfile` referencing logical `endpoint_id` and decoding parameters
-- **Then** the profile is persisted as pure JSON with a stable `model_fingerprint` and retrievable via `engine.models.get` and `engine.models.list` without storing credentials or URLs.
+#### Scenario: Executing classification and reflection through a host gateway adapter
+- **Given** a `SprintEngine(storage=storage, gateway=host_gateway)` with a thread-safe host `ModelGateway`
+- **When** a caller evaluates a `Program` or runs `task.optimize(...)`
+- **Then** the engine queries `gateway.describe(model_id)` during preflight with zero `complete` calls, dispatches thread-safe `ModelRequest` objects (including multimodal `TextContent` / `ImageContent` messages) during execution, and never imports or runs built-in HTTP provider clients.
 
-#### Scenario: Rejecting credentials or URLs in ModelProfile
-- **Given** a `ModelProfile` payload containing an `api_key`, `base_url`, or live LM instance
-- **When** the caller attempts to construct or register the profile
-- **Then** registration fails with a validation error before writing to storage.
+#### Scenario: Rejecting unknown or unavailable model_id at preflight
+- **Given** a `ModelGateway` whose `describe(model_id)` raises `KeyError` or `ValueError` for an unknown or disabled `model_id`
+- **When** a caller plans `task.evaluate(...)` or `task.optimize(...)` referencing that `model_id`
+- **Then** preflight returns `Plan(ok=False)` with an explicit error and zero `complete` calls or storage writes occur.
 
-### Requirement: Built-in ModelGateway with runtime endpoint resolution
-The engine SHALL execute all task and reflection requests through its built-in `ModelGateway` configured via `GatewayConfig` (`endpoints` or dynamic `endpoint_resolver`), removing external `dspy.LM` injection. It MUST support OpenAI and internal Azure OpenAI endpoints without adding third-party SDK runtime dependencies (`tests/unit/test_model_gateway.py::test_openai_and_azure_internal_endpoint_routing`, `packaging-verify`).
+### Requirement: Engine-owned InferenceSpec value object and capability preflight
+The engine SHALL own an immutable pure-JSON `InferenceSpec` value object. Plan preflight MUST validate every non-`None` field against `ModelCapabilities.param_specs` (`NumericRange` / `frozenset[str]`) before reservation and hash `(model_id, revision, supports_response_schema, InferenceSpec)` into `model_fingerprint` (`tests/unit/test_model_gateway.py`, `tests/workflows/test_plan_preparation.py`, INV-004, INV-012, INV-015).
 
-#### Scenario: Resolving an internal Azure OpenAI endpoint dynamically
-- **Given** a `SprintEngine` configured with an `endpoint_resolver` returning an internal Azure proxy URL and credential with `api_version=None`
-- **When** a `Program` executes against a `ModelProfile` targeting that `endpoint_id`
-- **Then** the built-in gateway resolves the endpoint in memory, issues the request with the configured path mode (`direct` or `azure-deployment`) and auth header (`bearer` or `api-key`), and never persists URLs or credentials.
+#### Scenario: Rejecting unsupported or out-of-range inference parameters at preflight
+- **Given** a `ModelGateway.describe("m1")` returning `param_specs={"temperature": NumericRange(0.0, 1.0), "reasoning_effort": frozenset({"low", "high"})}`
+- **When** a caller plans evaluation or optimization with `InferenceSpec(temperature=1.5)` or `InferenceSpec(seed=7)` or `InferenceSpec(reasoning_effort="medium")`
+- **Then** preflight returns `Plan(ok=False)` identifying the unsupported or out-of-range parameter with zero `complete` calls or storage writes.
 
-#### Scenario: Rejecting missing endpoint binding before model calls
-- **Given** a `ModelProfile` whose `endpoint_id` is absent from `GatewayConfig`
-- **When** a caller plans or executes a run referencing that profile
-- **Then** preflight validation reports the missing endpoint error and execution refuses to start.
+#### Scenario: Detecting capability or revision drift between plan and execution
+- **Given** a valid Plan created when `describe("m1")` reported `supports_response_schema=True` and `revision="r1"`
+- **When** `describe("m1")` changes to `supports_response_schema=False` or `revision="r2"` before `plan.execute()` reserves the run
+- **Then** execution fails closed before reservation and inference, requiring replanning, and the resulting `model_fingerprint` differs so baseline reuse never mixes incompatible runs.
 
-### Requirement: Native attempt metering and optional sanitized exchange tracing
-The gateway SHALL deduplicate attempts by run and attempt ID, reject conflicts, group retries by stable request ID and retain reported `Usage`. It MUST isolate worker scopes and honor cancellation. Only an explicit in-memory `trace_sink` MAY receive sanitized exchanges (`tests/unit/test_runtime_gateway.py`, `tests/unit/test_model_gateway.py`, `tests/workflows/test_acceptance.py`, INV-005, INV-012, INV-014, INV-015).
+### Requirement: Controlled response format contract and failure isolation
+`ModelRequest` SHALL declare `response_format: Literal["text", "json"]` and optional `response_schema` (strict, without parser defaults, only when `role="task"` and `supports_response_schema=True`). `ModelResponse.text` MUST remain plain `str` so invalid JSON scores `FORMAT_ERROR`, while `ModelGatewayError` aborts and `ModelRequestCancelled` cancels (`tests/unit/test_model_gateway.py`, `tests/unit/test_program.py`, INV-005, INV-007).
 
-#### Scenario: Metering without persisting raw prompts by default
-- **Given** no configured trace sink
-- **When** evaluation or optimization invokes the gateway
-- **Then** `RuntimeStatistics` retains deduplicated `AttemptRecord` metadata, usage, elapsed time, HTTP status, provider request ID and error code, but no raw prompt or exchange enters storage or ordinary events.
+#### Scenario: Respecting supports_response_schema=False without failing classification
+- **Given** a `ModelGateway.describe("m-no-schema")` returning `supports_response_schema=False`
+- **When** evaluating a classification `Program` bound to `"m-no-schema"`
+- **Then** `ModelRequest` carries `response_format="json"` and `response_schema=None`, valid JSON returned in `ModelResponse.text` scores as `VALID`, and non-JSON model output (such as a refusal or truncation) scores as `FORMAT_ERROR` without aborting the run.
 
-#### Scenario: Per-candidate reports reconcile to the ledger
-- **Given** two candidates evaluating overlapping samples on a thread barrier, for fresh and reused seed paths
-- **When** one request receives HTTP 429 with usage then succeeds under a different response model name
-- **Then** that request counts once with two distinct attempts and both reported usages. Requested and returned models stay distinct. Trace and stored attempts agree on candidate, phase, role, sample and profile; per-report counts reconcile to the corresponding cumulative totals without thread leakage.
+#### Scenario: Reflection requests text and infrastructure errors abort cleanly
+- **Given** an optimization run whose reflection call runs via `ModelGateway.complete`
+- **When** the reflection request is dispatched, or a task call raises `ModelGatewayError` or `ModelRequestCancelled`
+- **Then** the reflection `ModelRequest` carries `response_format="text"` and `response_schema=None`, `ModelGatewayError` aborts execution instead of becoming `FORMAT_ERROR`, and `ModelRequestCancelled` transitions the run to `CANCELLED`.
 
-#### Scenario: Pre-send failure is not an HTTP attempt
-- **Given** a scripted resolver or request preparation error before transport
-- **When** executing or cancelling before the send
-- **Then** zero HTTP attempts are reported, no synthetic response is invented and the error or cancellation propagates.
+### Requirement: Logical request metering without engine retry loops
+The host `ModelGateway` SHALL own retries, rate-limiting, timeouts, and raw HTTP logs. The engine SHALL record logical requests, cumulative `TokenUsage`, `attempt_count`, `elapsed_seconds`, `provider_request_id`, `response_model`, and `http_status` from `ModelResponse`/`ModelGatewayError` into `RuntimeStatistics` without storing secrets or raw prompts (`tests/unit/test_runtime_gateway.py`, `tests/workflows/test_acceptance.py`, INV-012, INV-014, INV-015).
 
-#### Scenario: Emitting sanitized full exchange to optional trace sink
-- **Given** synthetic secrets in userinfo, URL query and fragment, unknown request and response headers, auth and cookies, plus distinct raw prompt, response and exception markers
-- **When** exercising successful, malformed-output and failed calls with and without a trace sink
-- **Then** both header directions and URL components are allowlisted, userinfo and fragments are removed, and only the configured sink sees sanitized debug bodies. Stored objects, run failure summaries and normal events contain neither raw exchange markers nor secrets; failures retain only controlled codes and identifiers.
-
-### Requirement: Canonical model behavior and role bindings
-`ModelProfile` and the gateway SHALL share canonical settings and protocol capabilities. Fingerprints MUST cover logical endpoint and effective behavior, excluding credentials, URLs and display IDs. Task, reflection and supplied replay profiles MUST retain resolvable immutable snapshots, IDs and digests (`tests/unit/test_model_gateway.py`, `tests/workflows/test_managed.py`, INV-007, INV-010, INV-012, INV-015).
-
-#### Scenario: Reject unapproved configuration
-- **Given** a URL-like ID, unknown strategy, arbitrary extra option or predictor override of controlled settings
-- **When** validating each configuration
-- **Then** the configuration is rejected before persistence or dispatch.
-
-#### Scenario: Same endpoint does not imply the same capability check
-- **Given** valid task and invalid reflection settings referring to the same endpoint
-- **When** planning optimization with a parameter unsupported by that protocol on the reflection profile only
-- **Then** preflight rejects the plan before any write or request; a conflicting definition under an existing profile ID is also rejected.
-
-#### Scenario: Routing matches the validated protocol
-- **Given** scripted transports using static endpoints and dynamic resolvers for Chat, Responses and Azure OpenAI
-- **When** sending valid classifications over direct and supported deployment paths
-- **Then** the actual method, URL, escaped deployment, optional API version, auth, decoding options and protocol-specific strict response schema agree with preflight, without parser defaults or predictor overrides.
-
-#### Scenario: Effective settings survive reopening
-- **Given** equivalent profiles with distinct IDs and different host credentials, and a third profile with a changed behavioral option
-- **When** opening stored dual-role optimization and profiled replay metadata in a new engine
-- **Then** the first two fingerprints agree, the third differs, every role resolves its own historical ID and digest, and replay does not require a gateway.
+#### Scenario: Aggregating host-retried requests into RuntimeStatistics
+- **Given** a host `ModelGateway.complete` that internally retries once and returns `ModelResponse(text='{"label":"A"}', usage=TokenUsage(input_tokens=20, output_tokens=5), attempt_count=2, provider_request_id="req-1", http_status=200)`
+- **When** evaluation completes
+- **Then** `RuntimeStatistics` records 1 logical request, 2 attempts (1 retry), and the reported cumulative token usage without storing raw prompts, credentials, or HTTP bodies.

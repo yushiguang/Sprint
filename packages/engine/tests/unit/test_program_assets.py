@@ -14,7 +14,7 @@ import dspy
 import pytest
 from dspy.utils import DummyLM
 
-from sprint.engine._contracts import ClassificationTarget, ModelProfile, Program
+from sprint.engine._contracts import ClassificationTarget, InferenceSpec, Program
 from sprint.engine.assets import (
     SCHEMA_VERSION,
     AssetCompatibilityError,
@@ -528,35 +528,24 @@ def test_three_layer_spec_profile_program_roundtrip_and_inheritance() -> None:
     )
     assert reordered_parent.spec_digest == parent_spec.spec_digest
 
-    # Bind the SAME ClassificationSpec with TWO distinct ModelProfiles -> two Programs
-    profile_a = ModelProfile(
-        profile_id="gpt-det-v1",
-        endpoint_id="openai-main",
-        model="gpt-4.1-mini",
-        temperature=0.0,
-        max_tokens=256,
-    )
-    profile_b = ModelProfile(
-        profile_id="gpt-warm-v1",
-        endpoint_id="azure-proxy",
-        model="gpt-4.1-mini",
-        temperature=0.7,
-        max_tokens=256,
-    )
-    program_a = bind_program("prog-a", parent_spec, profile_a)
-    program_b = bind_program("prog-b", parent_spec, profile_b)
+    # Bind the SAME ClassificationSpec with TWO distinct (model_id, InferenceSpec) -> two Programs
+    inf_a = InferenceSpec(temperature=0.0, max_tokens=256)
+    inf_b = InferenceSpec(temperature=0.7, max_tokens=256)
+    program_a = bind_program("prog-a", parent_spec, "gpt-4.1-mini", inf_a)
+    program_b = bind_program("prog-b", parent_spec, "gpt-4.1-mini", inf_b)
     assert isinstance(program_a, Program) and isinstance(program_b, Program)
     assert program_a.spec_id == program_b.spec_id == parent_spec.spec_id
     assert program_a.spec_digest == program_b.spec_digest == parent_spec.spec_digest
-    assert program_a.model_profile_id == "gpt-det-v1"
-    assert program_b.model_profile_id == "gpt-warm-v1"
-    assert program_a.model_profile_digest != program_b.model_profile_digest
+    assert program_a.model_id == program_b.model_id == "gpt-4.1-mini"
+    assert program_a.inference == inf_a
+    assert program_b.inference == inf_b
+    assert program_a.inference != program_b.inference
 
     # Reject binding wrong types
     with pytest.raises(AssetError, match="ClassificationSpec"):
-        bind_program("bad", object(), profile_a)  # type: ignore[arg-type]
-    with pytest.raises(AssetError, match="ModelProfile"):
-        bind_program("bad", parent_spec, "gpt-det-v1")  # type: ignore[arg-type]
+        bind_program("bad", object(), "gpt-4.1-mini", inf_a)  # type: ignore[arg-type]
+    with pytest.raises(AssetError, match="InferenceSpec"):
+        bind_program("bad", parent_spec, "gpt-4.1-mini", "not-a-spec")  # type: ignore[arg-type]
 
     # Child candidate cloned from restored parent mutates ONLY standalone instructions
     registry = ProgramFactoryRegistry({"two_step_v2": TwoStep})
@@ -607,7 +596,7 @@ def test_three_layer_spec_profile_program_roundtrip_and_inheritance() -> None:
     with pytest.raises(AssetSerializationError, match="Non-finite"):
         deserialize_spec(raw_spec.replace('"schema_version": 2', '"schema_version": NaN'))
 
-    # Secret & URL rejection (INV-015) on ClassificationSpec and ModelProfile
+    # Secret & URL rejection (INV-015) on ClassificationSpec
     with pytest.raises(AssetSerializationError, match="forbidden"):
         export_spec(dspy.Predict("review -> label", api_key="sk-secret"), spec_id="bad-secret")
     with pytest.raises(AssetSerializationError, match="forbidden"):
@@ -619,19 +608,6 @@ def test_three_layer_spec_profile_program_roundtrip_and_inheritance() -> None:
         export_spec(
             dspy.Predict("review -> label", note="https://proxy.example/v1"),
             spec_id="bad-url-value",
-        )
-    with pytest.raises(ValueError, match="URL"):
-        ModelProfile(
-            profile_id="bad-url",
-            endpoint_id="https://proxy.example/v1",
-            model="gpt-4.1-mini",
-        )
-    with pytest.raises(ValueError, match="Forbidden key"):
-        ModelProfile(
-            profile_id="bad-opt",
-            endpoint_id="openai-main",
-            model="gpt-4.1-mini",
-            extra_options={"headers": {"Authorization": "Bearer secret"}},
         )
 
     # Verify child restoration & fixtures offline
@@ -652,25 +628,22 @@ def test_three_layer_spec_profile_program_roundtrip_and_inheritance() -> None:
     assert report.rendering_verified is True
     assert report.cases_checked == 2
 
-    # Cross-process restoration of ClassificationSpec + ModelProfile + Program (INV-010)
-    program_child = bind_program("prog-child-a", reloaded, profile_a)
+    # Cross-process restoration of ClassificationSpec + InferenceSpec + Program (INV-010)
+    program_child = bind_program("prog-child-a", reloaded, "gpt-4.1-mini", inf_a)
     worker_payload = {
         "spec_json": raw_spec,
-        "profile_fields": {
-            "profile_id": profile_a.profile_id,
-            "endpoint_id": profile_a.endpoint_id,
-            "model": profile_a.model,
-            "temperature": profile_a.temperature,
-            "max_tokens": profile_a.max_tokens,
+        "model_id": "gpt-4.1-mini",
+        "inference_fields": {
+            "temperature": inf_a.temperature,
+            "max_tokens": inf_a.max_tokens,
         },
         "expected_program_id": program_child.program_id,
         "expected_spec_digest": program_child.spec_digest,
-        "expected_profile_digest": program_child.model_profile_digest,
     }
     worker_code = """
 import json, sys, dspy
 from dspy.utils import DummyLM
-from sprint.engine._contracts import ClassificationTarget, ModelProfile
+from sprint.engine._contracts import ClassificationTarget, InferenceSpec
 from sprint.engine.assets import (
     ProgramFactoryRegistry,
     SpecDefinition,
@@ -695,10 +668,11 @@ data = json.load(sys.stdin)
 spec = deserialize_spec(data["spec_json"])
 assert spec.schema_version == 2
 assert not hasattr(spec, "profile_id")
-profile = ModelProfile(**data["profile_fields"])
-program = bind_program(data["expected_program_id"], spec, profile)
+inf = InferenceSpec(**data["inference_fields"])
+program = bind_program(data["expected_program_id"], spec, data["model_id"], inf)
 assert program.spec_digest == data["expected_spec_digest"]
-assert program.model_profile_digest == data["expected_profile_digest"]
+assert program.model_id == data["model_id"]
+assert program.inference == inf
 
 target = ClassificationTarget("completeness", ("A", "B", "C"))
 defn = SpecDefinition(

@@ -15,10 +15,12 @@ import dspy
 import pytest
 
 from sprint.engine import (
-    EndpointConfig,
-    GatewayConfig,
-    ModelProfile,
+    InferenceSpec,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResponse,
     SprintEngine,
+    TokenUsage,
 )
 from sprint.engine._contracts import (
     ClassificationTarget,
@@ -197,8 +199,11 @@ class FakeContext:
 class _StubGateway:
     """Minimal gateway test double for ManagedTasks workflow harness tests."""
 
-    def validate_profile(self, profile: ModelProfile) -> tuple[str, ...]:
-        return ()
+    def describe(self, model_id: str) -> ModelCapabilities:
+        return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="r1")
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        raise AssertionError("HarnessEngine should not dispatch through _StubGateway")
 
 
 class HarnessEngine(ManagedTasks):
@@ -235,8 +240,12 @@ class HarnessEngine(ManagedTasks):
         control: Any = None,
         *,
         mode: str = "evaluate",
-        task_profile: ModelProfile | None = None,
-        reflection_profile: ModelProfile | None = None,
+        task_model_id: str | None = None,
+        task_inference: InferenceSpec | None = None,
+        task_capabilities: ModelCapabilities | None = None,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
+        reflection_capabilities: ModelCapabilities | None = None,
     ) -> FakeContext:
         ctx = FakeContext(control=control, predict_fn=self._predict_fn)
         self.contexts.append(ctx)
@@ -256,23 +265,20 @@ class HarnessEngine(ManagedTasks):
         task: ClassificationTask,
         *,
         definition: SpecDefinition | None = None,
-        profile: str | ModelProfile | None = None,
+        model_id: str = "stub-model",
+        inference: InferenceSpec | None = None,
         commit_id: str | None = None,
     ) -> tuple[Any, str]:
         from sprint.engine.assets import bind_program
 
         created = self._create_task_record(task, definition=definition, commit_id=commit_id)
-        if isinstance(profile, ModelProfile):
-            mp = profile
-        else:
-            pid = profile or "default-profile"
-            mp = ModelProfile(profile_id=pid, endpoint_id="ep-stub", model="stub-model")
         repo = Repository(self._require_storage(), created.task_id)
         spec_id = created.definition.seed_spec_id
         spec = repo.get(repo.root["specs"][spec_id])
         prog_id = f"prog-{uuid.uuid4().hex}"
-        repo.root["models"][mp.profile_id] = repo.put(mp)
-        repo.root["programs"][prog_id] = repo.put(bind_program(prog_id, spec, mp))
+        repo.root["programs"][prog_id] = repo.put(
+            bind_program(prog_id, spec, model_id, inference or InferenceSpec())
+        )
         repo.commit(created.revision, commit_id=f"bind:{prog_id}")
         return self._load_task_handle(created.task_id), prog_id
 
@@ -822,7 +828,7 @@ def test_create_load_task_and_feedback_roundtrip() -> None:
     assert view.definition.feature_version == "feat-v1"
     assert view.definition.label_versions == {"completeness": "meaning-v1"}
     assert view.definition.seed == 42
-    assert view.models.list().total_count == 0
+    assert not hasattr(view, "models")
     assert view.programs.list().total_count == 0
     assert view.specs.get(seed_spec_id).spec_id == seed_spec_id
     assert view.datasets.get("v1").version == "v1"
@@ -917,7 +923,7 @@ def test_optimize_search_and_run_sealing_and_baseline_chaining() -> None:
         reflection_lm=object(),
         predict_fn=_predict_by_instruction,
     )
-    created, prog_id = engine.create_bound_task(task, definition=definition, profile="p1")
+    created, prog_id = engine.create_bound_task(task, definition=definition, model_id="p1")
     task_id = created.task_id
 
     # mode="search"
@@ -1049,7 +1055,7 @@ def test_partial_run_failure_recovery_and_cross_run_compare_results() -> None:
         execute_hook=_fail_on_second_candidate,
         predict_fn=_predict_by_instruction,
     )
-    created, prog_id = engine.create_bound_task(task, definition=definition, profile="p1")
+    created, prog_id = engine.create_bound_task(task, definition=definition, model_id="p1")
     task_id = created.task_id
 
     ctrl = FakeControl(run_id="run-partial")
@@ -1610,7 +1616,7 @@ def test_sqlite_reopen_full_lifecycle(tmp_path: Path) -> None:
             reflection_lm=object(),
             predict_fn=_predict_by_instruction,
         )
-        created, prog_id = writer.create_bound_task(task, definition=definition, profile="sql-v1")
+        created, prog_id = writer.create_bound_task(task, definition=definition, model_id="sql-v1")
         task_id = created.task_id
         opt = writer.optimize(
             task_id,
@@ -1631,7 +1637,7 @@ def test_sqlite_reopen_full_lifecycle(tmp_path: Path) -> None:
             predict_fn=_predict_by_instruction,
         )
         view = reader.load_task(task_id)
-        assert view.models.get("sql-v1").profile_id == "sql-v1"
+        assert view.programs.get(prog_id).model_id == "sql-v1"
         assert view.runs.get(run_id).status == "SUCCEEDED"
         assert view.results.get(run_id).records(candidate_id="1").total_count == 3
 
@@ -1786,7 +1792,7 @@ def test_compare_results_validation_and_diagnose_mismatch_rejection() -> None:
         reflection_lm=object(),
         predict_fn=_predict_by_instruction,
     )
-    created, prog_id = engine.create_bound_task(task, definition=definition, profile="p1")
+    created, prog_id = engine.create_bound_task(task, definition=definition, model_id="p1")
     task_id = created.task_id
 
     rep_test_1 = engine.evaluate_program(task_id, program_id=prog_id, split="test")
@@ -2050,77 +2056,43 @@ def test_prepare_success_bars_cancel_during_commit_and_idempotent_committed() ->
 def _v02_mock_gateway(
     task_labels: list[str],
     reflection_instructions: list[str],
-) -> tuple[GatewayConfig, list[str]]:
-    from dspy._vendor.lm15.transports import TransportResponse
-
+    *,
+    known_models: tuple[str, ...] = ("task-model", "refl-model"),
+) -> tuple[Any, list[str]]:
     calls: list[str] = []
     t_iter = iter(task_labels)
     r_iter = iter(reflection_instructions)
 
-    class _Transport:
-        def stream(self, request: Any) -> TransportResponse:
-            if "/reflection/" in request.url:
-                calls.append("reflection")
-                content = {"new_instruction": next(r_iter)}
-                model = "refl-model"
-            else:
-                calls.append("task")
-                content = {"label": next(t_iter)}
-                model = "task-model"
-            payload = {
-                "id": "chatcmpl-v02",
-                "object": "chat.completion",
-                "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": json.dumps(content, ensure_ascii=False),
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
-            }
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            return TransportResponse(
-                status=200,
-                reason="OK",
-                headers=[("content-type", "application/json"), ("x-request-id", "req-v02")],
-                http_version="HTTP/1.1",
-                chunks=iter((raw,)),
-                release=lambda _done: None,
+    class _Gateway:
+        def describe(self, model_id: str) -> ModelCapabilities:
+            if model_id not in known_models:
+                raise KeyError(f"Unknown model_id: {model_id!r}")
+            return ModelCapabilities(
+                model_id=model_id, supports_response_schema=True, revision="r1"
             )
 
-    cfg = GatewayConfig(
-        endpoints={
-            "task-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://task-gateway.example/v1",
-                api_key="ephemeral-not-stored",
-            ),
-            "refl-ep": EndpointConfig(
-                protocol="openai-chat",
-                base_url="https://reflection-gateway.example/reflection/v1",
-                api_key="ephemeral-not-stored",
-            ),
-        },
-        transport=_Transport(),
-    )
-    return cfg, calls
+        def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.role == "reflection":
+                calls.append("reflection")
+                text = json.dumps({"new_instruction": next(r_iter)}, ensure_ascii=False)
+            else:
+                calls.append("task")
+                text = json.dumps({"label": next(t_iter)}, ensure_ascii=False)
+            return ModelResponse(
+                text=text,
+                usage=TokenUsage(input_tokens=9, output_tokens=3, total_tokens=12),
+                provider_request_id="req-v02",
+                response_model=request.model_id,
+                http_status=200,
+            )
+
+    return _Gateway(), calls
 
 
 def test_two_stage_plan_execute_sync_and_invalid_plan_rejection() -> None:
     storage = MemoryTaskStorage()
-    gw_cfg, calls = _v02_mock_gateway(task_labels=["A", "C", "A"], reflection_instructions=[])
-    engine = SprintEngine(storage=storage, gateway=gw_cfg, runtime=RuntimeConfig(num_threads=1))
-    profile = ModelProfile(profile_id="v02-task", endpoint_id="task-ep", model="task-model")
-    missing_ep_profile = ModelProfile(
-        profile_id="v02-missing", endpoint_id="unknown-ep", model="task-model"
-    )
-    engine.models.register(profile)
-    engine.models.register(missing_ep_profile)
+    gw, calls = _v02_mock_gateway(task_labels=["A", "C", "A"], reflection_instructions=[])
+    engine = SprintEngine(storage=storage, gateway=gw, runtime=RuntimeConfig(num_threads=1))
 
     target = ClassificationTarget("completeness", ("A", "B", "C"))
     base_ds = Dataset(
@@ -2139,7 +2111,7 @@ def test_two_stage_plan_execute_sync_and_invalid_plan_rejection() -> None:
     task_a = engine.tasks.create(classification)
     task_id = task_a.task_id
     seed_spec_id = task_a.definition.seed_spec_id
-    seed_prog = task_a.programs.create(seed_spec_id, "v02-task")
+    seed_prog = task_a.programs.create(seed_spec_id, "task-model")
     task_a = task_a.refresh()
     task_b = engine.tasks.get(task_id)
 
@@ -2152,13 +2124,14 @@ def test_two_stage_plan_execute_sync_and_invalid_plan_rejection() -> None:
     assert calls == []
     assert engine.tasks.get(task_id).revision == 2
 
-    # Invalid plan (missing endpoint binding) rejects before touching storage or models.
-    bad_prog = task_a.programs.create(seed_spec_id, "v02-missing")
+    # Invalid plan (unknown model_id) rejects before touching storage or models.
+    offline_engine = SprintEngine(storage=storage)
+    bad_prog = offline_engine.tasks.get(task_id).programs.create(seed_spec_id, "unknown-model")
     task_rev3 = task_a.refresh()
     bad_plan = task_rev3.evaluate(bad_prog.program_id, split="validation")
     assert bad_plan.ok is False
-    assert any("unknown-ep" in err for err in bad_plan.errors)
-    with pytest.raises(ValueError, match="unknown-ep"):
+    assert any("unknown-model" in err for err in bad_plan.errors)
+    with pytest.raises(ValueError, match="unknown-model"):
         bad_plan.execute()
     assert calls == []
     assert engine.tasks.get(task_id).revision == 3
@@ -2180,19 +2153,15 @@ def test_two_stage_plan_execute_sync_and_invalid_plan_rejection() -> None:
 
 def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
     storage = MemoryTaskStorage()
-    gw_cfg, calls = _v02_mock_gateway(
+    gw, calls = _v02_mock_gateway(
         task_labels=["A", "C", "A", "C", "A"] + ["A", "C", "A"],
         reflection_instructions=["Inherited rule v1.", "Continued rule v2."],
     )
     engine = SprintEngine(
         storage=storage,
-        gateway=gw_cfg,
+        gateway=gw,
         runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
     )
-    task_profile = ModelProfile(profile_id="cont-task", endpoint_id="task-ep", model="task-model")
-    refl_profile = ModelProfile(profile_id="cont-refl", endpoint_id="refl-ep", model="refl-model")
-    engine.models.register(task_profile)
-    engine.models.register(refl_profile)
 
     seed_pred = dspy.Predict("review, synopsis -> label")
     seed_pred.signature = seed_pred.signature.with_instructions("Seed instruction.")
@@ -2219,12 +2188,17 @@ def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
             seed=0,
         ),
     )
+    seed_inference = InferenceSpec(temperature=0.35, max_tokens=256, reasoning_effort="low")
     task = engine.tasks.create(classification)
-    seed_prog = task.programs.create(task.definition.seed_spec_id, "cont-task")
+    seed_prog = task.programs.create(
+        task.definition.seed_spec_id, "task-model", inference=seed_inference
+    )
     task = task.refresh()
 
-    # Initial optimization exports candidate 1 inheriting parent demos and mutating instructions.
-    first_plan = task.optimize(seed_prog.program_id, mode="search", reflection_profile="cont-refl")
+    # Initial optimization exports candidate 1 inheriting parent demos and (model_id, inference).
+    first_plan = task.optimize(
+        seed_prog.program_id, mode="search", reflection_model_id="refl-model"
+    )
     first_res = first_plan.execute()
     assert first_res.statistics.metric_calls == calls.count("task") == 5
     cand1 = first_res.candidates[1]
@@ -2232,6 +2206,9 @@ def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
 
     task = task.refresh()
     prog1 = task.programs.get(cand1.program_id)
+    # INV-006 / INV-010: derived child Program inherits seed (model_id, inference) unchanged.
+    assert prog1.model_id == seed_prog.model_id == "task-model"
+    assert prog1.inference == seed_prog.inference == seed_inference
     spec1 = task.specs.get(prog1.spec_id)
     assert "Inherited rule v1." in spec1.predictors[0].instructions
     assert len(spec1.predictors[0].demos) == 1
@@ -2251,7 +2228,7 @@ def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
             use_merge=False,
             seed=0,
         ),
-        reflection_profile="cont-refl",
+        reflection_model_id="refl-model",
     )
     assert cont_plan.ok is True
     assert cont_plan.baseline_reuse.reused is True
@@ -2278,20 +2255,17 @@ def test_model_free_task_creation_and_engine_generated_program_ids() -> None:
     assert other.task_id != task.task_id
     assert other.definition.seed_spec_id != task.definition.seed_spec_id
 
-    assert task.models.list().total_count == 0
+    assert not hasattr(task, "models")
     assert task.programs.list().total_count == 0
     assert task.datasets.validate().ok is True
     seed_spec = task.specs.get(task.definition.seed_spec_id)
     assert seed_spec.spec_id == task.definition.seed_spec_id
 
-    profile_a = engine.models.register(
-        ModelProfile(profile_id="prof-a", endpoint_id="task-ep", model="model-a")
-    )
-    profile_b = ModelProfile(profile_id="prof-b", endpoint_id="task-ep", model="model-b")
-
-    prog_a = task.programs.create(seed_spec.spec_id, profile_a.profile_id)
+    inf_a = InferenceSpec(temperature=0.0)
+    inf_b = InferenceSpec(temperature=0.2, max_tokens=128)
+    prog_a = task.programs.create(seed_spec.spec_id, "model-a", inference=inf_a)
     task = task.refresh()
-    prog_b = task.programs.create(seed_spec.spec_id, profile_b)
+    prog_b = task.programs.create(seed_spec.spec_id, "model-b", inference=inf_b)
     task = task.refresh()
 
     assert prog_a.program_id.startswith("prog-")
@@ -2299,7 +2273,7 @@ def test_model_free_task_creation_and_engine_generated_program_ids() -> None:
     assert prog_a.program_id != prog_b.program_id
     assert prog_a.spec_id == seed_spec.spec_id
     assert prog_b.spec_id == seed_spec.spec_id
-    assert prog_a.model_profile_digest == profile_a.model_fingerprint
-    assert prog_b.model_profile_digest == profile_b.model_fingerprint
+    assert prog_a.model_id == "model-a" and prog_a.inference == inf_a
+    assert prog_b.model_id == "model-b" and prog_b.inference == inf_b
     assert task.programs.list().total_count == 2
 

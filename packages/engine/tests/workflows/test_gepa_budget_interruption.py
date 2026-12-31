@@ -9,7 +9,6 @@ from sprint.engine import (
     ExecutionCancelled,
     ExecutionControl,
     ExecutionFailed,
-    ModelProfile,
     ObserverConfig,
     RuntimeConfig,
     SprintEngine,
@@ -17,11 +16,8 @@ from sprint.engine import (
 from sprint.engine._integrations.gepa import GEPAMetricAdapter
 from sprint.engine.storage import MemoryTaskStorage
 
-_TASK = ModelProfile(profile_id="task", endpoint_id="task-ep", model="task-model")
-_REFLECTION = ModelProfile(profile_id="refl", endpoint_id="refl-ep", model="reflection-model")
 
-
-def _case(reuse, budget, events, *, threads=1, on_update=None, trace_sink=None):
+def _case(reuse, budget, events, *, threads=1, on_update=None):
     gateway, transport = _make_gateway(["A", "B", "A", "C", "A", "B"], ["New instruction."])
     control = ExecutionControl("search")
 
@@ -34,11 +30,11 @@ def _case(reuse, budget, events, *, threads=1, on_update=None, trace_sink=None):
     engine = SprintEngine(
         storage=MemoryTaskStorage(),
         gateway=gateway,
-        observer=ObserverConfig(event_handler=observe, trace_sink=trace_sink),
+        observer=ObserverConfig(event_handler=observe),
         runtime=RuntimeConfig(num_threads=threads, capture_search_predictions=True),
     )
     task = engine.tasks.create(_build_task(max_metric_calls=budget))
-    seed_program = task.programs.create(task.definition.seed_spec_id, _TASK)
+    seed_program = task.programs.create(task.definition.seed_spec_id, "task-model")
     task = task.refresh()
     if reuse:
         task.evaluate(seed_program.program_id, split="validation").execute()
@@ -79,21 +75,21 @@ def test_cancelled_batch_only_reports_completed_scores(monkeypatch, reuse, durin
 
     monkeypatch.setattr(GEPAMetricAdapter, "__call__", score)
     if during_validation:
-        stream = transport.stream
+        orig_complete = transport.complete
         lock = Lock()
 
-        def cancel_in_transport(request):
+        def cancel_in_gateway(request):
             with lock:
-                response = stream(request)
+                response = orig_complete(request)
                 last = len(transport.task_requests) == seed + 4
             if last:
                 assert first_validation.wait(5)
                 accepted.append(control.request_cancel())
             return response
 
-        monkeypatch.setattr(transport, "stream", cancel_in_transport)
+        monkeypatch.setattr(transport, "complete", cancel_in_gateway)
 
-    plan = task.optimize(program_id, mode="search", reflection_profile=_REFLECTION)
+    plan = task.optimize(program_id, mode="search", reflection_model_id="reflection-model")
     assert plan.ok and plan.baseline_reuse.reused is reuse
     with pytest.raises(ExecutionCancelled):
         plan.execute(control=control)
@@ -125,7 +121,7 @@ def test_scoring_failure_keeps_partial_progress_and_cause(monkeypatch, during_se
 
     monkeypatch.setattr(GEPAMetricAdapter, "__call__", score)
     with pytest.raises(ExecutionFailed) as error:
-        task.optimize(program_id, mode="search", reflection_profile=_REFLECTION).execute(control=control)
+        task.optimize(program_id, mode="search", reflection_model_id="reflection-model").execute(control=control)
     assert error.value.__cause__ is failure
     assert _budget_updates(events) == ([1] if during_seed else [1, 2, 3])
     progress = [e.payload.search for e in events if e.kind == "PROGRESS"][-1]
@@ -152,7 +148,7 @@ def test_denied_validation_wins_over_same_iteration_stop(reuse, request_stop):
         return snapshot.iteration >= 1
 
     task, program_id, control, transport = _case(reuse, seed + 3, events, on_update=on_update)
-    plan = task.optimize(program_id, mode="search", reflection_profile=_REFLECTION, stop_condition=stop)
+    plan = task.optimize(program_id, mode="search", reflection_model_id="reflection-model", stop_condition=stop)
     result = plan.execute(control=control)
     assert len(transport.task_requests) == seed + 2
     assert requests == ([True] if request_stop else [])
@@ -164,13 +160,14 @@ def test_denied_validation_wins_over_same_iteration_stop(reuse, request_stop):
 
 @pytest.mark.parametrize("reuse", [True, False])
 @pytest.mark.parametrize("funded", [True, False])
-def test_whole_validation_ids_match_traces_and_attempts(reuse, funded):
+def test_whole_validation_ids_match_attempts(reuse, funded):
     seed = 0 if reuse else 2
-    traces = []
     task, program_id, control, transport = _case(
-        reuse, seed + (4 if funded else 3), [], threads=2, trace_sink=traces.append
+        reuse, seed + (4 if funded else 3), [], threads=2
     )
-    result = task.optimize(program_id, mode="search", reflection_profile=_REFLECTION).execute(control=control)
+    result = task.optimize(
+        program_id, mode="search", reflection_model_id="reflection-model"
+    ).execute(control=control)
     assert set(result.validation_records) == ({"0", "1"} if funded else {"0"})
     expected = {("0", "tr-1"), (None, "tr-1")}
     if not reuse:
@@ -178,10 +175,10 @@ def test_whole_validation_ids_match_traces_and_attempts(reuse, funded):
     if funded:
         expected.update({("1", "val-1"), ("1", "val-2")})
     assert len(transport.task_requests) == len(expected)
-    for ledger in (traces, result.runtime_statistics.attempts):
-        calls = [
-            (row.candidate_id, row.sample_id)
-            for row in ledger if row.run_id == control.run_id and row.role == "task"
-        ]
-        assert len(calls) == len(expected)
-        assert set(calls) == expected
+    calls = [
+        (row.candidate_id, row.sample_id)
+        for row in result.runtime_statistics.attempts
+        if row.run_id == control.run_id and row.role == "task"
+    ]
+    assert len(calls) == len(expected)
+    assert set(calls) == expected

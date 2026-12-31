@@ -15,7 +15,7 @@ from ._contracts import (
     ClassificationTarget,
     EvaluationDataset,
     EvaluationPolicy,
-    ModelProfile,
+    InferenceSpec,
     RuntimeConfig,
     _validate_predictor_options,
 )
@@ -241,8 +241,9 @@ def _create_execution_context(
     control: Any,
     event_handler: Any,
     gateway: Any = None,
-    task_profile: ModelProfile | None = None,
-    trace_sink: Any = None,
+    model_id: str | None = None,
+    inference: InferenceSpec | None = None,
+    capabilities: Any = None,
 ) -> Any:
     from ._runtime import ExecutionContext
 
@@ -255,10 +256,12 @@ def _create_execution_context(
     }
     if gateway is not None:
         kwargs["gateway"] = gateway
-    if task_profile is not None:
-        kwargs["task_profile"] = task_profile
-    if trace_sink is not None:
-        kwargs["trace_sink"] = trace_sink
+    if model_id is not None:
+        kwargs["task_model_id"] = model_id
+    if inference is not None:
+        kwargs["task_inference"] = inference
+    if capabilities is not None:
+        kwargs["task_capabilities"] = capabilities
     return ExecutionContext(**kwargs)
 
 
@@ -913,32 +916,34 @@ class DatasetEvaluator:
         task_lm: Any = None,
         task_adapter: Any = None,
         gateway: Any = None,
-        model_profile: ModelProfile | None = None,
-        trace_sink: Any = None,
+        model_id: str | None = None,
+        inference: InferenceSpec | None = None,
+        capabilities: Any = None,
         runtime: RuntimeConfig | None = None,
         event_handler: Any = None,
         prediction_sink: PredictionSink | None = None,
         batch_size: int = 100,
         profile_id: str | None = None,
     ) -> None:
-        if task_lm is not None and model_profile is not None:
-            raise ValueError("provide either task_lm or model_profile, not both")
-        if model_profile is not None and not isinstance(model_profile, ModelProfile):
+        if task_lm is not None and model_id is not None:
+            raise ValueError("provide either task_lm or model_id, not both")
+        if model_id is not None and not _is_nonblank_str(model_id):
+            raise ValueError("model_id must be a nonblank string or None")
+        if inference is not None and not isinstance(inference, InferenceSpec):
             raise TypeError(
-                f"model_profile must be a ModelProfile or None, got {type(model_profile).__name__}"
+                f"inference must be an InferenceSpec or None, got {type(inference).__name__}"
             )
-        if model_profile is not None and gateway is None:
-            raise ValueError("gateway is required when model_profile is provided")
-        if trace_sink is not None and not callable(trace_sink):
-            raise TypeError("trace_sink must be callable or None")
+        if model_id is not None and gateway is None:
+            raise ValueError("gateway is required when model_id is provided")
         self.sample_evaluator = SampleEvaluator(targets, evaluation)
         self.targets: tuple[ClassificationTarget, ...] = self.sample_evaluator.targets
         self.evaluation: EvaluationPolicy = self.sample_evaluator.evaluation
         self.task_lm = task_lm
         self.task_adapter = task_adapter
         self.gateway = gateway
-        self.model_profile = model_profile
-        self.trace_sink = trace_sink
+        self.model_id = model_id
+        self.inference = inference
+        self.capabilities = capabilities
         self.runtime = RuntimeConfig() if runtime is None else runtime
         if not isinstance(self.runtime, RuntimeConfig):
             raise TypeError(
@@ -1113,12 +1118,12 @@ class DatasetEvaluator:
         )
         search_run_id, candidate_id = self._resolve_candidate_ref(candidate_ref)
         examples, by_id = self._validate_dataset(dataset)
-        ctx_task_profile = getattr(context, "task_profile", None)
+        ctx_task_model_id = getattr(context, "task_model_id", None)
         binding: AbstractContextManager[
             tuple[Callable[..., dspy.Prediction] | None, Callable[[], RuntimeStatistics]]
         ]
         if program is not None:
-            profiled = isinstance(ctx_task_profile, ModelProfile)
+            profiled = isinstance(ctx_task_model_id, str)
             self._validate_program(program, examples, profiled=profiled)
             adapter = getattr(context, "task_adapter", None)
             if isinstance(program, dspy.Module) and (profiled or adapter is None):
@@ -1140,9 +1145,9 @@ class DatasetEvaluator:
             replay_by_id = self._validate_replay_predictions(predictions, by_id)
 
         effective_profile_id = (
-            getattr(ctx_task_profile, "profile_id", None)
+            ctx_task_model_id
             or self.profile_id
-            or getattr(self.model_profile, "profile_id", None)
+            or self.model_id
             or getattr(context, "profile_id", None)
         )
 
@@ -1261,16 +1266,18 @@ class DatasetEvaluator:
         candidate_ref: tuple[str, str] | None = None,
         control: Any = None,
         gateway: Any = None,
-        model_profile: ModelProfile | None = None,
-        trace_sink: Any = None,
+        model_id: str | None = None,
+        inference: InferenceSpec | None = None,
+        capabilities: Any = None,
     ) -> EvaluationReport:
         """Evaluate a classification program over a labeled ``EvaluationDataset``."""
         resolved_gateway = self.gateway if gateway is None else gateway
-        resolved_profile = self.model_profile if model_profile is None else model_profile
-        resolved_trace_sink = self.trace_sink if trace_sink is None else trace_sink
-        resolved_task_lm = None if resolved_profile is not None else self.task_lm
-        if model_profile is not None and self.task_lm is not None:
-            raise ValueError("cannot pass model_profile when DatasetEvaluator has task_lm")
+        resolved_model_id = self.model_id if model_id is None else model_id
+        resolved_inference = self.inference if inference is None else inference
+        resolved_capabilities = self.capabilities if capabilities is None else capabilities
+        resolved_task_lm = None if resolved_model_id is not None else self.task_lm
+        if model_id is not None and self.task_lm is not None:
+            raise ValueError("cannot pass model_id when DatasetEvaluator has task_lm")
         context = _create_execution_context(
             task_lm=resolved_task_lm,
             task_adapter=self.task_adapter,
@@ -1278,8 +1285,9 @@ class DatasetEvaluator:
             control=control,
             event_handler=self.event_handler,
             gateway=resolved_gateway,
-            task_profile=resolved_profile,
-            trace_sink=resolved_trace_sink,
+            model_id=resolved_model_id,
+            inference=resolved_inference,
+            capabilities=resolved_capabilities,
         )
         try:
             if program is None:
