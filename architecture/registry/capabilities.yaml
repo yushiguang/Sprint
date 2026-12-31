@@ -204,9 +204,9 @@ capabilities:
       - tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation
       - tests/workflows/test_plan_preparation.py::test_budget_separates_seed_exploration_and_all_post_tests[run-reuse]
       - tests/workflows/test_offline_cancellation.py::test_cancel_during_staging_never_publishes[apply_reviews]
-      - tests/workflows/test_execution_bindings.py::test_runtime_pinned_for_execution_and_redelivery[replay]
+      - tests/workflows/test_execution_bindings.py::test_runtime_pinned_for_execution_and_redelivery[evaluate]
     notes: >-
-      v0.2 强制执行零 LM 预检计划（EvaluationPlan / OptimizationPlan / ReplayPlan /
+      v0.2 强制执行零 LM 预检计划（EvaluationPlan / OptimizationPlan /
       DiagnosticPlan / ComparisonPlan / DatasetMutationPlan）与同步 .execute()；
       预检固定输入与修订，支持 auto / explicit / disabled 三种 Scope I 基线验证复用模式。
       经摘要与离线重算核验的复用种子不消耗新增评分预算；计划单列种子、探索与全部

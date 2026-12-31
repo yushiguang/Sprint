@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
@@ -26,7 +26,6 @@ from ._managed import (
     _compute_request_key,
     _decode_evaluation_policy,
     _require_nonblank,
-    _validate_candidate_ref,
 )
 from ._persistence import Repository, empty_root, paginate_items
 from ._runtime import ExecutionContext, ExecutionControl
@@ -43,7 +42,6 @@ from .plans import (
     DiagnosticPlan,
     EvaluationPlan,
     OptimizationPlan,
-    ReplayPlan,
 )
 from .program import ClassificationJSONAdapter
 from .quality import DataQualityReport
@@ -51,7 +49,6 @@ from .quality import validate_dataset as inspect_dataset
 from .results import (
     EvaluationResult,
     OptimizationResult,
-    PredictionInput,
     PredictionRecord,
 )
 from .sample_sets import ReviewDecision, SampleSetPlan
@@ -71,7 +68,6 @@ from .workflows._preparation import (
     snapshot,
     validate_program_options,
     validate_publication,
-    validate_replay_inputs,
 )
 from .workflows._publication import offline_execution
 from .workflows.baseline_reuse import resolve_baseline_validation
@@ -336,7 +332,6 @@ class SprintEngine(ManagedTasks):
         self,
         control: Any = None,
         *,
-        replay: bool = False,
         mode: str = "evaluate",
         task_profile: ModelProfile | None = None,
         reflection_profile: ModelProfile | None = None,
@@ -347,12 +342,10 @@ class SprintEngine(ManagedTasks):
             mode=cast(Literal["search", "run", "evaluate"], mode),
             runtime=runtime or self.runtime,
             event_handler=self.observer.event_handler,
-            gateway=None if replay else self.gateway,
-            task_profile=None if replay else task_profile,
-            reflection_profile=(
-                reflection_profile if (not replay and mode != "evaluate") else None
-            ),
-            trace_sink=None if replay else self.observer.trace_sink,
+            gateway=self.gateway,
+            task_profile=task_profile,
+            reflection_profile=reflection_profile if mode != "evaluate" else None,
+            trace_sink=self.observer.trace_sink,
         )
 
     def _evaluate(
@@ -877,102 +870,6 @@ class SprintEngine(ManagedTasks):
             model_profile_digest=model_profile_digest or None,
             reflection_profile_id=refl_profile.profile_id if refl_profile is not None else None,
             estimated_task_calls=budget.estimated_max_task_calls if ok else 0,
-            _executor=_exec if ok else None,
-        )
-
-    def _plan_replay(
-        self,
-        task: Task,
-        *,
-        predictions: Iterable[PredictionInput],
-        split: str,
-        dataset_version: str | None = None,
-        candidate_ref: tuple[str, str] | None = None,
-        family_id: str | None = None,
-        model_profile: str | ModelProfile | None = None,
-    ) -> ReplayPlan:
-        storage = self._require_storage()
-        errors: list[str] = []
-        repo = Repository(storage, task.task_id, revision=task.revision)
-        if repo.revision == 0:
-            raise TaskNotFoundError(task.task_id, revision=task.revision)
-        task_def = self._load_definition(repo)
-        effective_ds_ver = (
-            task_def.current_dataset_version if dataset_version is None else dataset_version
-        )
-        pred_tuple: tuple[PredictionInput, ...] = ()
-        validated_cref: tuple[str, str] | None = None
-        resolved_profile: ModelProfile | None = None
-        try:
-            pinned_runtime = snapshot(self.runtime)
-            _require_nonblank("split", split)
-            _require_nonblank("dataset_version", effective_ds_ver)
-            if family_id is not None:
-                _require_nonblank("family_id", family_id)
-            pred_tuple = snapshot(tuple(predictions))
-            validated_cref = _validate_candidate_ref(candidate_ref)
-            _, dataset = self._snapshot(repo, effective_ds_ver)
-            eval_ds = dataset.partition(split)
-            if split == "test":
-                self._check_holdout(
-                    repo, task_def, dataset, validated_cref[0] if validated_cref else None
-                )
-            validate_evaluation_dataset(
-                eval_ds, task_def.targets, feature_version=task_def.feature_version
-            )
-            validate_replay_inputs(
-                eval_ds,
-                task_def.targets,
-                _decode_evaluation_policy(task_def.evaluation),
-                pred_tuple,
-            )
-            profile = (
-                self._resolve_profile_in_repo(repo, model_profile)
-                if model_profile is not None
-                else None
-            )
-            resolved_profile = snapshot(
-                evaluation_flow.resolve_replay_profile(
-                    self,
-                    repo,
-                    task_def,
-                    validated_cref,
-                    profile,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append(str(exc))
-
-        dedup_errors = tuple(dict.fromkeys(errors))
-        ok = not dedup_errors
-        pinned_rev = task.revision
-
-        def _exec(control: ExecutionControl | None) -> Any:
-            return evaluation_flow.replay_predictions(
-                task._require_engine(),
-                task.task_id,
-                predictions=pred_tuple,
-                split=split,
-                dataset_version=effective_ds_ver,
-                candidate_ref=validated_cref,
-                expected_revision=pinned_rev,
-                family_id=family_id,
-                model_profile=resolved_profile,
-                pinned_runtime=pinned_runtime,
-                control=control,
-            )
-
-        return ReplayPlan(
-            ok=ok,
-            errors=dedup_errors,
-            warnings=(),
-            task_id=task.task_id,
-            revision=pinned_rev,
-            dataset_version=effective_ds_ver,
-            split=split,
-            prediction_count=len(pred_tuple),
-            candidate_ref=validated_cref,
-            estimated_task_calls=0,
             _executor=_exec if ok else None,
         )
 

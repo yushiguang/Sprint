@@ -406,7 +406,7 @@ model {
 
       plans = component '两阶段同步计划模型 (plans.py)' {
         #workflow #shipped
-        description '冻结的 BaselineReusePlan / BudgetPlan / EvaluationPlan / OptimizationPlan / ReplayPlan / DiagnosticPlan / ComparisonPlan / DatasetMutationPlan 与同步 .execute()。'
+        description '冻结的 BaselineReusePlan / BudgetPlan / EvaluationPlan / OptimizationPlan / DiagnosticPlan / ComparisonPlan / DatasetMutationPlan 与同步 .execute()。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/plans.py 'plans.py'
         metadata {
           source 'packages/engine/src/sprint/engine/plans.py'
@@ -476,7 +476,7 @@ model {
 
       wf_evaluation = component '评价与回放工作流 (workflows/evaluation.py)' {
         #workflow #shipped
-        description 'evaluate / replay / compare；留出评价拦截早期搜索已见样本或分组。'
+        description 'evaluate / compare；留出评价拦截早期搜索已见样本或分组。'
         link https://github.com/yushiguang/Sprint/blob/main/packages/engine/src/sprint/engine/workflows/evaluation.py 'workflows/evaluation.py'
         metadata {
           source 'packages/engine/src/sprint/engine/workflows/evaluation.py'

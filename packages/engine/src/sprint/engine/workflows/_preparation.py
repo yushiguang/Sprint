@@ -6,13 +6,7 @@ from collections.abc import Sequence
 
 import dspy
 
-from .._contracts import (
-    ClassificationTarget,
-    EvaluationDataset,
-    EvaluationPolicy,
-    _validate_predictor_options,
-)
-from .._evaluation import DatasetEvaluator
+from .._contracts import _validate_predictor_options
 from .._persistence import (
     Codec,
     Repository,
@@ -20,7 +14,6 @@ from .._persistence import (
     encode_root_envelope,
     resolve_commit,
 )
-from ..results import PredictionInput
 from ..storage import CommitConflictError, TaskStorage
 
 
@@ -33,17 +26,6 @@ def snapshot[T](value: T) -> T:
 def validate_program_options(program: dspy.Module) -> None:
     for _, predictor in program.named_predictors():
         _validate_predictor_options(predictor.config)
-
-
-def validate_replay_inputs(
-    dataset: EvaluationDataset,
-    targets: Sequence[ClassificationTarget],
-    evaluation: EvaluationPolicy,
-    predictions: Sequence[PredictionInput],
-) -> None:
-    evaluator = DatasetEvaluator(targets, evaluation)
-    _, by_id = evaluator._validate_dataset(dataset)
-    evaluator._validate_replay_predictions(predictions, by_id)
 
 
 def validate_publication(

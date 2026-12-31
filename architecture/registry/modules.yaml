@@ -160,7 +160,7 @@ modules:
       sprint.engine 顶层公共门面（__init__.py）、SprintEngine（含 ModelRegistry /
       TaskRegistry）、两阶段同步 Plan -> execute() 的只读预检与输入快照、模型与修订
       绑定、Scope I 基线复用与诊断共用的历史证据核验、搜索候选与验证摘要封存，
-      以及评价、回放、比较、诊断、复核与补样的幂等编排和取消裁决。
+      以及评价、比较、诊断、复核与补样的幂等编排和取消裁决。
     layer: workflow
     likec4_id: sprint_engine.engine
     paths:

@@ -990,3 +990,48 @@ def test_real_sibling_domain_dataclasses_roundtrip_without_extra_types() -> None
     for obj in (definition, asset, policy, report, comparison, diag_policy, diag_report):
         decoded = _roundtrip(obj)
         assert decoded == obj
+
+
+def test_removed_replay_plan_wire_envelope_fails_closed_and_stateless_eval_preserved() -> None:
+    import sprint.engine as se
+    from sprint.engine._evaluation import DatasetEvaluator
+
+    assert not hasattr(se, "ReplayPlan")
+    assert not hasattr(se.Task, "replay")
+    assert ("sprint.engine.plans", "ReplayPlan", "dataclass") not in WIRE_TYPES
+
+    # Crafted ReplayPlan wire envelope must fail closed per INV-003 / INV-015.
+    raw_value = {
+        TYPE_TAG: "dataclass",
+        "module": "sprint.engine.plans",
+        "name": "ReplayPlan",
+        "fields": {},
+    }
+    payload_bytes = json.dumps(raw_value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(payload_bytes).hexdigest()
+    key = f"{OBJECT_REF_PREFIX}{digest}"
+    encoded = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "kind": "object",
+            "task_id": "task-1",
+            "key": key,
+            "sha256": digest,
+            "payload": raw_value,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    with pytest.raises(StorageCorruptionError, match="not in the deserialization allowlist"):
+        decode_object_envelope("task-1", key, encoded)
+
+    # Stateless DatasetEvaluator.evaluate_predictions works with zero LM / storage writes.
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    ex = dspy.Example(sample_id="s1", review="good", label="A").with_inputs("review")
+    ds = Dataset(train=[ex], validation=[ex], version="v1").partition("validation")
+    report = DatasetEvaluator((target,)).evaluate_predictions(
+        ds,
+        predictions=(PredictionInput("s1", dspy.Prediction(label="A"), PredictionStatus.VALID),),
+    )
+    assert report.mean_score == 1.0
+    assert report.runtime_statistics.task_requests == 0

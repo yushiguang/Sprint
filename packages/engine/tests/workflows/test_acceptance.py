@@ -38,8 +38,6 @@ from sprint.engine import (
     GatewayConfig,
     GEPAConfig,
     ModelProfile,
-    PredictionInput,
-    PredictionStatus,
     RuntimeConfig,
     SprintEngine,
 )
@@ -278,44 +276,6 @@ def test_evaluate_candidate_standalone_workflow() -> None:
         assert f"TEST_{idx + 1}" in text
         assert instr_1 in text
         assert PRIVATE_MARKER not in text
-
-
-def test_replay_baseline_predictions_workflow() -> None:
-    storage = MemoryTaskStorage()
-    engine = SprintEngine(storage=storage, runtime=RuntimeConfig(num_threads=1))
-    profile = ModelProfile(profile_id="task-p1", endpoint_id="task-ep", model="task-model")
-    task = engine.tasks.create("replay-acc", _build_acceptance_task(), model_profile=profile)
-
-    baseline_outputs = (
-        PredictionInput("test-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
-        PredictionInput("test-2", dspy.Prediction(label="A"), PredictionStatus.VALID),
-        PredictionInput("test-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
-
-    plan = task.replay(baseline_outputs, split="test")
-    assert plan.ok is True
-    assert plan.estimated_task_calls == 0
-    report = plan.execute()
-
-    assert report.prediction_source == "replay"
-    assert report.split == "test"
-    assert report.total_count == 3
-    assert report.valid_count == 3
-    assert report.invalid_count == 0
-    assert math.isclose(report.exact_match_accuracy, 2 / 3)
-    assert math.isclose(report.mean_score, 2 / 3)
-    assert report.runtime_statistics.task_requests == 0
-    assert report.runtime_statistics.reflection_requests == 0
-
-    tm = report.targets["completeness"]
-    assert math.isclose(tm.label_metrics["A"].precision, 0.5)
-    assert math.isclose(tm.label_metrics["A"].recall, 1.0)
-    assert tm.label_metrics["B"].precision is None
-    assert tm.label_metrics["B"].recall == 0.0
-    assert math.isclose(tm.label_metrics["C"].precision, 1.0)
-    assert math.isclose(tm.label_metrics["C"].recall, 1.0)
-    assert report.records is not None
-    assert [record.sample_id for record in report.records] == ["test-1", "test-2", "test-3"]
 
 
 def test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage() -> None:

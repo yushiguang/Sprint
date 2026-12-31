@@ -76,7 +76,7 @@ class RunRecord:
     Core fields:
         run_id: Unique execution identifier within the task.
         mode: Execution mode (e.g. ``"search"``, ``"run"``, ``"evaluate"``,
-            ``"replay"``, ``"diagnose"``, ``"compare"``).
+            ``"diagnose"``, ``"compare"``).
         status: Lifecycle status (e.g. ``"RUNNING"``, ``"SUCCEEDED"``,
             ``"FAILED"``, ``"CANCELLED"``, ``"INTERRUPTED"``).
         dataset_version: Pinned dataset snapshot version used by this run, or ``None``.
@@ -1176,7 +1176,7 @@ class Task:
     against the pinned catalog and invoking ``storage.read_object`` on every
     read so adapter authorization stays current.
 
-    Execution methods (:meth:`evaluate`, :meth:`optimize`, :meth:`replay`,
+    Execution methods (:meth:`evaluate`, :meth:`optimize`,
     :meth:`compare`, :meth:`diagnose`) return read-only ``Plan`` objects whose
     synchronous ``.execute(control=...)`` validates CAS ``expected_revision``.
     """
@@ -1386,27 +1386,6 @@ class Task:
             baseline_evaluation=baseline_evaluation,
             sample_plan=sample_plan,
             stop_condition=stop_condition,
-        )
-
-    def replay(
-        self,
-        predictions: Iterable[Any],
-        *,
-        split: str,
-        dataset_version: str | None = None,
-        candidate_ref: tuple[str, str] | None = None,
-        family_id: str | None = None,
-        model_profile: str | ModelProfile | None = None,
-    ) -> Any:
-        """Build a read-only ``ReplayPlan`` pinned to this task's revision."""
-        return self._require_engine()._plan_replay(
-            self,
-            predictions=predictions,
-            split=split,
-            dataset_version=dataset_version,
-            candidate_ref=candidate_ref,
-            family_id=family_id,
-            model_profile=model_profile,
         )
 
     def compare(

@@ -49,7 +49,7 @@ The engine SHALL store `ClassificationSpec` (rules, contract, `instructions`/`de
 - **Then** two distinct immutable `Program` IDs are stored without duplicating rule assets or mutating the dataset version.
 
 ### Requirement: Mandatory two-stage synchronous Plan and execute workflow
-Evaluation, optimization, replay, comparison, diagnosis, review and sample addition SHALL share read-only, zero-LM preparation of a revision-pinned Plan. Only synchronous `plan.execute(control=...)` MAY perform work. Invalid requests MUST yield `ok=False` and errors; execution MUST reject them before writes, reservation or inference (`tests/workflows/test_managed.py`, `tests/workflows/test_persisted.py`, INV-001, INV-002, INV-004, INV-012).
+Evaluation, optimization, comparison, diagnosis, review and sample addition SHALL prepare a read-only, zero-LM, revision-pinned Plan. Only synchronous `plan.execute(control=...)` MAY perform work; invalid requests MUST yield `ok=False` before writes or inference. Persisted `task.replay` and `ReplayPlan` MUST NOT exist (`tests/workflows/test_managed.py`, `tests/workflows/test_plan_preparation.py`, INV-001, INV-004, INV-011, INV-012).
 
 #### Scenario: Inspecting a plan before synchronous execution
 - **Given** a valid task at revision `R`
@@ -58,13 +58,18 @@ Evaluation, optimization, replay, comparison, diagnosis, review and sample addit
 
 #### Scenario: Reject independently knowable errors
 - **Given** a task with two train rows and validation IDs `v1,v2`
-- **When** planning with a blank explicit ID, missing or repeated replay ID, reflection batch of three, missing test in run mode, cross-split comparison, duplicate sample, invalid review membership or blank/conflicting commit ID
+- **When** planning with a blank explicit ID, reflection batch of three, missing test in run mode, cross-split comparison, duplicate sample, invalid review membership or blank/conflicting commit ID
 - **Then** each case independently returns an invalid Plan; even attempted execution leaves put, reserve, commit and HTTP counts at zero.
 
 #### Scenario: Freeze nested inputs before any reservation
-- **Given** a valid Plan using mutable prediction signals, examples, label versions, policy or optimizer configuration
+- **Given** a valid Plan using mutable examples, label versions, policy or optimizer configuration
 - **When** the caller mutates a nested value after planning or at a reservation barrier
 - **Then** scoring, stored content and request identity reflect the validated deep snapshot only, including the input keys of each example.
+
+#### Scenario: Persisted replay entrypoints are absent
+- **Given** the `sprint.engine` public facade and a loaded `Task` handle
+- **When** inspecting exported symbols and `Task` attributes
+- **Then** neither `ReplayPlan` nor `Task.replay` is exposed, while `DatasetEvaluator.evaluate_predictions` remains available for non-persisted scoring.
 
 ### Requirement: Offline publication obeys the caller's control
 `compare`, `diagnose`, `apply_reviews` and `add_samples` SHALL bind the supplied `ExecutionControl` once, check cancellation at entry and during staging, adjudicate via `prepare_success` before root CAS, and close the control on every terminal path. They MUST preserve `CommitUnconfirmed` and original commit identity (`tests/unit/test_runtime.py`, `tests/workflows/test_managed.py`, `tests/workflows/test_persisted.py`, INV-004, INV-005).
@@ -88,7 +93,7 @@ The engine MUST reject known asset collisions before reservation and recheck at 
 - **Then** the conflict is rejected at the earliest knowable point, and reopening the historical revision still resolves the original bytes and bindings.
 
 ### Requirement: Request identity pins the execution decision
-For a logical `run_id`, the engine SHALL compare the original revision, effective request inputs and configuration, role IDs and digests, and frozen reuse decision including source and record digest. The same committed request MUST return its original result without reselecting sources or rerunning. Conflicting requests MUST fail before inference (`tests/workflows/test_managed.py`, `tests/workflows/test_baseline_reuse.py`, INV-004, INV-012).
+For a logical `run_id` in `evaluate`, `search`, or `run`, the engine SHALL compare original revision, frozen inputs, configuration, role IDs/digests, and reuse binding. Identical committed requests MUST return original results without rerunning; conflicts MUST fail before inference (`tests/workflows/test_managed.py`, `tests/workflows/test_baseline_reuse.py`, INV-004, INV-012).
 
 #### Scenario: Concurrent redelivery and identity conflict
 - **Given** two executions with distinct controls for the same logical ID and frozen request
@@ -96,14 +101,14 @@ For a logical `run_id`, the engine SHALL compare the original revision, effectiv
 - **Then** only one worker incurs the model work; a successful retry reads the original result, while a different original revision, equal-behavior different profile ID, changed configuration or different reuse binding conflicts.
 
 ### Requirement: Persistence and API migration gates stay closed by default
-The codec and wire generator MUST use one explicit admission table, rejecting runtime-only types in ADR-0003 on encoding, decoding and extension registration. Schema v2 SHALL reject v1 and preserve legitimate values. The API gate MUST compare the requested ref and recognize only the exact ADR-0002 migration recorded in ADR-0003 (`tests/unit/test_storage_codec.py`, `tools/harness/tests/test_harness.py`, `harness:wire-types-v1`, `griffe:api-snapshot`, INV-003, INV-011, INV-015).
+The codec and wire generator MUST share one admission table rejecting runtime types (ADR-0003) and removed `ReplayPlan` (ADR-0004). Schema v2 SHALL reject v1, and the API gate MUST allow only ADR-approved migrations (`tests/unit/test_storage_codec.py`, `harness:wire-types-v1`, `griffe:api-snapshot`, INV-003, INV-011, INV-015).
 
 #### Scenario: Runtime values cannot cross the codec
-- **Given** each excluded type, a nested container, a crafted type envelope and `extra_types`
+- **Given** each excluded runtime type, a crafted `ReplayPlan` wire envelope, a nested container and `extra_types`
 - **When** attempting direct or nested round trips, legacy reads or registration to bypass admission
-- **Then** runtime objects and v1 fail closed, while v2 profile, safe runtime settings, attempts, usage and aggregated statistics round-trip; an unrelated wire removal fails the guard.
+- **Then** runtime objects, `ReplayPlan` and v1 payloads fail closed, while legitimate v2 domain types round-trip; an unrelated wire removal fails the guard.
 
 #### Scenario: No generic breakage waiver
-- **Given** the exact 14 object and four parameter removals against version 0.1.0
-- **When** checking 0.2.0, then adding a new break, substituting an unrelated symbol, comparing same versions with breakage or simulating tool failure
-- **Then** only the approved migration succeeds; the other checks report failure.
+- **Given** approved migrations recorded in ADRs
+- **When** checking API compatibility, then adding an unapproved break, substituting an unrelated symbol, or simulating tool failure
+- **Then** only approved ADR migrations succeed; any unapproved break fails the gate.

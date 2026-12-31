@@ -23,12 +23,12 @@ Dataset examples MUST declare explicit model inputs via `dspy.Example(...).with_
 - **Then** model calls through the built-in gateway receive only declared input fields and gold labels are restricted to scoring.
 
 ### Requirement: Online evaluation and offline replay parity
-Replay and reuse verification SHALL share online scoring, policy, targets and signal semantics without LM binding or inference. Reuse MUST verify row structure, exact sample coverage, gold, target scores, mean, applicable sparse objectives and every sealed `records_digest` (`tests/contracts/test_reference.py`, `tests/unit/test_evaluation_metrics.py`, `tests/workflows/test_baseline_reuse.py`, INV-007, INV-008, INV-013).
+Stateless offline scoring (`DatasetEvaluator.evaluate_predictions`) and baseline reuse verification SHALL share online scoring, policy, target, and signal semantics with zero LM calls or storage writes. Reuse MUST verify rows, sample coverage, gold, scores, objectives, and sealed `records_digest` (`tests/contracts/test_reference.py`, `tests/workflows/test_baseline_reuse.py`, INV-007, INV-008, INV-013).
 
 #### Scenario: Replaying historical predictions
-- **Given** normalized valid and invalid predictions, including confidence, unavailable signals and a target absent on some rows
-- **When** replaying in reverse order without a gateway and verifying the corresponding captured validation evidence offline
-- **Then** statuses, diagnostic signals and profile attribution, row and target scores, denominators, means and defined objectives agree with online results; undefined values retain their original semantics and canonical digests are order independent.
+- **Given** normalized valid and invalid `PredictionInput` rows, including confidence, unavailable signals and a target absent on some rows
+- **When** scoring them in reverse order via stateless `DatasetEvaluator.evaluate_predictions` without a gateway or `TaskStorage` and verifying corresponding captured validation evidence offline
+- **Then** statuses, diagnostic signals and profile attribution, row and target scores, denominators, means and defined objectives agree with online results; undefined values retain their original semantics, canonical digests are order independent, and zero LM calls or storage writes occur.
 
 #### Scenario: Rejecting stale or tampered records during baseline reuse verification
 - **Given** two equally scored rows or a sparse objective and sealed validation evidence

@@ -29,13 +29,11 @@ from sprint.engine import (
     GEPAConfig,
     ModelProfile,
     ObserverConfig,
-    PredictionInput,
     PredictionStatus,
     ReviewDecision,
     RuntimeConfig,
     SampleSetPlan,
     SprintEngine,
-    TargetSignal,
     Task,
 )
 from sprint.engine.storage import ObjectNotFoundError
@@ -193,79 +191,35 @@ def _build_task() -> ClassificationTask:
 def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
     sqlite_storage_cls = _load_sqlite_storage()
     with sqlite_storage_cls(db_path) as storage:
-        replay_engine = SprintEngine(storage=storage, runtime=RuntimeConfig(num_threads=1))
-        replay_engine.models.register(_task_profile())
-        replay_engine.models.register(_refl_profile())
-        task = replay_engine.tasks.create(task_id, _build_task(), model_profile=PROFILE_ID)
+        eval_seq = "CBC" + "CBC"
+        search_seq = "AACA"
+        post_eval_seq = "AAC" + "ABC"
+        engine = SprintEngine(
+            storage=storage,
+            gateway=_make_gateway(eval_seq + search_seq + post_eval_seq, [PROPOSED_V1]),
+            runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+        )
+        engine.models.register(_task_profile())
+        engine.models.register(_refl_profile())
+        task = engine.tasks.create(task_id, _build_task(), model_profile=PROFILE_ID)
         assert task.revision == 1
 
-        preds_fam1 = (
-            PredictionInput(
-                "tr-1",
-                dspy.Prediction(label="C"),
-                PredictionStatus.VALID,
-                signals={
-                    "completeness": TargetSignal(
-                        profile_id=PROFILE_ID,
-                        probabilities={"A": 0.10, "B": 0.10, "C": 0.80},
-                    )
-                },
-            ),
-            PredictionInput(
-                "tr-2",
-                dspy.Prediction(label="B"),
-                PredictionStatus.VALID,
-                signals={
-                    "completeness": TargetSignal(
-                        profile_id=PROFILE_ID,
-                        probabilities={"A": 0.45, "B": 0.50, "C": 0.05},
-                    )
-                },
-            ),
-            PredictionInput(
-                "tr-3",
-                dspy.Prediction(label="C"),
-                PredictionStatus.VALID,
-                signals={
-                    "completeness": TargetSignal(
-                        profile_id=PROFILE_ID,
-                        probabilities={"A": 0.05, "B": 0.10, "C": 0.85},
-                    )
-                },
-            ),
-        )
-        preds_fam2 = (
-            PredictionInput("tr-1", dspy.Prediction(label="C"), PredictionStatus.VALID),
-            PredictionInput("tr-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-            PredictionInput("tr-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-        )
-        rep1 = task.replay(preds_fam1, split="train", family_id="fam-1").execute()
+        rep1 = task.evaluate("prog-seed", split="train", family_id="fam-1").execute()
         task = task.refresh()
-        rep2 = task.replay(preds_fam2, split="train", family_id="fam-2").execute()
+        rep2 = task.evaluate("prog-seed", split="train", family_id="fam-2").execute()
         task = task.refresh()
-        assert rep1.prediction_source == "replay"
-        assert rep1.runtime_statistics.task_requests == 0
-        assert rep1.runtime_statistics.reflection_requests == 0
+        assert rep1.prediction_source == "program"
 
         plan = SampleSetPlan(
             split="train",
             policy=DiagnosticPolicy(
                 version="diag-v1",
                 min_sources=2,
-                max_margin={("completeness", PROFILE_ID): 0.15},
             ),
             source_refs=(rep1.run_id, rep2.run_id),
             reference=(rep1.run_id, rep1.candidate_id),
         )
 
-        search_seq = "AACA"
-        eval_seq = "AAC" + "ABC"
-        engine = SprintEngine(
-            storage=storage,
-            gateway=_make_gateway(search_seq + eval_seq, [PROPOSED_V1]),
-            runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
-        )
-        task = engine.tasks.get(task_id)
         opt = task.optimize(
             mode="run", reflection_profile=REFL_PROFILE_ID, sample_plan=plan
         ).execute()
@@ -420,10 +374,6 @@ def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
         sample_sets = view.samples.list().items
         assert len(sample_sets) == 1
         ss_ref = sample_sets[0].ref
-        low_margin = view.samples.query(ref=ss_ref, target="completeness", any_tags=("LOW_MARGIN",))
-        assert [m.sample_id for m in low_margin.items] == ["tr-2"]
-        assert {"LOW_MARGIN", "BOUNDARY"} <= set(low_margin.items[0].tags)
-
         suspected = view.samples.query(
             ref=ss_ref, target="completeness", any_tags=("SUSPECTED_LABEL",)
         )
@@ -433,12 +383,12 @@ def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
             lambda c: view.samples.query(
                 ref=ss_ref,
                 target="completeness",
-                any_tags=("LOW_MARGIN", "SUSPECTED_LABEL"),
+                any_tags=("SUSPECTED_LABEL",),
                 cursor=c,
                 limit=1,
             )
         )
-        assert [m.sample_id for m in union_items] == ["tr-1", "tr-2"]
+        assert [m.sample_id for m in union_items] == ["tr-1"]
         assert view.diagnostics.get(ss_ref).policy_version == "diag-v1"
 
         return {
@@ -474,13 +424,6 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
                 new_label="C",
                 reason="Confirmed C after review",
             ),
-            ReviewDecision(
-                sample_id="tr-2",
-                target="completeness",
-                outcome="CONFIRM",
-                add_tags=("boundary-checked",),
-                reason="Confirmed boundary B",
-            ),
         ]
         updated = before.datasets.apply_reviews(
             decisions,
@@ -493,8 +436,6 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
         ds_v2 = updated.datasets.get("v2")
         assert {ex["sample_id"]: ex["label"] for ex in ds_v1.train}["tr-1"] == "A"
         assert {ex["sample_id"]: ex["label"] for ex in ds_v2.train}["tr-1"] == "C"
-        tr2_v2 = next(ex for ex in ds_v2.train if ex["sample_id"] == "tr-2")
-        assert "boundary-checked" in tr2_v2["metadata"]["tags_by_target"]["completeness"]
         assert (
             engine.tasks.get(task_id, revision=old_rev).definition.current_dataset_version == "v1"
         )

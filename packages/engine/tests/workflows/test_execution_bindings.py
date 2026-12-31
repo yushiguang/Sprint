@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import dspy
 import pytest
 from test_baseline_reuse import _build_task, _make_gateway, _ScriptedTransport
-from test_managed import FakeControl, HarnessEngine, SQLiteStorage, _FaultyStorage
+from test_managed import HarnessEngine, SQLiteStorage, _FaultyStorage
 
 from sprint.engine import (
     EndpointConfig,
@@ -24,15 +24,12 @@ from sprint.engine import (
     PredictionStatus,
     RuntimeConfig,
     SprintEngine,
-    TargetSignal,
     Task,
 )
 from sprint.engine._persistence import Repository
 from sprint.engine.gateway import ModelGateway
 from sprint.engine.results import EvaluationResult, OptimizationResult
 from sprint.engine.storage import CommitConflictError, MemoryTaskStorage, StorageCorruptionError
-from sprint.engine.workflows._bindings import MODEL_CATALOG_TASK_ID
-from sprint.engine.workflows.evaluation import replay_predictions
 from sprint.engine.workflows.optimization import optimize
 
 TASK = ModelProfile("task", "task-ep", "task-model")
@@ -61,166 +58,6 @@ def _rows() -> tuple[PredictionInput, ...]:
     )
 
 
-def test_replay_default_follows_the_actual_candidate_program_without_a_gateway() -> None:
-    engine, storage, task, transport = _create()
-    alternate = replace(TASK, profile_id="second", temperature=0.3)
-    engine.models.register(alternate)
-    program = task.programs.create("spec-seed", alternate.profile_id)
-    result = HarnessEngine(storage=storage, task_lm=object()).optimize(
-        task.task_id,
-        baseline_program_id=program.program_id,
-        control=FakeControl(run_id="search:second"),
-    )
-    calls = len(transport.task_requests)
-    offline = SprintEngine(storage=storage).tasks.get(task.task_id)
-    candidate = result.run_id, result.optimizer_best_id
-    plan = offline.replay(_rows(), split="validation", candidate_ref=candidate)
-    first = plan.execute(control=ExecutionControl("candidate-replay"))
-    repo = Repository(storage, task.task_id)
-    meta = repo.get(repo.root["run_metadata"][first.run_id])
-    assert (meta.model_profile_id, meta.model_profile_digest) == (
-        alternate.profile_id,
-        alternate.model_fingerprint,
-    )
-    assert first.records[0].signals["completeness"].profile_id == alternate.profile_id
-    retry = offline.replay(
-        _rows(), split="validation", candidate_ref=candidate, model_profile=alternate
-    ).execute(control=ExecutionControl(first.run_id))
-    assert retry.records == first.records
-    assert len(transport.task_requests) == calls
-
-
-@pytest.mark.parametrize("source", ["evaluate", "search"])
-def test_explicit_replay_profile_cannot_invent_a_local_candidate(source: str) -> None:
-    engine, storage, task, transport = _create()
-    if source == "evaluate":
-        task.evaluate("prog-seed", split="train").execute(control=ExecutionControl("local"))
-    else:
-        task.optimize(reflection_profile=REFLECTION, stop_condition=lambda _: True).execute(
-            control=ExecutionControl("local")
-        )
-    task = task.refresh()
-    predictions = (replace(_rows()[0], sample_id="tr-1"),)
-    candidate = ("local", "42")
-    calls = len(transport.task_requests)
-    storage.commit_attempts.clear()
-    put = Mock()
-    storage.on_put_object = put
-    plan = task.replay(predictions, split="train", candidate_ref=candidate, model_profile=TASK)
-    assert not plan.ok
-    control = ExecutionControl("invalid-candidate")
-    with pytest.raises(ValueError, match="candidate_ref"):
-        replay_predictions(
-            engine, task.task_id, split="train", predictions=predictions,
-            candidate_ref=candidate, model_profile=TASK, control=control,
-        )
-    put.assert_not_called()
-    assert not control.request_cancel()
-    assert not storage.commit_attempts and len(transport.task_requests) == calls
-    assert not transport.reflection_requests
-    assert "invalid-candidate" not in Repository(storage, task.task_id).root["runs"]
-
-
-def test_external_candidate_still_accepts_an_explicit_replay_profile() -> None:
-    _, _, task, transport = _create()
-    plan = task.replay(
-        _rows(), split="validation", candidate_ref=("external", "42"), model_profile=TASK
-    )
-    report = plan.execute(control=ExecutionControl("external-replay"))
-    assert (report.search_run_id, report.candidate_id) == ("external", "42")
-    assert not transport.task_requests
-
-
-def test_replay_persists_an_inline_model_and_distinguishes_equal_behavior_ids() -> None:
-    _, storage, task, _ = _create()
-    offline = SprintEngine(storage=storage).tasks.get(task.task_id)
-    supplied = replace(TASK, profile_id="offline")
-    plan = offline.replay(_rows(), split="validation", model_profile=supplied)
-    report = plan.execute(control=ExecutionControl("inline"))
-    reopened = SprintEngine(storage=storage).tasks.get(task.task_id)
-    assert reopened.models.get("offline") == supplied
-    assert report.records[0].signals["completeness"].profile_id == "offline"
-    assert TASK.model_fingerprint == supplied.model_fingerprint
-    storage.commit_attempts.clear()
-    with pytest.raises(CommitConflictError):
-        offline.replay(_rows(), split="validation", model_profile=TASK).execute(
-            control=ExecutionControl("inline")
-        )
-    with pytest.raises(CommitConflictError):
-        reopened.replay(_rows(), split="validation", model_profile=supplied).execute(
-            control=ExecutionControl("inline")
-        )
-    assert plan.execute(control=ExecutionControl("inline")).records == report.records
-    assert not storage.commit_attempts
-
-
-@pytest.mark.parametrize("catalog", [True, False])
-def test_replay_rejects_conflicting_model_before_writing(catalog: bool) -> None:
-    engine, storage, task, _ = _create()
-    known = TASK
-    if catalog:
-        known = engine.models.register(replace(TASK, profile_id="catalog-only"))
-    storage.commit_attempts.clear()
-    put = Mock()
-    storage.on_put_object = put
-    conflicting = replace(known, temperature=0.8)
-    plan = task.replay(_rows(), split="validation", model_profile=conflicting)
-    assert not plan.ok
-    with pytest.raises(ValueError):
-        plan.execute()
-    with pytest.raises(CommitConflictError):
-        replay_predictions(
-            engine, task.task_id, split="validation", predictions=_rows(), model_profile=conflicting
-        )
-    put.assert_not_called()
-    assert not storage.commit_attempts
-
-
-@pytest.mark.parametrize("problem", ["missing", "duplicate", "signal", "embedded-status"])
-def test_workflow_replay_validates_inputs_before_reserving(problem: str) -> None:
-    engine, storage, task, _ = _create()
-    first, second = _rows()
-    predictions = {
-        "missing": (first,),
-        "duplicate": (first, second, first),
-        "signal": (
-            replace(first, signals={"unknown": TargetSignal("task", confidence=0.1)}),
-            second,
-        ),
-        "embedded-status": (
-            replace(first, prediction=dspy.Prediction(label="A", output_status="FORMAT_ERROR")),
-            second,
-        ),
-    }[problem]
-    put = Mock()
-    storage.on_put_object = put
-    assert not task.replay(predictions, split="validation").ok
-    with pytest.raises(ValueError):
-        replay_predictions(engine, task.task_id, split="validation", predictions=predictions)
-    put.assert_not_called()
-    assert not storage.commit_attempts
-
-
-def test_default_replay_checks_catalog_once_and_rejects_conflicting_definitions() -> None:
-    engine, storage, task, _ = _create()
-    with patch.object(storage, "read_root", wraps=storage.read_root) as read:
-        assert task.replay(_rows(), split="validation").ok
-    assert sum(call.args[0] == MODEL_CATALOG_TASK_ID for call in read.call_args_list) == 1
-    engine.models.register(replace(TASK, temperature=0.8))
-    assert not task.replay(_rows(), split="validation").ok
-
-
-@pytest.mark.parametrize("status", list(PredictionStatus))
-def test_matching_embedded_replay_status_preserves_invalid_rows(status: PredictionStatus) -> None:
-    _, _, task, transport = _create()
-    label = "A" if status is PredictionStatus.VALID else None
-    row = PredictionInput("val-1", dspy.Prediction(label=label, output_status=status.value), status)
-    report = task.replay((row, _rows()[1]), split="validation").execute()
-    assert len(report.records) == 2 and report.records[0].status == status
-    assert report.mean_score == (1.0 if status is PredictionStatus.VALID else 0.5)
-    assert not transport.task_requests
-
-
 @pytest.mark.parametrize("operation", ["evaluate", "run"])
 def test_only_new_runs_bind_and_execute_on_the_selected_gateway(operation: str) -> None:
     engine, storage, task, original = _create()
@@ -243,14 +80,12 @@ def test_only_new_runs_bind_and_execute_on_the_selected_gateway(operation: str) 
     assert not storage.commit_attempts
 
 
-@pytest.mark.parametrize("operation", ["evaluate", "replay"])
+@pytest.mark.parametrize("operation", ["evaluate"])
 def test_runtime_pinned_for_execution_and_redelivery(operation: str) -> None:
     engine, storage, task, transport = _create()
 
     def prepare():
-        if operation == "evaluate":
-            return task.evaluate("prog-seed", split="validation")
-        return task.replay(_rows(), split="validation")
+        return task.evaluate("prog-seed", split="validation")
 
     original = engine.runtime
     plan = prepare()
@@ -268,15 +103,11 @@ def test_runtime_pinned_for_execution_and_redelivery(operation: str) -> None:
     assert len(transport.task_requests) == calls and not storage.commit_attempts
 
 
-@pytest.mark.parametrize("operation", ["evaluate", "replay"])
+@pytest.mark.parametrize("operation", ["evaluate"])
 @pytest.mark.parametrize("section", ["records", "results"])
 def test_report_redelivery_uses_finish_snapshot(operation: str, section: str) -> None:
     _, storage, task, transport = _create()
-    plan = (
-        task.evaluate("prog-seed", split="validation")
-        if operation == "evaluate"
-        else task.replay(_rows(), split="validation")
-    )
+    plan = task.evaluate("prog-seed", split="validation")
     original = plan.execute(control=ExecutionControl("report"))
     calls = len(transport.task_requests)
     repo = Repository(storage, task.task_id)
@@ -369,8 +200,9 @@ def test_search_redelivery_hydrates_only_from_finish_snapshot(mode: str) -> None
 @pytest.mark.parametrize("problem", ["missing", "reserve", "identity"])
 def test_redelivery_requires_a_matching_finish_commit(problem: str) -> None:
     _, storage, task, transport = _create()
-    plan = task.replay(_rows(), split="validation")
+    plan = task.evaluate("prog-seed", split="validation")
     plan.execute(control=ExecutionControl("report"))
+    calls = len(transport.task_requests)
     repo = Repository(storage, task.task_id)
     finish = storage.find_commit(task.task_id, "finish:report")
     if problem == "identity":
@@ -387,10 +219,10 @@ def test_redelivery_requires_a_matching_finish_commit(problem: str) -> None:
         pytest.raises(StorageCorruptionError),
     ):
         plan.execute(control=ExecutionControl("report"))
-    assert not storage.commit_attempts and not transport.task_requests
+    assert not storage.commit_attempts and len(transport.task_requests) == calls
 
 
-@pytest.mark.parametrize("operation", ["evaluate", "replay"])
+@pytest.mark.parametrize("operation", ["evaluate"])
 @pytest.mark.parametrize("section", ["records", "run_metadata", "results"])
 def test_existing_evaluation_key_rejected_before_writes(operation: str, section: str) -> None:
     _, storage, task, transport = _create()
@@ -399,11 +231,7 @@ def test_existing_evaluation_key_rejected_before_writes(operation: str, section:
     repo.root.setdefault(section, {})[key] = repo.put(())
     repo.commit(repo.revision, commit_id="preexisting")
     task = task.refresh()
-    plan = (
-        task.evaluate("prog-seed", split="validation")
-        if operation == "evaluate"
-        else task.replay(_rows(), split="validation")
-    )
+    plan = task.evaluate("prog-seed", split="validation")
     put = Mock()
     storage.on_put_object = put
     storage.commit_attempts.clear()
@@ -577,7 +405,9 @@ def test_auto_decision_and_roles_survive_reopening_and_redelivery(readable: bool
     assert meta.baseline_evaluation_ref == plan.baseline_reuse.source_ref
     assert meta.baseline_records_digest == plan.baseline_reuse.records_digest
     assert meta.validation_records_digests.keys() == result.validation_records.keys()
-    restored.replay(_rows(), split="validation").execute()
+    restored.datasets.add_samples(
+        [dspy.Example(sample_id="extra", review="extra", label="A").with_inputs("review")]
+    ).execute()
     storage.commit_attempts.clear()
     with patch("sprint.engine.workflows.optimization.resolve_baseline_validation") as resolver:
         retry = plan.execute(control=ExecutionControl("opt"))
@@ -603,9 +433,6 @@ def test_role_snapshots_resolve_in_a_fresh_process_without_catalog_or_gateway(
         gateway, _ = _make_gateway(["A", "B"], [])
         engine = SprintEngine(storage=storage, gateway=gateway)
         task = engine.tasks.create("roles", _build_task(), model_profile=TASK)
-        task.replay(
-            _rows(), split="validation", model_profile=replace(TASK, profile_id="offline")
-        ).execute(control=ExecutionControl("offline-run"))
         task.refresh().optimize(
             reflection_profile=REFLECTION, stop_condition=lambda _: True
         ).execute(control=ExecutionControl("search"))
@@ -622,11 +449,9 @@ def test_role_snapshots_resolve_in_a_fresh_process_without_catalog_or_gateway(
             task = SprintEngine(storage=storage).tasks.get("roles")
             repo = Repository(storage, task.task_id)
             search = repo.get(repo.root["run_metadata"]["search"])
-            replay = repo.get(repo.root["run_metadata"]["offline-run"])
             for expected, profile_id, digest in (
                 ("task", search.model_profile_id, search.model_profile_digest),
                 ("reflect", search.reflection_profile_id, search.reflection_profile_digest),
-                ("offline", replay.model_profile_id, replay.model_profile_digest),
             ):
                 assert profile_id == expected
                 assert task.models.get(profile_id).model_fingerprint == digest
