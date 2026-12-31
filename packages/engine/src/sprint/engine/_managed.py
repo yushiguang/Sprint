@@ -36,7 +36,6 @@ from .assets import (
     AssetCompatibilityError,
     ClassificationSpec,
     SpecDefinition,
-    bind_program,
     export_spec,
     restore_spec,
     verify_spec,
@@ -81,7 +80,6 @@ from .storage import (
 from .tasks import RunRecord, Task
 from .tasks import load_task as _load_task
 from .workflows import validation
-from .workflows._bindings import validate_profile_binding
 from .workflows._preparation import validate_program_options
 
 __all__ = [
@@ -194,7 +192,7 @@ class TaskDefinition:
     task_id: str
     targets: tuple[ClassificationTarget, ...]
     current_dataset_version: str
-    seed_program_id: str
+    seed_spec_id: str
     evaluation: EvaluationPolicy
     optimizer: GEPAConfig
     spec_definition: SpecDefinition | None = None
@@ -204,7 +202,7 @@ class TaskDefinition:
     def __post_init__(self) -> None:
         _require_nonblank("task_id", self.task_id)
         _require_nonblank("current_dataset_version", self.current_dataset_version)
-        _require_nonblank("seed_program_id", self.seed_program_id)
+        _require_nonblank("seed_spec_id", self.seed_spec_id)
         if not self.targets or not all(isinstance(t, ClassificationTarget) for t in self.targets):
             raise ValueError("TaskDefinition.targets must be a nonempty tuple of ClassificationTarget")
         if not isinstance(self.evaluation, EvaluationPolicy):
@@ -968,29 +966,20 @@ class ManagedTasks(ABC):
 
     def _create_task_record(
         self,
-        task_id: str,
         task: ClassificationTask,
         *,
-        model_profile: ModelProfile,
         definition: SpecDefinition | None = None,
-        spec_id: str = "spec-seed",
-        program_id: str = "prog-seed",
         commit_id: str | None = None,
     ) -> Task:
-        """Persist a new Schema v2 task with separated ClassificationSpec, ModelProfile, and Program."""
+        """Persist a new Schema v2 task with dataset and initial ClassificationSpec only."""
         storage = self._require_storage()
-        _require_nonblank("task_id", task_id)
-        _require_nonblank("spec_id", spec_id)
-        _require_nonblank("program_id", program_id)
+        task_id = f"task-{uuid.uuid4().hex}"
+        spec_id = f"spec-{uuid.uuid4().hex}"
         if not isinstance(task, ClassificationTask):
             raise TypeError(f"task must be a ClassificationTask, got {type(task).__name__}")
         if not isinstance(task.optimizer, GEPAConfig):
             raise TypeError(
                 f"task.optimizer must be a GEPAConfig, got {type(task.optimizer).__name__}"
-            )
-        if not isinstance(model_profile, ModelProfile):
-            raise TypeError(
-                f"model_profile must be a ModelProfile, got {type(model_profile).__name__}"
             )
         if definition is not None:
             if not isinstance(definition, SpecDefinition):
@@ -1027,7 +1016,6 @@ class ManagedTasks(ABC):
             search_run_id=None,
             candidate_id="0",
         )
-        seed_program = bind_program(program_id, seed_spec, model_profile)
 
         input_specs = (
             definition.spec.inputs
@@ -1049,7 +1037,7 @@ class ManagedTasks(ABC):
             task_id=task_id,
             targets=tuple(task.targets),
             current_dataset_version=dataset_version,
-            seed_program_id=program_id,
+            seed_spec_id=spec_id,
             evaluation=persisted_evaluation,
             optimizer=task.optimizer,
             spec_definition=definition,
@@ -1057,13 +1045,10 @@ class ManagedTasks(ABC):
         )
 
         repo = Repository(storage, task_id)
-        validate_profile_binding(repo, model_profile)
         repo.root = empty_root()
         repo.root["definition"] = repo.put(task_def)
         repo.root["datasets"][dataset_version] = repo.put(dataset)
         repo.root["specs"][spec_id] = repo.put(seed_spec)
-        repo.root["models"][model_profile.profile_id] = repo.put(model_profile)
-        repo.root["programs"][program_id] = repo.put(seed_program)
 
         effective_commit_id = (
             _require_nonblank("commit_id", commit_id)

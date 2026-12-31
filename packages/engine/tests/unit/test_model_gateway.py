@@ -680,13 +680,19 @@ def test_failed_responses_operation_cannot_be_reused_as_validation():
         evaluation=EvaluationPolicy(),
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, use_merge=False),
     )
-    handle = engine.tasks.create("unfinished", definition, model_profile=ModelProfile("p", "ep", "m"))
+    handle = engine.tasks.create(definition)
+    program = handle.programs.create(
+        handle.definition.seed_spec_id, ModelProfile("p", "ep", "m")
+    )
+    handle = handle.refresh()
     with pytest.raises(ExecutionFailed) as failure:
-        handle.evaluate("prog-seed", split="validation").execute(control=ExecutionControl("failed"))
+        handle.evaluate(program.program_id, split="validation").execute(
+            control=ExecutionControl("failed")
+        )
     assert failure.value.code == "MODEL" and not failure.value.partial.completed_reports
     handle = handle.refresh()
-    assert not handle.optimize(baseline_evaluation="failed").ok
-    auto = handle.optimize()
+    assert not handle.optimize(program.program_id, baseline_evaluation="failed").ok
+    auto = handle.optimize(program.program_id)
     assert auto.ok and not auto.baseline_reuse.reused
     assert len(transport.requests) == 1
 

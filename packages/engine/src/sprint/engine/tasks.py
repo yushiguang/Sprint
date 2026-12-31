@@ -744,9 +744,8 @@ class TaskPrograms:
     def create(
         self,
         spec_id: str,
-        model_profile_id: str,
+        model_profile_id: str | ModelProfile,
         *,
-        program_id: str | None = None,
         expected_revision: int | None = None,
         commit_id: str | None = None,
     ) -> Program:
@@ -755,7 +754,6 @@ class TaskPrograms:
             self._view,
             spec_id=spec_id,
             model_profile_id=model_profile_id,
-            program_id=program_id,
             expected_revision=(
                 self._view.revision if expected_revision is None else expected_revision
             ),
@@ -1367,7 +1365,7 @@ class Task:
 
     def optimize(
         self,
-        program_id: str | None = None,
+        program_id: str,
         *,
         mode: str = "search",
         optimizer: GEPAConfig | None = None,

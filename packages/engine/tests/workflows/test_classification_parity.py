@@ -152,14 +152,16 @@ def test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay()
         runtime=RuntimeConfig(capture_search_predictions=True),
         observer=ObserverConfig(event_handler=events.append),
     )
-    handle = engine.tasks.create("parity", task, model_profile=_PROFILE)
+    handle = engine.tasks.create(task)
+    seed_program = handle.programs.create(handle.definition.seed_spec_id, _PROFILE)
+    handle = handle.refresh()
     direct = DatasetEvaluator(
         task.targets,
         task.evaluation,
         gateway=transport.config(),
         model_profile=_PROFILE,
     ).evaluate(task.program, task.dataset.partition("validation"))
-    managed = handle.evaluate("prog-seed", split="validation").execute()
+    managed = handle.evaluate(seed_program.program_id, split="validation").execute()
     assert direct.records == managed.records
     assert managed.records is not None
     assert [r.status for r in managed.records] == [
@@ -184,6 +186,7 @@ def test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay()
         events.clear()
         snapshots.clear()
         plan = handle.refresh().optimize(
+            seed_program.program_id,
             mode="search",
             reflection_profile=_PROFILE,
             baseline_evaluation=baseline,
@@ -284,17 +287,18 @@ def test_profile_rejects_factory_call_overrides_before_dispatch(
             factories={"classifier": FactoryProgram},
         )
         handle = engine.tasks.create(
-            "factory",
             task,
-            model_profile=profile,
             definition=SpecDefinition(
                 "dynamic", "v1", {"kind": "v1"}, task.targets, factory_id="classifier"
             ),
         )
+        seed_program = handle.programs.create(handle.definition.seed_spec_id, profile)
+        handle = handle.refresh()
         plan = (
-            handle.evaluate("prog-seed", split="validation")
+            handle.evaluate(seed_program.program_id, split="validation")
             if path == "managed"
             else handle.optimize(
+                seed_program.program_id,
                 mode="search",
                 reflection_profile=profile,
                 baseline_evaluation=None,
@@ -320,8 +324,10 @@ def test_gateway_failure_aborts_classification(managed: bool) -> None:
     with pytest.raises(ExecutionFailed) as failure:
         if managed:
             engine = SprintEngine(storage=MemoryTaskStorage(), gateway=transport.config())
-            handle = engine.tasks.create("failed", task, model_profile=_PROFILE)
-            handle.evaluate("prog-seed", split="validation").execute()
+            handle = engine.tasks.create(task)
+            seed_program = handle.programs.create(handle.definition.seed_spec_id, _PROFILE)
+            handle = handle.refresh()
+            handle.evaluate(seed_program.program_id, split="validation").execute()
         else:
             DatasetEvaluator(
                 task.targets,

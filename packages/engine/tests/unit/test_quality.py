@@ -8,7 +8,6 @@ from sprint.engine import (
     Dataset,
     EvaluationPolicy,
     GEPAConfig,
-    ModelProfile,
     ReviewDecision,
     SprintEngine,
     validate_dataset,
@@ -156,16 +155,16 @@ def test_persisted_inspection_is_read_only_and_uses_versioned_contrasts():
         GEPAConfig(max_metric_calls=5),
         ContrastLibrary([ContrastGroup("original", "topic", dataset.train, "train")]),
     )
-    profile = ModelProfile(profile_id="p-quality", endpoint_id="ep-q", model="gpt-4o-mini")
     storage = MemoryTaskStorage()
     engine = SprintEngine(storage=storage)
-    handle = engine.tasks.create("check", task, model_profile=profile, definition=definition)
+    handle = engine.tasks.create(task, definition=definition)
+    task_id = handle.task_id
     updated = handle.datasets.apply_reviews(
         [
             ReviewDecision("t", "topic", ReviewOutcome.RELABEL, new_label="b", reason="fixed")
         ],
     ).execute()
-    reader = SprintEngine(storage=storage).tasks.get("check")
+    reader = SprintEngine(storage=storage).tasks.get(task_id)
     current = reader.datasets.validate()
     original = reader.datasets.validate(dataset_version="v1")
     assert current.ok and original.ok
@@ -176,4 +175,4 @@ def test_persisted_inspection_is_read_only_and_uses_versioned_contrasts():
     assert not reader.datasets.validate(require_test=True).ok
     with pytest.raises(ObjectNotFoundError):
         reader.datasets.validate(dataset_version="absent")
-    assert SprintEngine(storage=storage).tasks.get("check").revision == updated.revision
+    assert SprintEngine(storage=storage).tasks.get(task_id).revision == updated.revision

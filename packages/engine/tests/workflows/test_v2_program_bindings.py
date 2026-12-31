@@ -21,7 +21,7 @@ _COMBINED = {
 _COMBINED_DIGEST = "97f6589dfab433981499e1310d779988280b92e46588d24e9d207e6dbd2fd917"
 
 
-def _put_v2(storage, name, fields):
+def _put_v2(storage, task_id, name, fields):
     def canonical(value):
         return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
@@ -31,8 +31,8 @@ def _put_v2(storage, name, fields):
     }
     digest = hashlib.sha256(canonical(payload)).hexdigest()
     key = "obj:v2:" + digest
-    storage.put_object("legacy", key, canonical({
-        "schema_version": 2, "kind": "object", "task_id": "legacy",
+    storage.put_object(task_id, key, canonical({
+        "schema_version": 2, "kind": "object", "task_id": task_id,
         "key": key, "sha256": digest, "payload": payload,
     }))
     return key
@@ -40,24 +40,24 @@ def _put_v2(storage, name, fields):
 
 def _original_binding(options, digest):
     storage = MemoryTaskStorage()
-    SprintEngine(storage=storage).tasks.create(
-        "legacy", _build_task(), spec_id="s", program_id="g", model_profile=ModelProfile("p", "ep", "m")
-    )
-    repo = Repository(storage, "legacy")
+    task = SprintEngine(storage=storage).tasks.create(_build_task())
+    spec_id = task.definition.seed_spec_id
+    prog = task.programs.create(spec_id, ModelProfile("p", "ep", "m"))
+    repo = Repository(storage, task.task_id)
     fields = {
         "profile_id": "p", "endpoint_id": "ep", "model": "m",
         "temperature": None, "top_p": None, "max_tokens": None,
         "reasoning_effort": None, "seed": None, "adapter_strategy": None, "extra_options": {},
         **options,
     }
-    repo.root["models"]["p"] = _put_v2(storage, "ModelProfile", fields)
-    repo.root["programs"]["g"] = _put_v2(storage, "Program", {
-        "program_id": "g", "spec_id": "s", "model_profile_id": "p",
-        "spec_digest": repo.get(repo.root["specs"]["s"]).spec_digest,
+    repo.root["models"]["p"] = _put_v2(storage, task.task_id, "ModelProfile", fields)
+    repo.root["programs"][prog.program_id] = _put_v2(storage, task.task_id, "Program", {
+        "program_id": prog.program_id, "spec_id": spec_id, "model_profile_id": "p",
+        "spec_digest": repo.get(repo.root["specs"][spec_id]).spec_digest,
         "model_profile_digest": digest,
     })
     repo.commit(repo.revision, commit_id="original-v2")
-    return storage
+    return storage, task.task_id, prog.program_id
 
 
 @pytest.mark.parametrize(("declaration", "digest", "effective"), [
@@ -90,16 +90,16 @@ def _original_binding(options, digest):
 def test_original_v2_program_preserves_declaration_and_uses_current_behavior(
     declaration, digest, effective,
 ):
-    storage = _original_binding(declaration, digest)
-    repo = Repository(storage, "legacy")
-    program, _, profile = load_program_bundle(repo, "g")
+    storage, task_id, prog_id = _original_binding(declaration, digest)
+    repo = Repository(storage, task_id)
+    program, _, profile = load_program_bundle(repo, prog_id)
     assert program.model_profile_digest == digest
     current = ModelProfile("p", "ep", "m", **effective)
     assert digest != profile.model_fingerprint == current.model_fingerprint
     assert profile._generation_options() == current._generation_options()
-    for section, key, value in (("models", "p", profile), ("programs", "g", program)):
+    for section, key, value in (("models", "p", profile), ("programs", prog_id, program)):
         ref = repo.root[section][key]
-        assert encode_object_envelope("legacy", value) == (ref, storage.read_object("legacy", ref))
+        assert encode_object_envelope(task_id, value) == (ref, storage.read_object(task_id, ref))
 
 
 @pytest.mark.parametrize("options", [
@@ -110,26 +110,26 @@ def test_original_v2_program_preserves_declaration_and_uses_current_behavior(
     {**_COMBINED, "extra_options": {"unknown": 1}},
 ])
 def test_original_v2_digest_does_not_authorize_a_different_declaration(options):
-    storage = _original_binding(options, _COMBINED_DIGEST)
+    storage, task_id, prog_id = _original_binding(options, _COMBINED_DIGEST)
     with pytest.raises(StorageCorruptionError):
-        load_program_bundle(Repository(storage, "legacy"), "g")
+        load_program_bundle(Repository(storage, task_id), prog_id)
 
 
 def test_new_evidence_from_original_program_requires_current_fingerprint():
-    storage = _original_binding(_COMBINED, _COMBINED_DIGEST)
+    storage, task_id, prog_id = _original_binding(_COMBINED, _COMBINED_DIGEST)
     gateway, transport = _make_gateway(["A", "B"], [])
     engine = SprintEngine(storage=storage, gateway=GatewayConfig(
         endpoints={"ep": gateway.endpoints["task-ep"]}, transport=transport,
     ))
-    task = engine.tasks.get("legacy")
-    task.evaluate("g", split="validation").execute(control=ExecutionControl("fresh"))
+    task = engine.tasks.get(task_id)
+    task.evaluate(prog_id, split="validation").execute(control=ExecutionControl("fresh"))
     assert len(transport.task_requests) == 2
     for body in transport.task_requests:
         assert body["reasoning_effort"] == "none" and body["stop"] == ["END"]
         assert type(body["presence_penalty"]) is float
-    plan = task.refresh().optimize(baseline_evaluation="fresh")
+    plan = task.refresh().optimize(prog_id, baseline_evaluation="fresh")
     assert plan.ok and plan.baseline_reuse.reused
-    repo = Repository(storage, "legacy")
+    repo = Repository(storage, task_id)
     meta = repo.get(repo.root["run_metadata"]["fresh"])
     assert meta.model_profile_digest == (
         "5baa4ac67e5b6489f79a620316fbf48cb23d642e57c8a15888fd874cc002e676"
@@ -139,7 +139,7 @@ def test_new_evidence_from_original_program_requires_current_fingerprint():
     )
     repo.commit(repo.revision, commit_id="unverified")
     with pytest.raises(ValueError, match="model_profile_digest mismatch"):
-        report_evidence(Repository(storage, "legacy"), "fresh", "v1", "validation", baseline=True)
-    assert not task.refresh().optimize(baseline_evaluation="fresh").ok
-    assert not task.refresh().optimize().baseline_reuse.reused
+        report_evidence(Repository(storage, task_id), "fresh", "v1", "validation", baseline=True)
+    assert not task.refresh().optimize(prog_id, baseline_evaluation="fresh").ok
+    assert not task.refresh().optimize(prog_id).baseline_reuse.reused
     assert len(transport.task_requests) == 2

@@ -37,12 +37,14 @@ def _case(reuse, budget, events, *, threads=1, on_update=None, trace_sink=None):
         observer=ObserverConfig(event_handler=observe, trace_sink=trace_sink),
         runtime=RuntimeConfig(num_threads=threads, capture_search_predictions=True),
     )
-    task = engine.tasks.create("test", _build_task(max_metric_calls=budget), model_profile=_TASK)
+    task = engine.tasks.create(_build_task(max_metric_calls=budget))
+    seed_program = task.programs.create(task.definition.seed_spec_id, _TASK)
+    task = task.refresh()
     if reuse:
-        task.evaluate("prog-seed", split="validation").execute()
+        task.evaluate(seed_program.program_id, split="validation").execute()
         transport.task_requests.clear()
         task = task.refresh()
-    return task, control, transport
+    return task, seed_program.program_id, control, transport
 
 
 def _budget_updates(events):
@@ -62,7 +64,7 @@ def test_cancelled_batch_only_reports_completed_scores(monkeypatch, reuse, durin
         if not during_validation and count == seed + 2:
             accepted.append(control.request_cancel())
 
-    task, control, transport = _case(
+    task, program_id, control, transport = _case(
         reuse, seed + 4, events, threads=2 if during_validation else 1, on_update=on_update
     )
     original = GEPAMetricAdapter.__call__
@@ -91,7 +93,7 @@ def test_cancelled_batch_only_reports_completed_scores(monkeypatch, reuse, durin
 
         monkeypatch.setattr(transport, "stream", cancel_in_transport)
 
-    plan = task.optimize(mode="search", reflection_profile=_REFLECTION)
+    plan = task.optimize(program_id, mode="search", reflection_profile=_REFLECTION)
     assert plan.ok and plan.baseline_reuse.reused is reuse
     with pytest.raises(ExecutionCancelled):
         plan.execute(control=control)
@@ -112,7 +114,7 @@ def test_cancelled_batch_only_reports_completed_scores(monkeypatch, reuse, durin
 @pytest.mark.parametrize("during_seed", [True, False])
 def test_scoring_failure_keeps_partial_progress_and_cause(monkeypatch, during_seed):
     events = []
-    task, control, _ = _case(not during_seed, 4, events)
+    task, program_id, control, _ = _case(not during_seed, 4, events)
     original = GEPAMetricAdapter.__call__
     failure = RuntimeError("host scoring failure")
 
@@ -123,7 +125,7 @@ def test_scoring_failure_keeps_partial_progress_and_cause(monkeypatch, during_se
 
     monkeypatch.setattr(GEPAMetricAdapter, "__call__", score)
     with pytest.raises(ExecutionFailed) as error:
-        task.optimize(mode="search", reflection_profile=_REFLECTION).execute(control=control)
+        task.optimize(program_id, mode="search", reflection_profile=_REFLECTION).execute(control=control)
     assert error.value.__cause__ is failure
     assert _budget_updates(events) == ([1] if during_seed else [1, 2, 3])
     progress = [e.payload.search for e in events if e.kind == "PROGRESS"][-1]
@@ -149,8 +151,8 @@ def test_denied_validation_wins_over_same_iteration_stop(reuse, request_stop):
         snapshots.append(snapshot.metric_calls)
         return snapshot.iteration >= 1
 
-    task, control, transport = _case(reuse, seed + 3, events, on_update=on_update)
-    plan = task.optimize(mode="search", reflection_profile=_REFLECTION, stop_condition=stop)
+    task, program_id, control, transport = _case(reuse, seed + 3, events, on_update=on_update)
+    plan = task.optimize(program_id, mode="search", reflection_profile=_REFLECTION, stop_condition=stop)
     result = plan.execute(control=control)
     assert len(transport.task_requests) == seed + 2
     assert requests == ([True] if request_stop else [])
@@ -165,10 +167,10 @@ def test_denied_validation_wins_over_same_iteration_stop(reuse, request_stop):
 def test_whole_validation_ids_match_traces_and_attempts(reuse, funded):
     seed = 0 if reuse else 2
     traces = []
-    task, control, transport = _case(
+    task, program_id, control, transport = _case(
         reuse, seed + (4 if funded else 3), [], threads=2, trace_sink=traces.append
     )
-    result = task.optimize(mode="search", reflection_profile=_REFLECTION).execute(control=control)
+    result = task.optimize(program_id, mode="search", reflection_profile=_REFLECTION).execute(control=control)
     assert set(result.validation_records) == ({"0", "1"} if funded else {"0"})
     expected = {("0", "tr-1"), (None, "tr-1")}
     if not reuse:

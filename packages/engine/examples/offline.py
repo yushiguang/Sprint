@@ -141,12 +141,15 @@ def main(path: Path) -> None:
         )
         engine.models.register(task_profile)
         engine.models.register(reflection_profile)
-        task = engine.tasks.create("reviews", classification, model_profile="task-v1")
+        task = engine.tasks.create(classification)
+        task_id = task.task_id
+        seed_program = task.programs.create(task.definition.seed_spec_id, "task-v1")
+        task = task.refresh()
 
         reports = []
         for family in ("family-one", "family-two"):
             reports.append(
-                task.evaluate("prog-seed", split="train", family_id=family).execute()
+                task.evaluate(seed_program.program_id, split="train", family_id=family).execute()
             )
             task = task.refresh()
         plan = SampleSetPlan(
@@ -159,6 +162,7 @@ def main(path: Path) -> None:
             reference=(reports[0].run_id, reports[0].candidate_id),
         )
         opt_plan = task.optimize(
+            seed_program.program_id,
             mode="run",
             reflection_profile="refl-v1",
             sample_plan=plan,
@@ -172,7 +176,7 @@ def main(path: Path) -> None:
 
     with SQLiteStorage(path) as storage:
         reader = SprintEngine(storage=storage)
-        task = reader.tasks.get("reviews")
+        task = reader.tasks.get(task_id)
         run_id = result.search.run_id
         search = task.results.get(run_id)
         baseline = result.search.baseline_id

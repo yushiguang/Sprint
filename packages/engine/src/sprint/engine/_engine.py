@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
@@ -182,34 +183,16 @@ class TaskRegistry:
 
     def create(
         self,
-        task_id: str,
         task: ClassificationTask,
         *,
-        model_profile: str | ModelProfile,
         definition: SpecDefinition | None = None,
-        spec_id: str = "spec-seed",
-        program_id: str = "prog-seed",
         commit_id: str | None = None,
     ) -> Task:
         """Create and persist a new Schema v2 task, returning a revision-pinned ``Task`` handle."""
-        checked_id = _reject_reserved_task_id(task_id)
         engine = self._engine._for_storage(self._engine._require_storage())
-        if isinstance(model_profile, str):
-            resolved_profile = engine.models.get(model_profile)
-        elif isinstance(model_profile, ModelProfile):
-            resolved_profile = model_profile
-        else:
-            raise TypeError(
-                f"model_profile must be a profile_id str or ModelProfile, "
-                f"got {type(model_profile).__name__}"
-            )
         return engine._create_task_record(
-            checked_id,
             task,
-            model_profile=resolved_profile,
             definition=definition,
-            spec_id=spec_id,
-            program_id=program_id,
             commit_id=commit_id,
         )
 
@@ -513,15 +496,11 @@ class SprintEngine(ManagedTasks):
         task: Task,
         *,
         spec_id: str,
-        model_profile_id: str,
-        program_id: str | None = None,
+        model_profile_id: str | ModelProfile,
         expected_revision: int,
         commit_id: str | None = None,
     ) -> Program:
         _require_nonblank("spec_id", spec_id)
-        _require_nonblank("model_profile_id", model_profile_id)
-        if program_id is not None:
-            _require_nonblank("program_id", program_id)
         repo, locked_rev = self._open_repo_at(
             task.task_id,
             expected_revision=expected_revision,
@@ -534,7 +513,7 @@ class SprintEngine(ManagedTasks):
         spec = repo.get(spec_ref)
         profile = self._resolve_profile_in_repo(repo, model_profile_id)
         validate_profile_binding(repo, profile)
-        pid = program_id or f"prog:{spec_id}:{profile.profile_id}"
+        pid = f"prog-{uuid.uuid4().hex}"
         prog = bind_program(pid, spec, profile)
         prog_ref = repo.put(prog)
         programs_sec = repo.root.setdefault("programs", {})
@@ -657,7 +636,7 @@ class SprintEngine(ManagedTasks):
         self,
         task: Task,
         *,
-        program_id: str | None = None,
+        program_id: str,
         mode: str = "search",
         optimizer: GEPAConfig | None = None,
         reflection_profile: str | ModelProfile | None = None,
@@ -673,7 +652,7 @@ class SprintEngine(ManagedTasks):
             raise TaskNotFoundError(task.task_id, revision=task.revision)
         task_def = self._load_definition(repo)
         effective_ds_ver = task_def.current_dataset_version
-        effective_program_id = task_def.seed_program_id if program_id is None else program_id
+        effective_program_id = program_id if isinstance(program_id, str) else ""
         effective_optimizer = optimizer if optimizer is not None else task_def.optimizer
         normalized_mode: Literal["search", "run"] = "run" if mode == "run" else "search"
 
@@ -693,6 +672,7 @@ class SprintEngine(ManagedTasks):
         model_profile: ModelProfile | None = None
         try:
             pinned_runtime = snapshot(self.runtime)
+            _require_nonblank("program_id", program_id)
             effective_optimizer = snapshot(effective_optimizer)
             sample_plan = snapshot(sample_plan)
             if sample_plan is not None:

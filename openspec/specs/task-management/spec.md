@@ -7,7 +7,12 @@ Defines task registration, versioned snapshot inspection, optimistic concurrency
 ## Requirements
 
 ### Requirement: Task registration and versioned read views
-`SprintEngine` SHALL expose `engine.models` and `engine.tasks`, where `create` and `get` return a lazy, revision-pinned `Task` handle (supporting `refresh()` and cursor pagination) without requiring gateway credentials for reads. When storage implements optional `ListableTaskStorage`, `engine.tasks.list()` SHALL list tenant-visible tasks (`tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks`, `INV-010`, `INV-011`).
+`SprintEngine` SHALL expose `engine.models` and `engine.tasks`. `engine.tasks.create(task, ...)` SHALL persist only `TaskDefinition`, dataset, and initial `ClassificationSpec` without any model or `Program`, generating and returning `task_id` and `seed_spec_id` on a lazy, revision-pinned `Task` handle. `engine.tasks.list()` SHALL list tenant-visible tasks on `ListableTaskStorage` (`tests/unit/test_storage_queries.py`, `tests/workflows/test_managed.py`, INV-002, INV-010, INV-011).
+
+#### Scenario: Creating a task without selecting a model
+- **Given** a `SprintEngine` backed by `TaskStorage` and a valid `ClassificationTask`
+- **When** a caller invokes `task = engine.tasks.create(classification_task)` without passing `task_id`, `model_profile`, `spec_id`, or `program_id`
+- **Then** the engine validates the dataset and rules, generates unique nonblank `task.task_id` and `task.definition.seed_spec_id`, persists `definition`, `datasets`, and `specs[seed_spec_id]` while leaving `models` and `programs` empty, and returns a revision-pinned `Task` handle.
 
 #### Scenario: Read-only inspection without model adapters
 - **Given** tasks persisted in a `ListableTaskStorage` adapter
@@ -41,12 +46,12 @@ Persisted tasks in `sprint-engine` `0.2.0` SHALL use `SCHEMA_VERSION = 2` with c
 - **Then** all `ClassificationSpec`, `ModelProfile`, `Program`, dataset, and run artifacts decode cleanly with zero legacy `classification_engine` wire IDs and pass the harness wire guard.
 
 ### Requirement: Three-layer ClassificationSpec, ModelProfile, and Program asset catalog
-The engine SHALL store `ClassificationSpec` (rules, contract, `instructions`/`demos` inherited by child candidates), `ModelProfile` (declarative model behavior), and `Program` (`spec_id` + `model_profile_id`) separately. `Dataset` versions SHALL increment only on sample/review mutations; evaluation and diagnostic outputs MUST remain external (`tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance`, `INV-010`, `INV-015`).
+The engine SHALL store `ClassificationSpec`, `ModelProfile`, and `Program` separately. `task.programs.create(spec_id, model_profile_id, ...)` SHALL accept a profile ID or `ModelProfile`, generate and return a unique `program_id`, and bind them without duplicating rules or mutating dataset versions (`tests/unit/test_program_assets.py`, `tests/workflows/test_managed.py`, INV-010, INV-015).
 
 #### Scenario: Combining a ClassificationSpec with two ModelProfiles
-- **Given** a persisted `ClassificationSpec` and two registered `ModelProfile` versions
-- **When** a caller creates two `Program` bindings referencing the same `spec_id` with different `model_profile_id` values
-- **Then** two distinct immutable `Program` IDs are stored without duplicating rule assets or mutating the dataset version.
+- **Given** a task created via `engine.tasks.create(classification_task)` with `seed_spec_id = task.definition.seed_spec_id` and two registered `ModelProfile` versions
+- **When** a caller binds `seed_spec_id` via `task.programs.create(seed_spec_id, profile_a_id)` and refreshes to call `task.programs.create(seed_spec_id, profile_b)`
+- **Then** two distinct engine-generated immutable `Program` IDs are stored referencing `seed_spec_id` without duplicating rule assets or mutating the dataset version, and `task.datasets.validate()` and `task.specs.get(seed_spec_id)` work before and after binding.
 
 ### Requirement: Mandatory two-stage synchronous Plan and execute workflow
 Evaluation, optimization, comparison, diagnosis, review and sample addition SHALL prepare a read-only, zero-LM, revision-pinned Plan. Only synchronous `plan.execute(control=...)` MAY perform work; invalid requests MUST yield `ok=False` before writes or inference. Persisted `task.replay` and `ReplayPlan` MUST NOT exist (`tests/workflows/test_managed.py`, `tests/workflows/test_plan_preparation.py`, INV-001, INV-004, INV-011, INV-012).

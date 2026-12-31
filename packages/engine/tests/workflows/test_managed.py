@@ -83,7 +83,6 @@ from sprint.engine.storage import (
     ObjectNotFoundError,
     RevisionConflictError,
     SerializationError,
-    TaskNotFoundError,
     TaskStorage,
 )
 
@@ -245,21 +244,37 @@ class HarnessEngine(ManagedTasks):
 
     def create_task(
         self,
-        task_id: str,
+        task: ClassificationTask,
+        *,
+        definition: SpecDefinition | None = None,
+        commit_id: str | None = None,
+    ) -> Any:
+        return self._create_task_record(task, definition=definition, commit_id=commit_id)
+
+    def create_bound_task(
+        self,
         task: ClassificationTask,
         *,
         definition: SpecDefinition | None = None,
         profile: str | ModelProfile | None = None,
         commit_id: str | None = None,
-    ) -> Any:
+    ) -> tuple[Any, str]:
+        from sprint.engine.assets import bind_program
+
+        created = self._create_task_record(task, definition=definition, commit_id=commit_id)
         if isinstance(profile, ModelProfile):
             mp = profile
         else:
             pid = profile or "default-profile"
             mp = ModelProfile(profile_id=pid, endpoint_id="ep-stub", model="stub-model")
-        return self._create_task_record(
-            task_id, task, model_profile=mp, definition=definition, commit_id=commit_id
-        )
+        repo = Repository(self._require_storage(), created.task_id)
+        spec_id = created.definition.seed_spec_id
+        spec = repo.get(repo.root["specs"][spec_id])
+        prog_id = f"prog-{uuid.uuid4().hex}"
+        repo.root["models"][mp.profile_id] = repo.put(mp)
+        repo.root["programs"][prog_id] = repo.put(bind_program(prog_id, spec, mp))
+        repo.commit(created.revision, commit_id=f"bind:{prog_id}")
+        return self._load_task_handle(created.task_id), prog_id
 
     def load_task(self, task_id: str, *, revision: int | None = None) -> Any:
         return self._load_task_handle(task_id, revision=revision)
@@ -269,7 +284,7 @@ class HarnessEngine(ManagedTasks):
         task_id: str,
         *,
         mode: str = "search",
-        baseline_program_id: str | None = None,
+        baseline_program_id: str,
         expected_revision: int | None = None,
         stop_condition: Any = None,
         sample_plan: SampleSetPlan | None = None,
@@ -784,54 +799,32 @@ def test_create_load_task_and_feedback_roundtrip() -> None:
     task, definition = _make_standard_task()
     writer = HarnessEngine(storage=storage)
 
-    created = writer.create_task(
-        task_id="book-task",
-        task=task,
-        definition=definition,
-        profile="prod-v1",
-        commit_id="init-book",
-    )
+    created = writer.create_task(task=task, definition=definition, commit_id="init-book")
     assert created.revision == 1
     assert created.active_run_id is None
+    assert created.task_id.startswith("task-")
+    assert created.definition.seed_spec_id.startswith("spec-")
 
-    # Idempotent retry with identical commit_id succeeds without duplicating or advancing revision.
-    retried = writer.create_task(
-        task_id="book-task",
-        task=task,
-        definition=definition,
-        profile="prod-v1",
-        commit_id="init-book",
-    )
-    assert retried.revision == 1
-
-    # Duplicate create without same commit_id fails with RevisionConflictError.
-    with pytest.raises(RevisionConflictError):
-        writer.create_task(task_id="book-task", task=task, definition=definition, profile="prod-v1")
-
-    # Conflicting create with same commit_id fails with CommitConflictError.
-    with pytest.raises(CommitConflictError):
-        writer.create_task(
-            task_id="book-task",
-            task=task,
-            definition=definition,
-            profile="prod-v2",
-            commit_id="init-book",
-        )
+    # A second create_task call produces distinct engine-generated task_id and seed_spec_id.
+    second = writer.create_task(task=task, definition=definition)
+    assert second.task_id != created.task_id
+    assert second.definition.seed_spec_id != created.definition.seed_spec_id
 
     # Read-only engine with NO LMs can load_task and inspect persisted TaskDefinition and assets.
     reader = HarnessEngine(storage=storage)
-    view = reader.load_task("book-task")
+    view = reader.load_task(created.task_id)
     assert view.revision == 1
     assert isinstance(view.definition, TaskDefinition)
-    assert view.definition.task_id == "book-task"
+    assert view.definition.task_id == created.task_id
     assert view.definition.current_dataset_version == "v1"
-    assert view.definition.seed_program_id == "prog-seed"
+    seed_spec_id = view.definition.seed_spec_id
+    assert seed_spec_id.startswith("spec-")
     assert view.definition.feature_version == "feat-v1"
     assert view.definition.label_versions == {"completeness": "meaning-v1"}
-    assert view.models.get("prod-v1").profile_id == "prod-v1"
     assert view.definition.seed == 42
-    assert view.programs.get("prog-seed").program_id == "prog-seed"
-    assert view.specs.get("spec-seed").spec_id == "spec-seed"
+    assert view.models.list().total_count == 0
+    assert view.programs.list().total_count == 0
+    assert view.specs.get(seed_spec_id).spec_id == seed_spec_id
     assert view.datasets.get("v1").version == "v1"
 
     # Unserializable closures/lambdas are rejected at create_task time.
@@ -840,9 +833,9 @@ def test_create_load_task_and_feedback_roundtrip() -> None:
         evaluation=EvaluationPolicy(feedback=lambda ctx: "closure"),
     )
     with pytest.raises(SerializationError):
-        writer.create_task(task_id="bad-task", task=bad_task, definition=definition)
-    with pytest.raises(TaskNotFoundError):
-        reader.load_task("bad-task")
+        writer.create_task(task=bad_task, definition=definition)
+    listed_ids, _ = storage.list_tasks()
+    assert set(listed_ids) == {created.task_id, second.task_id}
 
 
 def test_custom_factory_create_and_restore_enforcement() -> None:
@@ -863,26 +856,27 @@ def test_custom_factory_create_and_restore_enforcement() -> None:
     # Custom dspy.Module without definition is rejected.
     writer = HarnessEngine(storage=storage)
     with pytest.raises(AssetCompatibilityError):
-        writer.create_task("custom-bad", custom_task, definition=None)
+        writer.create_task(custom_task, definition=None)
 
-    created = writer.create_task("custom-ok", custom_task, definition=factory_def)
-    assert created.revision == 1
+    created, prog_id = writer.create_bound_task(custom_task, definition=factory_def)
+    task_id = created.task_id
+    assert created.revision == 2
 
     # Executing without the registered factory fails BEFORE any model call or reservation.
     engine_no_factory = HarnessEngine(
         storage=storage, task_lm=object(), reflection_lm=object(), factories={}
     )
     with pytest.raises(AssetCompatibilityError):
-        engine_no_factory.optimize("custom-ok", mode="search")
+        engine_no_factory.optimize(task_id, baseline_program_id=prog_id, mode="search")
     assert engine_no_factory.execute_calls == 0
-    assert engine_no_factory.load_task("custom-ok").revision == 1
+    assert engine_no_factory.load_task(task_id).revision == 2
 
     # Registering the trusted factory restores and runs cleanly.
     registry = ProgramFactoryRegistry({"two_step_factory": _TwoStepModule})
     engine_ok = HarnessEngine(
         storage=storage, task_lm=object(), reflection_lm=object(), factories=registry
     )
-    res = engine_ok.optimize("custom-ok", mode="search")
+    res = engine_ok.optimize(task_id, baseline_program_id=prog_id, mode="search")
     assert isinstance(res, SearchResult)
     assert len(res.candidates) == 2
     assert all(isinstance(c.program, _TwoStepModule) for c in res.candidates)
@@ -897,10 +891,11 @@ def test_holdout_rejects_rows_used_in_earlier_search() -> None:
     storage = MemoryTaskStorage()
     task, definition = _make_standard_task()
     engine = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=object())
-    engine.create_task("holdout", task, definition=definition)
-    search = engine.optimize("holdout")
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
+    search = engine.optimize(task_id, baseline_program_id=prog_id)
     # Simulate an imported version where a formerly trained row is now in test.
-    repo = Repository(storage, "holdout")
+    repo = Repository(storage, task_id)
     moved = dataclasses.replace(
         task.dataset, train=task.dataset.train[1:], test=task.dataset.train[:1], version="v2"
     )
@@ -908,9 +903,9 @@ def test_holdout_rejects_rows_used_in_earlier_search() -> None:
     repo.commit(repo.revision)
     with pytest.raises(DatasetValidationError):
         engine.evaluate_program(
-            "holdout", program_id=search.baseline.program_id, split="test", dataset_version="v2"
+            task_id, program_id=search.baseline.program_id, split="test", dataset_version="v2"
         )
-    assert engine.load_task("holdout").revision == repo.revision
+    assert engine.load_task(task_id).revision == repo.revision
 
 
 def test_optimize_search_and_run_sealing_and_baseline_chaining() -> None:
@@ -922,20 +917,26 @@ def test_optimize_search_and_run_sealing_and_baseline_chaining() -> None:
         reflection_lm=object(),
         predict_fn=_predict_by_instruction,
     )
-    created = engine.create_task("opt-task", task, definition=definition, profile="p1")
+    created, prog_id = engine.create_bound_task(task, definition=definition, profile="p1")
+    task_id = created.task_id
 
     # mode="search"
-    search_res = engine.optimize("opt-task", mode="search", expected_revision=created.revision)
+    search_res = engine.optimize(
+        task_id,
+        mode="search",
+        baseline_program_id=prog_id,
+        expected_revision=created.revision,
+    )
     assert isinstance(search_res, SearchResult)
     assert engine.contexts[-1].finished is True
     assert all(c.program is not None and c.program_id is not None for c in search_res.candidates)
 
-    view = engine.load_task("opt-task")
+    view = engine.load_task(task_id)
     assert view.active_run_id is None
     run_rec = view.runs.get(search_res.run_id)
     assert run_rec.status == "SUCCEEDED"
     assert run_rec.mode == "search"
-    assert run_rec.program_id == "prog-seed"
+    assert run_rec.program_id == prog_id
 
     # Stored SearchResult has stripped programs (program=None) and matching program_ids.
     stored_search = view.results.get(search_res.run_id).search
@@ -950,7 +951,7 @@ def test_optimize_search_and_run_sealing_and_baseline_chaining() -> None:
 
     # mode="run" starting from candidate 1 as baseline_program_id
     opt_res = engine.optimize(
-        "opt-task",
+        task_id,
         mode="run",
         baseline_program_id=cand1_pid,
         expected_revision=view.revision,
@@ -959,7 +960,7 @@ def test_optimize_search_and_run_sealing_and_baseline_chaining() -> None:
     assert set(opt_res.evaluation.reports.keys()) == {"0", "1"}
     assert "1" in opt_res.evaluation.comparisons
 
-    view2 = engine.load_task("opt-task")
+    view2 = engine.load_task(task_id)
     assert view2.active_run_id is None
     assert view2.runs.get(opt_res.search.run_id).program_id == cand1_pid
     res_view = view2.results.get(opt_res.search.run_id)
@@ -974,12 +975,18 @@ def test_optimize_run_rejects_missing_test_split_before_reservation() -> None:
     storage = MemoryTaskStorage()
     task, definition = _make_standard_task(include_test=False)
     engine = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=object())
-    created = engine.create_task("no-test", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     with pytest.raises(DatasetValidationError):
-        engine.optimize("no-test", mode="run", expected_revision=created.revision)
+        engine.optimize(
+            task_id,
+            mode="run",
+            baseline_program_id=prog_id,
+            expected_revision=created.revision,
+        )
     assert engine.execute_calls == 0
-    assert engine.load_task("no-test").revision == 1
+    assert engine.load_task(task_id).revision == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1042,16 +1049,17 @@ def test_partial_run_failure_recovery_and_cross_run_compare_results() -> None:
         execute_hook=_fail_on_second_candidate,
         predict_fn=_predict_by_instruction,
     )
-    engine.create_task("recover-task", task, definition=definition, profile="p1")
+    created, prog_id = engine.create_bound_task(task, definition=definition, profile="p1")
+    task_id = created.task_id
 
     ctrl = FakeControl(run_id="run-partial")
     with pytest.raises(ExecutionFailed):
-        engine.optimize("recover-task", mode="run", control=ctrl)
+        engine.optimize(task_id, baseline_program_id=prog_id, mode="run", control=ctrl)
 
     assert engine.contexts[-1].finished is False
     assert len(engine.contexts[-1].failed_with) == 1
 
-    view = engine.load_task("recover-task")
+    view = engine.load_task(task_id)
     assert view.active_run_id is None
     failed_rec = view.runs.get("run-partial")
     assert failed_rec.status == "FAILED"
@@ -1068,7 +1076,7 @@ def test_partial_run_failure_recovery_and_cross_run_compare_results() -> None:
     cand1_pid = failed_rec.partial.search.candidates[1].program_id
     assert cand1_pid is not None
     eval_rep = engine.evaluate_program(
-        "recover-task",
+        task_id,
         program_id=cand1_pid,
         split="test",
         expected_revision=view.revision,
@@ -1079,7 +1087,7 @@ def test_partial_run_failure_recovery_and_cross_run_compare_results() -> None:
 
     # Cross-run compare_results aligns confirmed baseline report from failed run with new eval report!
     summary = engine.compare_results(
-        "recover-task",
+        task_id,
         report_refs=[("run-partial", "0"), (eval_rep.run_id, "1")],
     )
     assert isinstance(summary, ComparisonSummary)
@@ -1090,7 +1098,7 @@ def test_partial_run_failure_recovery_and_cross_run_compare_results() -> None:
     assert comp.regressed == 0
     assert comp.both_wrong == 0
 
-    view2 = engine.load_task("recover-task")
+    view2 = engine.load_task(task_id)
     loaded_summary = view2.results.get_comparison(summary.ref)
     assert loaded_summary == summary
     # Failed run status remains FAILED (not rewritten into a fake SUCCEEDED run).
@@ -1136,13 +1144,14 @@ def test_cancellation_after_seal_search_preserves_partial_and_skips_evaluation()
         reflection_lm=object(),
         execute_hook=_cancel_after_search,
     )
-    engine.create_task("cancel-task", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     ctrl = FakeControl(run_id="run-cancel")
     with pytest.raises(ExecutionCancelled):
-        engine.optimize("cancel-task", mode="run", control=ctrl)
+        engine.optimize(task_id, baseline_program_id=prog_id, mode="run", control=ctrl)
 
-    view = engine.load_task("cancel-task")
+    view = engine.load_task(task_id)
     assert view.active_run_id is None
     rec = view.runs.get("run-cancel")
     assert rec.status == "CANCELLED"
@@ -1167,11 +1176,13 @@ def test_idempotent_retry_and_lost_confirmation_never_trigger_second_model_call(
     )
     task, definition = _make_standard_task()
     engine = HarnessEngine(storage=faulty, task_lm=object(), reflection_lm=object())
-    created = engine.create_task("idem-task", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     # All 3 commit acks are dropped, yet Repository recovers via find_commit with 1 execution!
     first = engine.optimize(
-        "idem-task",
+        task_id,
+        baseline_program_id=prog_id,
         mode="search",
         expected_revision=created.revision,
         control=FakeControl(run_id="run-idem"),
@@ -1181,7 +1192,8 @@ def test_idempotent_retry_and_lost_confirmation_never_trigger_second_model_call(
 
     # Queue redelivery with the SAME run_id & params returns hydrated result with ZERO extra calls.
     second = engine.optimize(
-        "idem-task",
+        task_id,
+        baseline_program_id=prog_id,
         mode="search",
         expected_revision=created.revision,
         control=FakeControl(run_id="run-idem"),
@@ -1194,7 +1206,8 @@ def test_idempotent_retry_and_lost_confirmation_never_trigger_second_model_call(
     # Retry with same run_id but DIFFERENT mode -> CommitConflictError, ZERO extra calls.
     with pytest.raises(CommitConflictError):
         engine.optimize(
-            "idem-task",
+            task_id,
+            baseline_program_id=prog_id,
             mode="run",
             expected_revision=created.revision,
             control=FakeControl(run_id="run-idem"),
@@ -1211,22 +1224,33 @@ def test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun() ->
     )
     task, definition = _make_standard_task()
     engine = HarnessEngine(storage=faulty, task_lm=object(), reflection_lm=object())
-    engine.create_task("lost-task", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     # Backend actually committed finish:run-lost, ack was dropped, and find_commit failed!
     with pytest.raises(CommitUnconfirmed) as exc_info:
-        engine.optimize("lost-task", mode="search", control=FakeControl(run_id="run-lost"))
+        engine.optimize(
+            task_id,
+            baseline_program_id=prog_id,
+            mode="search",
+            control=FakeControl(run_id="run-lost"),
+        )
     assert exc_info.value.commit_id == "finish:run-lost"
     assert exc_info.value.run_id == "run-lost"
     assert engine.execute_calls == 1
 
     # Storage recovers: resolve_commit confirms it landed, and retry returns SUCCEEDED with 0 new calls!
     faulty.fail_find_commit = False
-    rev = engine.resolve_commit("lost-task", exc_info.value.commit_id)
+    rev = engine.resolve_commit(task_id, exc_info.value.commit_id)
     assert rev is not None and rev >= 2
-    assert engine.load_task("lost-task").runs.get("run-lost").status == "SUCCEEDED"
+    assert engine.load_task(task_id).runs.get("run-lost").status == "SUCCEEDED"
 
-    replayed = engine.optimize("lost-task", mode="search", control=FakeControl(run_id="run-lost"))
+    replayed = engine.optimize(
+        task_id,
+        baseline_program_id=prog_id,
+        mode="search",
+        control=FakeControl(run_id="run-lost"),
+    )
     assert isinstance(replayed, SearchResult)
     assert replayed.run_id == "run-lost"
     assert engine.execute_calls == 1
@@ -1253,15 +1277,16 @@ def test_eval_replay_family_id_default_diagnose_and_sample_plan() -> None:
         reflection_lm=object(),
         predict_fn=_disagree_on_tr1,
     )
-    engine.create_task("diag-task", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     # 1. evaluate_program with default family_id (conservative same family).
-    eval_rep = engine.evaluate_program("diag-task", program_id="prog-seed", split="train")
+    eval_rep = engine.evaluate_program(task_id, program_id=prog_id, split="train")
     assert eval_rep.records is not None
     assert len(eval_rep.records) == 3
 
     # 2. evaluate_program with default family_id (same conservative family) -> 1 family only.
-    eval_same_fam = engine.evaluate_program("diag-task", program_id="prog-seed", split="train")
+    eval_same_fam = engine.evaluate_program(task_id, program_id=prog_id, split="train")
     assert eval_same_fam.prediction_source == "program"
 
     # Diagnose with the two default-family runs: must NOT trigger CONSISTENT_DISAGREEMENT!
@@ -1272,7 +1297,7 @@ def test_eval_replay_family_id_default_diagnose_and_sample_plan() -> None:
         source_refs=(eval_rep.run_id, eval_same_fam.run_id),
         reference=(eval_rep.run_id, eval_rep.candidate_id),
     )
-    diag_same = engine.diagnose("diag-task", plan=plan_same)
+    diag_same = engine.diagnose(task_id, plan=plan_same)
     assert diag_same.sample_sets.ref is not None
     assert diag_same.review_items[0].supporting_family_count == 1
     assert diag_same.review_items[0].reasons == ("DISAGREEMENT",)
@@ -1280,8 +1305,8 @@ def test_eval_replay_family_id_default_diagnose_and_sample_plan() -> None:
 
     # 3. evaluate_program with a DISTINCT explicit family_id -> 2 independent families -> SUSPECTED_LABEL!
     eval_other_fam = engine.evaluate_program(
-        "diag-task",
-        program_id="prog-seed",
+        task_id,
+        program_id=prog_id,
         split="train",
         family_id="independent-family-b",
     )
@@ -1291,13 +1316,13 @@ def test_eval_replay_family_id_default_diagnose_and_sample_plan() -> None:
         source_refs=(eval_rep.run_id, eval_other_fam.run_id),
         reference=(eval_rep.run_id, eval_rep.candidate_id),
     )
-    diag_two = engine.diagnose("diag-task", plan=plan_two_fam)
+    diag_two = engine.diagnose(task_id, plan=plan_two_fam)
     assert diag_two.review_items[0].supporting_family_count == 2
     assert diag_two.review_items[0].reasons == ("CONSISTENT_DISAGREEMENT",)
     assert diag_two.sample_sets.counts[("completeness", "SUSPECTED_LABEL")] == 1
 
     # Query via TaskView.samples and TaskView.diagnostics using the published ref.
-    view = engine.load_task("diag-task")
+    view = engine.load_task(task_id)
     ss_ref = diag_two.sample_sets.ref
     assert ss_ref is not None
     suspected = view.samples.query(
@@ -1308,11 +1333,13 @@ def test_eval_replay_family_id_default_diagnose_and_sample_plan() -> None:
 
     # 4. optimize with sample_plan publishes sample sets during VALIDATING,
     # returns summary (members=None) on result, while TaskSamples.query returns full members!
-    opt_search = engine.optimize("diag-task", mode="search", sample_plan=plan_two_fam)
+    opt_search = engine.optimize(
+        task_id, baseline_program_id=prog_id, mode="search", sample_plan=plan_two_fam
+    )
     assert opt_search.sample_sets is not None
     assert opt_search.sample_sets.members is None
     assert opt_search.sample_sets.ref is not None
-    view_after = engine.load_task("diag-task")
+    view_after = engine.load_task(task_id)
     assert view_after.runs.get(opt_search.run_id).has_sample_sets is True
     queried = view_after.samples.query(
         ref=opt_search.sample_sets.ref,
@@ -1343,25 +1370,26 @@ def test_apply_reviews_and_add_samples_workflow() -> None:
         reflection_lm=object(),
         predict_fn=_disagree_on_tr1,
     )
-    engine.create_task("snap-task", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     # Create two-family disagreement on tr-1 so tr-1 gets SUSPECTED_LABEL.
-    r1 = engine.evaluate_program("snap-task", program_id="prog-seed", split="train", family_id="fam-1")
-    r2 = engine.evaluate_program("snap-task", program_id="prog-seed", split="train", family_id="fam-2")
+    r1 = engine.evaluate_program(task_id, program_id=prog_id, split="train", family_id="fam-1")
+    r2 = engine.evaluate_program(task_id, program_id=prog_id, split="train", family_id="fam-2")
     plan = SampleSetPlan(
         split="train",
         policy=DiagnosticPolicy(version="d1", min_sources=2),
         source_refs=(r1.run_id, r2.run_id),
         reference=(r1.run_id, r1.candidate_id),
     )
-    diag = engine.diagnose("snap-task", plan=plan)
+    diag = engine.diagnose(task_id, plan=plan)
     ss_ref = diag.sample_sets.ref
     assert ss_ref is not None
 
-    view1 = engine.load_task("snap-task")
+    view1 = engine.load_task(task_id)
     # Relabel tr-1 from A -> C via apply_reviews -> derives snapshot v2, keeps v1 intact.
     updated = engine.apply_reviews(
-        "snap-task",
+        task_id,
         sample_set_ref=ss_ref,
         decisions=[
             ReviewDecision(
@@ -1384,7 +1412,7 @@ def test_apply_reviews_and_add_samples_workflow() -> None:
     # Old sample_set_ref from v1 cannot overwrite v2 labels!
     with pytest.raises(ValueError, match="does not match current dataset version"):
         engine.apply_reviews(
-            "snap-task",
+            task_id,
             sample_set_ref=ss_ref,
             decisions=[],
             expected_revision=updated.revision,
@@ -1393,21 +1421,21 @@ def test_apply_reviews_and_add_samples_workflow() -> None:
     # add_samples appends new development rows, derives v3, rejects test split and label mismatch.
     with pytest.raises(ValueError, match="development splits"):
         engine.add_samples(
-            "snap-task",
+            task_id,
             examples=[_row("tr-4", "New sample.", "A", trust="TRUSTED")],
             split="test",
             expected_revision=updated.revision,
         )
     with pytest.raises(ValueError, match="label_versions"):
         engine.add_samples(
-            "snap-task",
+            task_id,
             examples=[_row("tr-4", "New sample.", "A", trust="TRUSTED")],
             label_versions={"completeness": "meaning-v99"},
             expected_revision=updated.revision,
         )
 
     updated2 = engine.add_samples(
-        "snap-task",
+        task_id,
         examples=[_row("tr-4", "Fresh brand-new review.", "A", trust="TRUSTED")],
         split="train",
         expected_revision=updated.revision,
@@ -1419,7 +1447,7 @@ def test_apply_reviews_and_add_samples_workflow() -> None:
     # Cross-split group_by leakage rejected by add_samples.
     with pytest.raises(DatasetValidationError):
         engine.add_samples(
-            "snap-task",
+            task_id,
             examples=[_row("tr-leak", "Leaked book review.", "A", book_id="b-va-1", trust="TRUSTED")],
             split="train",
             expected_revision=updated2.revision,
@@ -1427,9 +1455,12 @@ def test_apply_reviews_and_add_samples_workflow() -> None:
 
     # Next optimize runs on v3.
     next_search = engine.optimize(
-        "snap-task", mode="search", expected_revision=updated2.revision
+        task_id,
+        baseline_program_id=prog_id,
+        mode="search",
+        expected_revision=updated2.revision,
     )
-    assert engine.load_task("snap-task").runs.get(next_search.run_id).dataset_version == "v3"
+    assert engine.load_task(task_id).runs.get(next_search.run_id).dataset_version == "v3"
 
 
 # ---------------------------------------------------------------------------
@@ -1534,10 +1565,16 @@ def test_mark_interrupted_authorization_and_stale_worker_fencing() -> None:
         reflection_lm=object(),
         execute_hook=_simulate_lost_worker_then_late_commit,
     )
-    engine.create_task(task_id, task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     with pytest.raises(RevisionConflictError):
-        engine.optimize(task_id, mode="search", control=FakeControl(run_id="run-hung"))
+        engine.optimize(
+            task_id,
+            baseline_program_id=prog_id,
+            mode="search",
+            control=FakeControl(run_id="run-hung"),
+        )
 
     # Task remains cleanly unlocked with run-hung INTERRUPTED; a new run can proceed.
     final_view = engine.load_task(task_id)
@@ -1548,7 +1585,12 @@ def test_mark_interrupted_authorization_and_stale_worker_fencing() -> None:
         final_view.results.get("run-hung")
 
     fresh_engine = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=object())
-    fresh_res = fresh_engine.optimize(task_id, mode="search", expected_revision=final_view.revision)
+    fresh_res = fresh_engine.optimize(
+        task_id,
+        baseline_program_id=prog_id,
+        mode="search",
+        expected_revision=final_view.revision,
+    )
     assert isinstance(fresh_res, SearchResult)
 
 
@@ -1568,8 +1610,14 @@ def test_sqlite_reopen_full_lifecycle(tmp_path: Path) -> None:
             reflection_lm=object(),
             predict_fn=_predict_by_instruction,
         )
-        created = writer.create_task("sqlite-book", task, definition=definition, profile="sql-v1")
-        opt = writer.optimize("sqlite-book", mode="run", expected_revision=created.revision)
+        created, prog_id = writer.create_bound_task(task, definition=definition, profile="sql-v1")
+        task_id = created.task_id
+        opt = writer.optimize(
+            task_id,
+            baseline_program_id=prog_id,
+            mode="run",
+            expected_revision=created.revision,
+        )
         run_id = opt.search.run_id
         cand1_pid = opt.search.candidates[1].program_id
         assert cand1_pid is not None
@@ -1582,14 +1630,14 @@ def test_sqlite_reopen_full_lifecycle(tmp_path: Path) -> None:
             reflection_lm=None,
             predict_fn=_predict_by_instruction,
         )
-        view = reader.load_task("sqlite-book")
+        view = reader.load_task(task_id)
         assert view.models.get("sql-v1").profile_id == "sql-v1"
         assert view.runs.get(run_id).status == "SUCCEEDED"
         assert view.results.get(run_id).records(candidate_id="1").total_count == 3
 
         # Evaluate restored candidate 1 on test split using only task_lm (no reflection_lm).
         re_eval = reader.evaluate_program(
-            "sqlite-book", program_id=cand1_pid, split="test", expected_revision=view.revision
+            task_id, program_id=cand1_pid, split="test", expected_revision=view.revision
         )
         assert re_eval.exact_match_accuracy == 1.0
         assert DEFAULT_EVIDENCE_FAMILY_ID == "default"
@@ -1614,13 +1662,14 @@ def test_evaluate_and_replay_idempotency_conflict_and_unconfirmed_commit() -> No
         reflection_lm=None,
         predict_fn=_predict_by_instruction,
     )
-    engine.create_task("eval-idem", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     # evaluate_program lost confirmation propagates CommitUnconfirmed directly (never writes FAILED).
     with pytest.raises(CommitUnconfirmed) as exc_info:
         engine.evaluate_program(
-            "eval-idem",
-            program_id="prog-seed",
+            task_id,
+            program_id=prog_id,
             split="test",
             control=FakeControl(run_id="eval-lost"),
         )
@@ -1629,10 +1678,10 @@ def test_evaluate_and_replay_idempotency_conflict_and_unconfirmed_commit() -> No
 
     # Storage recovers: resolve_commit confirms it landed; same run_id returns hydrated report with 0 calls.
     faulty.fail_find_commit = False
-    assert engine.resolve_commit("eval-idem", "finish:eval-lost") is not None
+    assert engine.resolve_commit(task_id, "finish:eval-lost") is not None
     hydrated = engine.evaluate_program(
-        "eval-idem",
-        program_id="prog-seed",
+        task_id,
+        program_id=prog_id,
         split="test",
         control=FakeControl(run_id="eval-lost"),
     )
@@ -1642,8 +1691,8 @@ def test_evaluate_and_replay_idempotency_conflict_and_unconfirmed_commit() -> No
     # Conflicting split on same run_id raises CommitConflictError without evaluating.
     with pytest.raises(CommitConflictError):
         engine.evaluate_program(
-            "eval-idem",
-            program_id="prog-seed",
+            task_id,
+            program_id=prog_id,
             split="validation",
             control=FakeControl(run_id="eval-lost"),
         )
@@ -1665,35 +1714,36 @@ def test_apply_reviews_noop_isolation_contrast_groups_and_idempotent_commit_id()
         reflection_lm=object(),
         predict_fn=_disagree_on_tr1,
     )
-    created = engine.create_task("iso-task", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     # No-op apply_reviews (no decisions, no sample_set_ref) reuses snapshot without bumping revision.
     noop = engine.apply_reviews(
-        "iso-task", decisions=[], expected_revision=created.revision
+        task_id, decisions=[], expected_revision=created.revision
     )
     assert noop.revision == created.revision
     assert noop.definition.current_dataset_version == "v1"
 
     # Two distinct families disagree on tr-1 -> tr-1 gets SUSPECTED_LABEL.
     # Contrast group cg-1 references (tr-1, tr-2); isolating tr-1 must drop incomplete cg-1!
-    r1 = engine.evaluate_program("iso-task", program_id="prog-seed", split="train", family_id="f1")
-    r2 = engine.evaluate_program("iso-task", program_id="prog-seed", split="train", family_id="f2")
+    r1 = engine.evaluate_program(task_id, program_id=prog_id, split="train", family_id="f1")
+    r2 = engine.evaluate_program(task_id, program_id=prog_id, split="train", family_id="f2")
     plan = SampleSetPlan(
         split="train",
         policy=DiagnosticPolicy(version="d1", min_sources=2),
         source_refs=(r1.run_id, r2.run_id),
         reference=(r1.run_id, r1.candidate_id),
     )
-    diag = engine.diagnose("iso-task", plan=plan, commit_id="diag-iso")
+    diag = engine.diagnose(task_id, plan=plan, commit_id="diag-iso")
     assert diag.sample_sets.ref is not None
     # Idempotent diagnose retry with same commit_id (without expected_revision!) succeeds cleanly.
-    diag_retry = engine.diagnose("iso-task", plan=plan, ref=diag.sample_sets.ref, commit_id="diag-iso")
+    diag_retry = engine.diagnose(task_id, plan=plan, ref=diag.sample_sets.ref, commit_id="diag-iso")
     assert diag_retry.sample_sets.ref == diag.sample_sets.ref
 
     # Apply reviews with NO decision on tr-1 -> isolates tr-1 from v2 train and drops incomplete cg-1.
-    v_before = engine.load_task("iso-task")
+    v_before = engine.load_task(task_id)
     v_after = engine.apply_reviews(
-        "iso-task",
+        task_id,
         sample_set_ref=diag.sample_sets.ref,
         decisions=[],
         commit_id="apply-iso-1",
@@ -1708,7 +1758,7 @@ def test_apply_reviews_noop_isolation_contrast_groups_and_idempotent_commit_id()
 
     # Idempotent retry of apply_reviews with same commit_id and expected_revision=None!
     v_retry = engine.apply_reviews(
-        "iso-task",
+        task_id,
         sample_set_ref=diag.sample_sets.ref,
         decisions=[],
         commit_id="apply-iso-1",
@@ -1718,7 +1768,7 @@ def test_apply_reviews_noop_isolation_contrast_groups_and_idempotent_commit_id()
     # Conflicting payload on same commit_id -> CommitConflictError!
     with pytest.raises(CommitConflictError):
         engine.apply_reviews(
-            "iso-task",
+            task_id,
             sample_set_ref=diag.sample_sets.ref,
             decisions=[
                 ReviewDecision("tr-1", "completeness", ReviewOutcome.CONFIRM),
@@ -1736,20 +1786,21 @@ def test_compare_results_validation_and_diagnose_mismatch_rejection() -> None:
         reflection_lm=object(),
         predict_fn=_predict_by_instruction,
     )
-    engine.create_task("cmp-task", task, definition=definition, profile="p1")
+    created, prog_id = engine.create_bound_task(task, definition=definition, profile="p1")
+    task_id = created.task_id
 
-    rep_test_1 = engine.evaluate_program("cmp-task", program_id="prog-seed", split="test")
-    rep_test_2 = engine.evaluate_program("cmp-task", program_id="prog-seed", split="test")
-    rep_val = engine.evaluate_program("cmp-task", program_id="prog-seed", split="validation")
+    rep_test_1 = engine.evaluate_program(task_id, program_id=prog_id, split="test")
+    rep_test_2 = engine.evaluate_program(task_id, program_id=prog_id, split="test")
+    rep_val = engine.evaluate_program(task_id, program_id=prog_id, split="validation")
 
     # Mismatched splits rejected by compare_results.
     with pytest.raises(ValueError, match="split"):
         engine.compare_results(
-            "cmp-task",
+            task_id,
             report_refs=[rep_test_1.run_id, rep_val.run_id],
         )
 
-    rep_train = engine.evaluate_program("cmp-task", program_id="prog-seed", split="train")
+    rep_train = engine.evaluate_program(task_id, program_id=prog_id, split="train")
     # Mismatched splits rejected by diagnose (train plan given validation source).
     bad_plan = SampleSetPlan(
         split="train",
@@ -1758,17 +1809,17 @@ def test_compare_results_validation_and_diagnose_mismatch_rejection() -> None:
         reference=(rep_train.run_id, rep_train.candidate_id),
     )
     with pytest.raises(ValueError, match="split"):
-        engine.diagnose("cmp-task", plan=bad_plan)
+        engine.diagnose(task_id, plan=bad_plan)
 
     # Valid compare_results + idempotent retry with commit_id.
     c1 = engine.compare_results(
-        "cmp-task",
+        task_id,
         report_refs=[rep_test_1.run_id, rep_test_2.run_id],
         comparison_ref="cmp-fixed",
         commit_id="cmp-commit-1",
     )
     c2 = engine.compare_results(
-        "cmp-task",
+        task_id,
         report_refs=[rep_test_1.run_id, rep_test_2.run_id],
         comparison_ref="cmp-fixed",
         commit_id="cmp-commit-1",
@@ -1781,7 +1832,7 @@ def test_plain_predict_historical_revision_storage_none_and_lm_preflight() -> No
     no_storage = HarnessEngine(storage=None)
     task, _definition = _make_standard_task(with_rich_policy=False)
     with pytest.raises(ValueError, match="TaskStorage"):
-        no_storage.create_task("x", task)
+        no_storage.create_task(task)
     with pytest.raises(ValueError, match="TaskStorage"):
         no_storage.load_task("x")
     with pytest.raises(ValueError, match="TaskStorage"):
@@ -1792,25 +1843,26 @@ def test_plain_predict_historical_revision_storage_none_and_lm_preflight() -> No
     plain_prog = dspy.Predict("review, synopsis -> label")
     plain_task = dataclasses.replace(task, program=plain_prog)
     writer = HarnessEngine(storage=storage, task_lm=None, reflection_lm=None)
-    v1 = writer.create_task("plain-task", plain_task)
-    assert v1.revision == 1
+    v1, prog_id = writer.create_bound_task(plain_task)
+    task_id = v1.task_id
+    assert v1.revision == 2
     assert v1.definition.spec_definition is None
-    assert v1.specs.get("spec-seed").contract.program_kind == "plain_predict"
+    assert v1.specs.get(v1.definition.seed_spec_id).contract.program_kind == "plain_predict"
 
     # Pre-flight gateway checks reject optimize/evaluate BEFORE reserving a run.
     with pytest.raises(ValueError, match="ModelGateway"):
-        writer.optimize("plain-task", mode="search")
+        writer.optimize(task_id, baseline_program_id=prog_id, mode="search")
     with pytest.raises(ValueError, match="ModelGateway"):
-        writer.evaluate_program("plain-task", program_id="prog-seed", split="test")
-    assert writer.load_task("plain-task").revision == 1
+        writer.evaluate_program(task_id, program_id=prog_id, split="test")
+    assert writer.load_task(task_id).revision == 2
 
     # Run optimization then verify historical revision=1 read still reflects initial state.
     runner = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=object())
-    search_res = runner.optimize("plain-task", mode="search")
+    search_res = runner.optimize(task_id, baseline_program_id=prog_id, mode="search")
     assert isinstance(search_res, SearchResult)
-    latest = runner.load_task("plain-task")
-    assert latest.revision > 1
-    hist = runner.load_task("plain-task", revision=1)
+    latest = runner.load_task(task_id)
+    assert latest.revision > 2
+    hist = runner.load_task(task_id, revision=1)
     assert hist.revision == 1
     assert hist.runs.list().total_count == 0
 
@@ -1819,7 +1871,8 @@ def test_optimize_invalid_sample_plan_prevents_search() -> None:
     storage = MemoryTaskStorage()
     task, definition = _make_standard_task()
     engine = HarnessEngine(storage=storage, task_lm=object(), reflection_lm=object())
-    engine.create_task("bad-plan-task", task, definition=definition)
+    created, prog_id = engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     # Sample plan referencing a non-existent source run fails before search starts and leaves task idle.
     bad_plan = SampleSetPlan(
@@ -1828,11 +1881,13 @@ def test_optimize_invalid_sample_plan_prevents_search() -> None:
         source_refs=("nonexistent-run",),
     )
     with pytest.raises(ObjectNotFoundError):
-        engine.optimize("bad-plan-task", mode="search", sample_plan=bad_plan)
+        engine.optimize(
+            task_id, baseline_program_id=prog_id, mode="search", sample_plan=bad_plan
+        )
     assert engine.execute_calls == 0
-    view = engine.load_task("bad-plan-task")
+    view = engine.load_task(task_id)
     assert view.active_run_id is None
-    assert view.revision == 1
+    assert view.revision == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1853,7 +1908,8 @@ def test_concurrent_same_run_id_barrier_race_bills_once(op: str) -> None:
     faulty = _FaultyStorage(inner, on_commit_root=_sync_on_reserve)
     task, definition = _make_standard_task()
     setup_engine = HarnessEngine(storage=inner)
-    created = setup_engine.create_task(f"race-{op}", task, definition=definition)
+    created, prog_id = setup_engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     engines = [
         HarnessEngine(
@@ -1873,15 +1929,16 @@ def test_concurrent_same_run_id_barrier_race_bills_once(op: str) -> None:
         try:
             if op in ("search", "run"):
                 res = eng.optimize(
-                    f"race-{op}",
+                    task_id,
+                    baseline_program_id=prog_id,
                     mode=op,
                     expected_revision=created.revision,
                     control=ctrl,
                 )
             else:
                 res = eng.evaluate_program(
-                    f"race-{op}",
-                    program_id="prog-seed",
+                    task_id,
+                    program_id=prog_id,
                     split="test",
                     expected_revision=created.revision,
                     control=ctrl,
@@ -1919,7 +1976,8 @@ def test_prepare_success_bars_cancel_during_commit_and_idempotent_committed() ->
     inner = MemoryTaskStorage()
     task, definition = _make_standard_task()
     setup_engine = HarnessEngine(storage=inner)
-    setup_engine.create_task("prep-task", task, definition=definition)
+    created, prog_id = setup_engine.create_bound_task(task, definition=definition)
+    task_id = created.task_id
 
     # (a) Cancel arrives INSIDE final finish commit_root (AFTER prepare_success() already ran).
     ctrl_at_commit = FakeControl(run_id="run-cancel-at-commit")
@@ -1935,15 +1993,19 @@ def test_prepare_success_bars_cancel_during_commit_and_idempotent_committed() ->
         reflection_lm=object(),
         predict_fn=_predict_by_instruction,
     )
-    res = engine.optimize("prep-task", mode="search", control=ctrl_at_commit)
+    res = engine.optimize(
+        task_id, baseline_program_id=prog_id, mode="search", control=ctrl_at_commit
+    )
     assert isinstance(res, SearchResult)
     assert engine.contexts[-1].prepare_success_calls == [False]
     assert engine.contexts[-1].finished is True
-    assert engine.load_task("prep-task").runs.get("run-cancel-at-commit").status == "SUCCEEDED"
+    assert engine.load_task(task_id).runs.get("run-cancel-at-commit").status == "SUCCEEDED"
 
     # (b) Idempotent retry on already-committed SUCCEEDED run calls prepare_success(committed=True).
     idem_ctrl = FakeControl(run_id="run-cancel-at-commit")
-    res_idem = engine.optimize("prep-task", mode="search", control=idem_ctrl)
+    res_idem = engine.optimize(
+        task_id, baseline_program_id=prog_id, mode="search", control=idem_ctrl
+    )
     assert res_idem.run_id == "run-cancel-at-commit"
     assert engine.contexts[-1].prepare_success_calls == [True]
     assert engine.contexts[-1].finished is True
@@ -1965,15 +2027,15 @@ def test_prepare_success_bars_cancel_during_commit_and_idempotent_committed() ->
     )
     with pytest.raises(ExecutionCancelled):
         engine_pre.evaluate_program(
-            "prep-task",
-            program_id="prog-seed",
+            task_id,
+            program_id=prog_id,
             split="test",
             control=ctrl_pre_prep,
         )
     assert engine_pre.contexts[-1].prepare_success_calls == [False]
     assert engine_pre.contexts[-1].finished is False
     assert "finish:run-cancel-pre-prep" not in faulty_pre.commit_attempts
-    view_pre = engine_pre.load_task("prep-task")
+    view_pre = engine_pre.load_task(task_id)
     assert view_pre.active_run_id is None
     assert view_pre.runs.get("run-cancel-pre-prep").status == "CANCELLED"
     with pytest.raises(ObjectNotFoundError):
@@ -2074,42 +2136,46 @@ def test_two_stage_plan_execute_sync_and_invalid_plan_rejection() -> None:
         evaluation=EvaluationPolicy(),
         optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
     )
-    task_a = engine.tasks.create("plan-task", classification, model_profile="v02-task")
-    task_b = engine.tasks.get("plan-task")
+    task_a = engine.tasks.create(classification)
+    task_id = task_a.task_id
+    seed_spec_id = task_a.definition.seed_spec_id
+    seed_prog = task_a.programs.create(seed_spec_id, "v02-task")
+    task_a = task_a.refresh()
+    task_b = engine.tasks.get(task_id)
 
     # No async .submit() API exists on any v0.2 Plan.
-    eval_plan = task_a.evaluate("prog-seed", split="validation")
+    eval_plan = task_a.evaluate(seed_prog.program_id, split="validation")
     assert eval_plan.ok is True
-    assert eval_plan.revision == 1
+    assert eval_plan.revision == 2
     assert eval_plan.estimated_task_calls == 2
     assert not hasattr(eval_plan, "submit")
     assert calls == []
-    assert engine.tasks.get("plan-task").revision == 1
+    assert engine.tasks.get(task_id).revision == 2
 
     # Invalid plan (missing endpoint binding) rejects before touching storage or models.
-    task_a.programs.create("spec-seed", "v02-missing", program_id="prog-missing-ep")
-    task_rev2 = task_a.refresh()
-    bad_plan = task_rev2.evaluate("prog-missing-ep", split="validation")
+    bad_prog = task_a.programs.create(seed_spec_id, "v02-missing")
+    task_rev3 = task_a.refresh()
+    bad_plan = task_rev3.evaluate(bad_prog.program_id, split="validation")
     assert bad_plan.ok is False
     assert any("unknown-ep" in err for err in bad_plan.errors)
     with pytest.raises(ValueError, match="unknown-ep"):
         bad_plan.execute()
     assert calls == []
-    assert engine.tasks.get("plan-task").revision == 2
+    assert engine.tasks.get(task_id).revision == 3
 
-    # Stale plan built from revision 1 fails fast with RevisionConflictError before any LM call (INV-004).
-    stale_plan = task_b.evaluate("prog-seed", split="validation")
-    assert stale_plan.ok is True and stale_plan.revision == 1
+    # Stale plan built from revision 2 fails fast with RevisionConflictError before any LM call (INV-004).
+    stale_plan = task_b.evaluate(seed_prog.program_id, split="validation")
+    assert stale_plan.ok is True and stale_plan.revision == 2
     with pytest.raises(RevisionConflictError):
         stale_plan.execute()
     assert calls == []
 
-    # Fresh plan from revision 2 executes synchronously and commits revision advanced.
-    fresh_plan = task_rev2.evaluate("prog-seed", split="validation")
+    # Fresh plan from revision 3 executes synchronously and commits revision advanced.
+    fresh_plan = task_rev3.evaluate(seed_prog.program_id, split="validation")
     report = fresh_plan.execute()
     assert report.mean_score == 1.0
     assert calls == ["task", "task"]
-    assert engine.tasks.get("plan-task").revision > 2
+    assert engine.tasks.get(task_id).revision > 3
 
 
 def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
@@ -2153,10 +2219,12 @@ def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
             seed=0,
         ),
     )
-    task = engine.tasks.create("cont-task", classification, model_profile="cont-task")
+    task = engine.tasks.create(classification)
+    seed_prog = task.programs.create(task.definition.seed_spec_id, "cont-task")
+    task = task.refresh()
 
     # Initial optimization exports candidate 1 inheriting parent demos and mutating instructions.
-    first_plan = task.optimize(mode="search", reflection_profile="cont-refl")
+    first_plan = task.optimize(seed_prog.program_id, mode="search", reflection_profile="cont-refl")
     first_res = first_plan.execute()
     assert first_res.statistics.metric_calls == calls.count("task") == 5
     cand1 = first_res.candidates[1]
@@ -2173,7 +2241,7 @@ def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
     # Continuation auto-reuses search:<first_run_id>:1 with 0 seed validation LM calls (INV-010, INV-012).
     calls.clear()
     cont_plan = task.optimize(
-        program_id=cand1.program_id,
+        cand1.program_id,
         mode="search",
         optimizer=GEPAConfig(
             max_metric_calls=3,
@@ -2196,4 +2264,42 @@ def test_baseline_continuation_inherits_spec_and_reuses_validation() -> None:
     assert cont_res.runtime_statistics.task_requests == 3
     assert calls.count("task") == 3
     assert task.refresh().runs.get(first_res.run_id) == prior_run_before
+
+
+def test_model_free_task_creation_and_engine_generated_program_ids() -> None:
+    storage = MemoryTaskStorage()
+    engine = SprintEngine(storage=storage)
+    classification, definition = _make_standard_task(with_rich_policy=False)
+
+    task = engine.tasks.create(classification, definition=definition)
+    other = engine.tasks.create(classification, definition=definition)
+    assert task.task_id.startswith("task-")
+    assert task.definition.seed_spec_id.startswith("spec-")
+    assert other.task_id != task.task_id
+    assert other.definition.seed_spec_id != task.definition.seed_spec_id
+
+    assert task.models.list().total_count == 0
+    assert task.programs.list().total_count == 0
+    assert task.datasets.validate().ok is True
+    seed_spec = task.specs.get(task.definition.seed_spec_id)
+    assert seed_spec.spec_id == task.definition.seed_spec_id
+
+    profile_a = engine.models.register(
+        ModelProfile(profile_id="prof-a", endpoint_id="task-ep", model="model-a")
+    )
+    profile_b = ModelProfile(profile_id="prof-b", endpoint_id="task-ep", model="model-b")
+
+    prog_a = task.programs.create(seed_spec.spec_id, profile_a.profile_id)
+    task = task.refresh()
+    prog_b = task.programs.create(seed_spec.spec_id, profile_b)
+    task = task.refresh()
+
+    assert prog_a.program_id.startswith("prog-")
+    assert prog_b.program_id.startswith("prog-")
+    assert prog_a.program_id != prog_b.program_id
+    assert prog_a.spec_id == seed_spec.spec_id
+    assert prog_b.spec_id == seed_spec.spec_id
+    assert prog_a.model_profile_digest == profile_a.model_fingerprint
+    assert prog_b.model_profile_digest == profile_b.model_fingerprint
+    assert task.programs.list().total_count == 2
 
