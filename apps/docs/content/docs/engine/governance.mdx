@@ -9,24 +9,24 @@ Sprint 采用**分层单一权威源（Layered SSOT）**与**人类 / Agent 双�
 
 | 层级 | 权威路径 | 职责 |
 | --- | --- | --- |
-| **1. 架构与不变量注册表** | `architecture/registry/{modules,invariants,capabilities}.yaml` | 声明 7 个领域边界、`INV-001`..`INV-015` 硬不变量与 `CAP-001`..`CAP-012` 能力台账（受 Draft 2020-12 JSON Schema 校验） |
+| **1. 架构与不变量注册表** | `architecture/registry/{modules,invariants,capabilities}.yaml` | 声明 7 个领域边界、`INV-001`..`INV-015` 硬不变量与 `CAP-001`..`CAP-013` 能力台账（受 Draft 2020-12 JSON Schema 校验） |
 | **2. 交互式架构模型** | `architecture/model/*.c4` | LikeC4 Architecture-as-Code，描述 L1/L2/L3 结构与 3 个动态流程（由 `likec4_guard.py` 强制与代码/注册表对齐） |
 | **3. 确定性生成视图** | `architecture/generated/{agent-index,api-snapshot,wire-types-v1}.json` | 由 `tools/harness/cli.py generate` 生成，**严禁手工编辑** |
 | **4. 行为变更规格** | `openspec/specs/` 与 `openspec/changes/` | OpenSpec 2.x 基线规格与每次变更的增量提案、设计与验收任务 |
 | **5. 路线图与技术债** | GitHub Issues（`#11`–`#18`） | 使用原生 Issue Type（`Feature` / `Bug` / `Task`）与标签（`tech-debt`、`rfc`、`docs`、`area:*`）统一追踪 |
 | **6. 代码与测试** | `packages/engine/src/` 与 `packages/engine/tests/` | 唯一可执行实现与不变量验证证据 |
 
-详见 ADR：`architecture/adr/0001-layered-ssot-and-agent-harness.md`。
+详见 ADR：`0001-layered-ssot-and-agent-harness.md`、`0002-v0-2-domain-model-gateway-and-task-handle.md`、`0003-v02-execution-integrity.md`、`0004-remove-persisted-replay.md`、`0005-decouple-task-creation-and-engine-ids.md` 与 `0006-invert-model-gateway-and-inference-spec.md`（均位于 `architecture/adr/`）。
 
 ## 人类视图与 Agent 视图（双视图）
 
 | 面向受众 | 交付载体 | 获取内容 |
 | --- | --- | --- |
-| **人类开发者** | Fumadocs 活文档（`/docs/engine/`） | 构建期自动投影 SSOT JSON 的模块、能力、不变量、API 与 v1 线协议视图 |
+| **人类开发者** | Fumadocs 活文档（`/docs/engine/`） | 构建期自动投影 SSOT JSON 的模块、能力、不变量、API 与 Schema v2 线协议视图 |
 | **人类开发者** | 交互式 LikeC4 浏览器（`/docs/architecture/` 与 `/architecture/`） | 可缩放、钻取与切换流程图/时序图的实时架构视图 |
 | **人类开发者** | 方法论手册 & 冻结历史档案 | 四本分类系统工程手册及只读历史档案（`/docs/archive/engine-v0-design/architecture/`） |
 | **AI Coding Agent** | `AGENTS.md` 及子包 `AGENTS.md` | 统一跨工具规则（禁止创建重复的 `CLAUDE.md` 或 `.cursor/` / `.claude/` 目录） |
-| **AI Coding Agent** | `architecture/generated/agent-index.json` | 改代码前必读的影响路由索引（32 个文件 → 模块、层级、`likec4_id`、适用 `INV-*`、验证测试、导出符号） |
+| **AI Coding Agent** | `architecture/generated/agent-index.json` | 改代码前必读的影响路由索引（40 个文件 → 模块、层级、`likec4_id`、适用 `INV-*`、验证测试、导出符号） |
 | **AI Coding Agent** | `@likec4/mcp`（`architecture/mcp-likec4.example.json`） | 本地 stdio MCP 服务，直接检索组件关系、依赖方向与视图定义 |
 | **外部 LLM / RAG** | `/llms.txt` 与 `/llms-full.txt` | 静态构建时仅由**活文档与 SSOT 摘要**生成，排除 45 篇冻结历史设计稿，防止过期事实污染上下文 |
 

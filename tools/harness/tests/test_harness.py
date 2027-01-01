@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ _TOOLS_DIR = str(Path(__file__).resolve().parents[2])
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+from harness import checks
 from harness.cli import main as cli_main
 from harness.cli import run_check, run_generate, run_validate
 from harness.paths import HarnessPaths, serialize_json
@@ -51,10 +53,10 @@ def _make_synthetic_repo(tmp_path: Path) -> HarnessPaths:
     (paths.engine_pkg_dir / "_persistence.py").write_text(
         "from dataclasses import dataclass\n"
         "from enum import StrEnum\n\n"
-        "SCHEMA_VERSION = 1\n"
-        'OBJECT_REF_PREFIX = "obj:v1:"\n'
-        'TYPE_TAG = "__ce_type__"\n'
-        '_WIRE_PACKAGE = "classification_engine"\n'
+        "SCHEMA_VERSION = 2\n"
+        'OBJECT_REF_PREFIX = "obj:v2:"\n'
+        'TYPE_TAG = "__sprint_type__"\n'
+        '_WIRE_PACKAGE = "sprint.engine"\n'
         '_PACKAGE = "sprint.engine"\n'
         'REQUIRED_ROOT_KEYS = ("definition", "runs")\n'
         'ROOT_MAP_KEYS = ("runs",)\n'
@@ -208,7 +210,7 @@ def _make_synthetic_repo(tmp_path: Path) -> HarnessPaths:
                     "id": "INV-001",
                     "title": "Wire stability",
                     "severity": "critical",
-                    "statement": "v1 wire IDs must remain immutable.",
+                    "statement": "Schema v2 wire IDs must remain immutable.",
                     "affected_modules": ["core"],
                     "enforcement_type": "both",
                     "verification_tests": [
@@ -337,8 +339,8 @@ def test_wire_id_guard_blocks_removals_renames_and_allows_additions(tmp_path: Pa
     paths = _make_synthetic_repo(tmp_path)
     baseline = extract_wire_snapshot(paths)
     assert set(baseline["wire_types"]) == {
-        "classification_engine._persistence.Record",
-        "classification_engine._persistence.Status",
+        "sprint.engine._persistence.Record",
+        "sprint.engine._persistence.Status",
     }
 
     # Additive new dataclass is permitted by diff_wire_baseline
@@ -352,13 +354,13 @@ def test_wire_id_guard_blocks_removals_renames_and_allows_additions(tmp_path: Pa
     additive = extract_wire_snapshot(paths)
     assert diff_wire_baseline(baseline, additive) == []
 
-    # Rename field & remove enum value -> blocked
+    # Rename field & remove enum value & change wire_package -> blocked
     (paths.engine_pkg_dir / "_persistence.py").write_text(
         (paths.engine_pkg_dir / "_persistence.py")
         .read_text(encoding="utf-8")
         .replace("record_id: str", "id: str")
         .replace('    FAIL = "fail"\n', "")
-        .replace('_WIRE_PACKAGE = "classification_engine"', '_WIRE_PACKAGE = "sprint_engine"'),
+        .replace('_WIRE_PACKAGE = "sprint.engine"', '_WIRE_PACKAGE = "legacy_engine"'),
         encoding="utf-8",
     )
     broken = extract_wire_snapshot(paths)
@@ -370,7 +372,7 @@ def test_wire_id_guard_blocks_removals_renames_and_allows_additions(tmp_path: Pa
     (paths.engine_pkg_dir / "_persistence.py").write_text(
         (paths.engine_pkg_dir / "_persistence.py")
         .read_text(encoding="utf-8")
-        .replace('_WIRE_PACKAGE = "sprint_engine"', '_WIRE_PACKAGE = "classification_engine"'),
+        .replace('_WIRE_PACKAGE = "legacy_engine"', '_WIRE_PACKAGE = "sprint.engine"'),
         encoding="utf-8",
     )
     broken_members = extract_wire_snapshot(paths)
@@ -433,3 +435,167 @@ def test_real_repo_generated_files_are_deterministic_and_clean() -> None:
         assert not re.search(r"\\u[0-9a-fA-F]{4}", text), f"Found unicode escape in {target.name}"
         parsed = json.loads(text)
         assert serialize_json(parsed) == text
+
+
+# Griffe 2.5.0 oneline diagnostics for ADR-0003..0006, with deliberately shifted lines.
+_MIGRATION = "".join(
+    f"packages/engine/src/sprint/engine/{line}\n"
+    for line in (
+        "__init__.py:0: OptimizationEngine: Public object was removed",
+        "__init__.py:0: TaskView: Public object was removed",
+        "gateway.py:0: BoundGatewayEngine: Public object was removed",
+        "gateway.py:0: GatewayEngine: Public object was removed",
+        "tasks.py:0: TaskView: Public object was removed",
+        "assets.py:0: ProgramDefinition: Public object was removed",
+        "assets.py:0: ProgramContract: Public object was removed",
+        "assets.py:0: ProgramAsset: Public object was removed",
+        "assets.py:0: export_program: Public object was removed",
+        "assets.py:0: export_candidate: Public object was removed",
+        "assets.py:0: restore_program: Public object was removed",
+        "assets.py:0: asset_to_dict: Public object was removed",
+        "assets.py:0: serialize_asset: Public object was removed",
+        "assets.py:0: asset_from_dict: Public object was removed",
+        "assets.py:0: deserialize_asset: Public object was removed",
+        "assets.py:0: verify_program: Public object was removed",
+        "workflows/evaluation.py:87: evaluate_program(profile): Parameter was removed",
+        "workflows/evaluation.py:0: replay_predictions: Public object was removed",
+        "workflows/optimization.py:101: optimize(baseline_program_id): Parameter was removed",
+        "workflows/optimization.py:101: optimize(profile): Parameter was removed",
+        "workflows/optimization.py:101: optimize(program_id): Parameter was added as required",
+    )
+)
+
+
+def _check_griffe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    old: str | None = "0.1.0",
+    new: str = "0.2.0",
+    new_name: str = "sprint-engine",
+    stderr: str = _MIGRATION,
+    stdout: str = "",
+    status: int = 1,
+) -> tuple[bool, str]:
+    project = '[project]\nname = "{}"\nversion = "{}"\n'
+    path = HarnessPaths(repo_root=tmp_path).pyproject_path
+    path.parent.mkdir(parents=True)
+    path.write_text(project.format(new_name, new), encoding="utf-8")
+    sha = "a" * 40
+    compared = []
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert Path(kwargs["cwd"]) == tmp_path
+        if args[:2] == ["git", "rev-parse"]:
+            assert args[-1] == "requested-ref^{commit}"
+            return subprocess.CompletedProcess(args, 0, sha + "\n", "")
+        if args[:2] == ["git", "show"]:
+            assert args[-1] == f"{sha}:packages/engine/pyproject.toml"
+            if old is None:
+                return subprocess.CompletedProcess(args, 128, "", "missing pyproject")
+            return subprocess.CompletedProcess(args, 0, project.format("sprint-engine", old), "")
+        assert args[:2] == ["griffe", "check"]
+        compared.append(args[args.index("-a") + 1])
+        return subprocess.CompletedProcess(args, status, stdout, stderr)
+
+    monkeypatch.setattr(checks, "_resolve_tool", lambda name: name)
+    monkeypatch.setattr(subprocess, "run", run)
+    result = checks.run_griffe_check(tmp_path, "requested-ref")
+    assert compared == [sha]
+    return result
+
+
+def test_griffe_accepts_exact_migration_in_any_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    findings = "\n".join(reversed(_MIGRATION.splitlines()))
+    ok, output = _check_griffe(tmp_path, monkeypatch, stderr=findings)
+    assert ok, output
+
+
+@pytest.mark.parametrize(
+    "findings",
+    [
+        pytest.param(
+            _MIGRATION + _MIGRATION.splitlines()[0].replace("OptimizationEngine", "Foo"),
+            id="extra",
+        ),
+        pytest.param(_MIGRATION + _MIGRATION.splitlines()[0] + "\n", id="duplicate"),
+        pytest.param(_MIGRATION.partition("\n")[2], id="missing"),
+        pytest.param(_MIGRATION.replace("ProgramAsset", "AnotherAsset"), id="symbol"),
+        pytest.param(_MIGRATION.replace("tasks.py", "__init__.py"), id="file"),
+        pytest.param(
+            _MIGRATION.replace("workflows/evaluation.py", "other/evaluation.py"), id="path"
+        ),
+        pytest.param(_MIGRATION.replace("optimize(profile)", "optimize(model)"), id="parameter"),
+        pytest.param(_MIGRATION.replace("replay_predictions", "evaluate_program"), id="callable"),
+        pytest.param(
+            _MIGRATION.replace("Parameter was removed", "Public object was removed"), id="kind"
+        ),
+        pytest.param(
+            _MIGRATION.replace("Parameter was added as required", "Parameter was removed"),
+            id="added-required-kind",
+        ),
+        pytest.param(_MIGRATION + "ERROR: unable to load module\n", id="error"),
+    ],
+)
+def test_griffe_rejects_inventory_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, findings: str
+) -> None:
+    ok, output = _check_griffe(tmp_path, monkeypatch, stderr=findings)
+    assert not ok
+    assert findings.strip() in output
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"old": "0.2.0"}, id="same-version"),
+        pytest.param({"old": "0.1.1"}, id="other-base"),
+        pytest.param({"new": "0.2.1"}, id="other-target"),
+        pytest.param({"new": 'invalid"toml'}, id="bad-toml"),
+        pytest.param({"old": None}, id="missing-project"),
+        pytest.param({"new_name": "other-project"}, id="renamed"),
+        pytest.param({"old": "", "stderr": "", "status": 0}, id="empty-version"),
+        pytest.param({"status": 2}, id="tool-error"),
+        pytest.param({"status": -9}, id="killed"),
+        pytest.param({"status": 0}, id="false-success"),
+        pytest.param({"stdout": "unexpected diagnostic"}, id="unexpected-stdout"),
+        pytest.param({"stderr": "", "status": 0}, id="empty-migration"),
+        pytest.param({"old": "0.2.0", "stderr": "unexpected", "status": 0}, id="unknown-output"),
+    ],
+)
+def test_griffe_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
+) -> None:
+    ok, output = _check_griffe(tmp_path, monkeypatch, **kwargs)
+    assert not ok
+    assert output
+
+
+def test_griffe_preserves_clean_same_version_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _check_griffe(tmp_path, monkeypatch, old="0.2.0", stderr="", status=0) == (True, "")
+
+
+def test_griffe_missing_tool_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(name: str) -> str:
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr(checks, "_resolve_tool", missing)
+    ok, output = checks.run_griffe_check(tmp_path, "requested-ref")
+    assert not ok
+    assert "griffe" in output
+
+
+def test_griffe_missing_ref_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert args[:2] == ["git", "rev-parse"]
+        return subprocess.CompletedProcess(args, 128, "", "bad revision")
+
+    monkeypatch.setattr(checks, "_resolve_tool", lambda name: name)
+    monkeypatch.setattr(subprocess, "run", run)
+    ok, output = checks.run_griffe_check(tmp_path, "requested-ref")
+    assert not ok
+    assert "bad revision" in output

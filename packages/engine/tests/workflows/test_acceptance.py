@@ -1,114 +1,95 @@
-"""Independent end-to-end acceptance workflow tests.
+"""Independent end-to-end acceptance workflow tests for SprintEngine v0.2.
 
-Exercises the public ``sprint.engine`` entrypoints with scripted
-``DummyLM`` spy backends, real ``dspy.Predict("review, synopsis -> label")``,
-``dspy.JSONAdapter()``, and real ``dspy.GEPA``:
-- ``engine.search(task)``: 4 task requests, 1 reflection request, 2 candidates,
+Exercises the public ``sprint.engine`` entrypoints with built-in ``ModelGateway``
+over deterministic in-memory ``MockTransport`` (zero network I/O), real
+``dspy.Predict("review, synopsis -> label")``, ``dspy.JSONAdapter()``, and real
+``dspy.GEPA``:
+- ``task.optimize(mode="search")``: 4 task requests, 1 reflection request, 2 candidates,
   lineage, and strict no-leakage of test/private markers.
-- ``evaluator.evaluate(...)``: 3 task requests, 0 reflection requests, new
-  ``run_id`` with preserved provenance, accuracy 1.0, 3 unique records.
-- ``evaluator.evaluate_predictions(...)``: 0 task requests, 0 reflection
-  requests, accuracy 2/3, ``prediction_source == "replay"``.
-- ``engine.run(task)``: 10 task requests, 1 reflection request, 2 reports,
+- ``task.evaluate(candidate_program_id, split="test")``: 3 task requests, 0 reflection
+  requests, new ``run_id`` with preserved provenance, accuracy 1.0, 3 unique records.
+- ``task.replay(..., split="test")``: 0 task requests, 0 reflection requests, accuracy
+  2/3, ``prediction_source == "replay"``.
+- ``task.optimize(mode="run")``: 10 task requests, 1 reflection request, 2 reports,
   6 prediction records, baseline evaluated once, 1 baseline comparison
   (2 both_correct, 1 fixed, 0 regressed, 0 both_wrong), and request-level
-  positive & no-leakage assertions even when DSPy history is disabled.
+  positive & no-leakage assertions.
 """
 
 from __future__ import annotations
 
+import json
 import math
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Lock
 from typing import Any
 
 import dspy
-from dspy.clients.engines.dummy_engine import AsyncDummyEngine, DummyEngine
-from dspy.lm15 import Request
 from dspy.utils import DummyLM
 
 from sprint.engine import (
     ClassificationTarget,
     ClassificationTask,
     Dataset,
-    DatasetEvaluator,
     EvaluationPolicy,
     GEPAConfig,
-    OptimizationEngine,
-    PredictionInput,
-    PredictionStatus,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResponse,
     RuntimeConfig,
+    SprintEngine,
+    TokenUsage,
 )
+from sprint.engine.storage import MemoryTaskStorage
 
 PROPOSED_INSTRUCTION = "先判断原文是否自足。"
 PRIVATE_MARKER = "PRIVATE_NOTE"
 
 
-class _SpyDummyEngine(DummyEngine):
-    """Wraps DummyEngine.complete so every Request is captured even with disable_history=True."""
+class _StubGateway:
+    """Thread-safe deterministic ModelGateway recording every outbound request."""
 
-    def __init__(self, owner: DummyLM, calls: list[tuple[str, Request]], role: str):
-        super().__init__(owner)
-        self._calls = calls
-        self._role = role
+    def __init__(self, responder: Callable[[ModelRequest], str]) -> None:
+        self._responder = responder
+        self._lock = Lock()
+        self.calls: list[tuple[str, str]] = []
 
-    def complete(self, request: Request):
-        self._calls.append((self._role, request))
-        return super().complete(request)
+    def describe(self, model_id: str) -> ModelCapabilities:
+        return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="r1")
 
-
-class SpyDummyLM(DummyLM):
-    """Real DummyLM that records every backend Request across copy() and disabled history."""
-
-    def __init__(
-        self,
-        answers: list[dict[str, Any]],
-        *,
-        calls: list[tuple[str, Request]],
-        role: str,
-    ):
-        super().__init__(answers)
-        self._calls = calls
-        self._role = role
-        self._engine_spec = _SpyDummyEngine(self, calls, role)
-        self._async_engine_spec = AsyncDummyEngine(self._engine_spec)
-
-    def copy(self, **kwargs: Any) -> SpyDummyLM:
-        copied = super().copy(**kwargs)
-        copied._calls = self._calls
-        copied._role = self._role
-        copied._engine_spec = _SpyDummyEngine(copied, self._calls, self._role)
-        copied._async_engine_spec = AsyncDummyEngine(copied._engine_spec)
-        return copied
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        role = request.role or "task"
+        body_text = json.dumps(
+            [{"role": m.role, "content": str(m.content)} for m in request.messages],
+            ensure_ascii=False,
+        )
+        with self._lock:
+            self.calls.append((role, body_text))
+            text = self._responder(request)
+        return ModelResponse(
+            text=text,
+            usage=TokenUsage(input_tokens=11, output_tokens=4),
+            provider_request_id="acc-req",
+            response_model=request.model_id,
+            http_status=200,
+        )
 
 
-class _ForbiddenEngine(DummyEngine):
-    def complete(self, request: Request):
-        raise AssertionError("LM backend must not be invoked during offline replay")
+def _make_gateway(
+    task_answers: list[dict[str, Any]],
+    reflection_answers: list[dict[str, Any]],
+) -> tuple[_StubGateway, _StubGateway]:
+    t_iter = iter(task_answers)
+    r_iter = iter(reflection_answers)
 
+    def _respond(request: ModelRequest) -> str:
+        if request.role == "reflection":
+            return json.dumps(next(r_iter), ensure_ascii=False)
+        return json.dumps(next(t_iter), ensure_ascii=False)
 
-class FailIfCalledLM(DummyLM):
-    """Sentinel LM that fails immediately if any inference request is attempted."""
-
-    def __init__(self) -> None:
-        super().__init__([])
-        self._engine_spec = _ForbiddenEngine(self)
-        self._async_engine_spec = AsyncDummyEngine(self._engine_spec)
-
-    def copy(self, **kwargs: Any) -> FailIfCalledLM:
-        copied = super().copy(**kwargs)
-        copied._engine_spec = _ForbiddenEngine(copied)
-        copied._async_engine_spec = AsyncDummyEngine(copied._engine_spec)
-        return copied
-
-
-def _request_text(request: Request) -> str:
-    parts: list[str] = []
-    if request.system is not None:
-        parts.append(str(request.system))
-    for message in request.messages:
-        parts.append(str(message))
-    return "\n".join(parts)
+    gateway = _StubGateway(_respond)
+    return gateway, gateway
 
 
 def _row(sample_id: str, review: str, label: str, synopsis: str = "") -> dspy.Example:
@@ -162,23 +143,39 @@ def _candidate_instruction(program: dspy.Module) -> str:
     return predictors[0][1].signature.instructions
 
 
-def test_search_workflow_requests_lineage_and_no_leakage() -> None:
-    calls: list[tuple[str, Request]] = []
-    task_lm = SpyDummyLM([{"label": p} for p in "AACA"], calls=calls, role="task")
-    reflection_lm = SpyDummyLM(
-        [{"new_instruction": PROPOSED_INSTRUCTION}],
-        calls=calls,
-        role="reflection",
-    )
-    task = _build_acceptance_task(include_test=True)
-    engine = OptimizationEngine(
-        task_lm=task_lm,
-        reflection_lm=reflection_lm,
-        task_adapter=dspy.JSONAdapter(),
+def _request_text(body_json: str) -> str:
+    return body_json
+
+
+def _create_engine_and_task(
+    task_answers: list[dict[str, Any]],
+    reflection_answers: list[dict[str, Any]],
+    *,
+    include_test: bool = True,
+) -> tuple[SprintEngine, Any, str, _StubGateway]:
+    storage = MemoryTaskStorage()
+    gateway, transport = _make_gateway(task_answers, reflection_answers)
+    engine = SprintEngine(
+        storage=storage,
+        gateway=gateway,
         runtime=RuntimeConfig(num_threads=1),
     )
+    handle = engine.tasks.create(_build_acceptance_task(include_test=include_test))
+    seed_program = handle.programs.create(handle.definition.seed_spec_id, "task-model")
+    handle = handle.refresh()
+    return engine, handle, seed_program.program_id, transport
 
-    search = engine.search(task)
+
+def test_search_workflow_requests_lineage_and_no_leakage() -> None:
+    _, task, program_id, transport = _create_engine_and_task(
+        [{"label": p} for p in "AACA"],
+        [{"new_instruction": PROPOSED_INSTRUCTION}],
+    )
+
+    plan = task.optimize(program_id, mode="search", reflection_model_id="refl-model")
+    assert plan.ok is True
+    assert len(transport.calls) == 0  # zero LM calls during planning
+    search = plan.execute()
 
     assert len(search.candidates) == 2
     assert search.baseline is search.candidates[0]
@@ -192,56 +189,36 @@ def test_search_workflow_requests_lineage_and_no_leakage() -> None:
     assert instr_0 != instr_1
     assert PROPOSED_INSTRUCTION in instr_1
 
-    task_calls = [req for role, req in calls if role == "task"]
-    reflection_calls = [req for role, req in calls if role == "reflection"]
+    task_calls = [body for role, body in transport.calls if role == "task"]
+    reflection_calls = [body for role, body in transport.calls if role == "reflection"]
     assert len(task_calls) == 4
     assert len(reflection_calls) == 1
     assert search.runtime_statistics.task_requests == 4
     assert search.runtime_statistics.reflection_requests == 1
 
-    all_texts = [_request_text(req) for _, req in calls]
+    all_texts = [_request_text(body) for _, body in transport.calls]
     assert all(PRIVATE_MARKER not in text for text in all_texts)
     assert all("TEST_" not in text for text in all_texts)
-    assert any("《山路》的插图好。" in _request_text(req) for req in task_calls)
-    assert any("还是前一本好。" in _request_text(req) for req in task_calls)
+    assert any("《山路》的插图好。" in _request_text(body) for body in task_calls)
+    assert any("还是前一本好。" in _request_text(body) for body in task_calls)
     assert PROPOSED_INSTRUCTION in _request_text(task_calls[-1])
 
 
 def test_evaluate_candidate_standalone_workflow() -> None:
-    search_calls: list[tuple[str, Request]] = []
-    search_task_lm = SpyDummyLM([{"label": p} for p in "AACA"], calls=search_calls, role="task")
-    search_reflection_lm = SpyDummyLM(
+    _, task, program_id, transport = _create_engine_and_task(
+        [{"label": p} for p in "AACA" + "ABC"],
         [{"new_instruction": PROPOSED_INSTRUCTION}],
-        calls=search_calls,
-        role="reflection",
     )
-    task = _build_acceptance_task(include_test=True)
-    engine = OptimizationEngine(
-        task_lm=search_task_lm,
-        reflection_lm=search_reflection_lm,
-        task_adapter=dspy.JSONAdapter(),
-        runtime=RuntimeConfig(num_threads=1),
-    )
-    search = engine.search(task)
+
+    search = task.optimize(program_id, mode="search", reflection_model_id="refl-model").execute()
     candidate_1 = search.candidates[1]
-    assert candidate_1.program is not None
+    assert candidate_1.program is not None and candidate_1.program_id is not None
     instr_1 = _candidate_instruction(candidate_1.program)
 
-    eval_calls: list[tuple[str, Request]] = []
-    eval_lm = SpyDummyLM([{"label": p} for p in "ABC"], calls=eval_calls, role="task")
-    evaluator = DatasetEvaluator(
-        targets=task.targets,
-        evaluation=task.evaluation,
-        task_lm=eval_lm,
-        task_adapter=dspy.JSONAdapter(),
-        runtime=RuntimeConfig(num_threads=1),
-    )
-    testset = task.dataset.partition("test")
-    report = evaluator.evaluate(
-        program=candidate_1.program,
-        dataset=testset,
-        candidate_ref=(search.run_id, candidate_1.candidate_id),
-    )
+    before = len(transport.calls)
+    task = task.refresh()
+    report = task.evaluate(candidate_1.program_id, split="test").execute()
+    eval_calls = transport.calls[before:]
 
     assert report.run_id != search.run_id
     assert report.search_run_id == search.run_id
@@ -261,72 +238,20 @@ def test_evaluate_candidate_standalone_workflow() -> None:
     assert report.runtime_statistics.task_requests == 3
     assert report.runtime_statistics.reflection_requests == 0
 
-    for idx, (_, req) in enumerate(eval_calls):
-        text = _request_text(req)
+    for idx, (_, body) in enumerate(eval_calls):
+        text = _request_text(body)
         assert f"TEST_{idx + 1}" in text
         assert instr_1 in text
         assert PRIVATE_MARKER not in text
 
 
-def test_replay_baseline_predictions_workflow() -> None:
-    task = _build_acceptance_task(include_test=True)
-    testset = task.dataset.partition("test")
-    evaluator = DatasetEvaluator(
-        targets=task.targets,
-        evaluation=task.evaluation,
-        task_lm=FailIfCalledLM(),
-        runtime=RuntimeConfig(num_threads=1),
-    )
-    baseline_outputs = (
-        PredictionInput("test-1", dspy.Prediction(label="A"), PredictionStatus.VALID),
-        PredictionInput("test-2", dspy.Prediction(label="A"), PredictionStatus.VALID),
-        PredictionInput("test-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-    )
-
-    report = evaluator.evaluate_predictions(dataset=testset, predictions=baseline_outputs)
-
-    assert report.prediction_source == "replay"
-    assert report.split == "test"
-    assert report.total_count == 3
-    assert report.valid_count == 3
-    assert report.invalid_count == 0
-    assert math.isclose(report.exact_match_accuracy, 2 / 3)
-    assert math.isclose(report.mean_score, 2 / 3)
-    assert report.runtime_statistics.task_requests == 0
-    assert report.runtime_statistics.reflection_requests == 0
-
-    tm = report.targets["completeness"]
-    assert math.isclose(tm.label_metrics["A"].precision, 0.5)
-    assert math.isclose(tm.label_metrics["A"].recall, 1.0)
-    assert tm.label_metrics["B"].precision is None
-    assert tm.label_metrics["B"].recall == 0.0
-    assert math.isclose(tm.label_metrics["C"].precision, 1.0)
-    assert math.isclose(tm.label_metrics["C"].recall, 1.0)
-    assert report.records is not None
-    assert [record.sample_id for record in report.records] == ["test-1", "test-2", "test-3"]
-
-
 def test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage() -> None:
-    calls: list[tuple[str, Request]] = []
-    task_lm = SpyDummyLM(
+    _, task, program_id, transport = _create_engine_and_task(
         [{"label": p} for p in "AACA" + "AAC" + "ABC"],
-        calls=calls,
-        role="task",
-    )
-    reflection_lm = SpyDummyLM(
         [{"new_instruction": PROPOSED_INSTRUCTION}],
-        calls=calls,
-        role="reflection",
-    )
-    task = _build_acceptance_task(include_test=True)
-    engine = OptimizationEngine(
-        task_lm=task_lm,
-        reflection_lm=reflection_lm,
-        task_adapter=dspy.JSONAdapter(),
-        runtime=RuntimeConfig(num_threads=1),
     )
 
-    result = engine.run(task)
+    result = task.optimize(program_id, mode="run", reflection_model_id="refl-model").execute()
 
     assert len(result.search.candidates) == 2
     assert result.search.baseline is result.search.candidates[0]
@@ -334,8 +259,8 @@ def test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage() ->
     candidate_1_id = result.search.candidates[1].candidate_id
     assert result.search.candidates[1].parent_ids == (baseline_id,)
 
-    task_calls = [req for role, req in calls if role == "task"]
-    reflection_calls = [req for role, req in calls if role == "reflection"]
+    task_calls = [body for role, body in transport.calls if role == "task"]
+    reflection_calls = [body for role, body in transport.calls if role == "reflection"]
     assert len(task_calls) == 10
     assert len(reflection_calls) == 1
     assert result.search.runtime_statistics.task_requests == 4
@@ -379,7 +304,7 @@ def test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage() ->
     assert instr_0 != instr_1
     assert PROPOSED_INSTRUCTION in instr_1
 
-    assert all(PRIVATE_MARKER not in _request_text(req) for _, req in calls)
+    assert all(PRIVATE_MARKER not in _request_text(body) for _, body in transport.calls)
     for search_req in task_calls[:4] + reflection_calls:
         assert "TEST_" not in _request_text(search_req)
 

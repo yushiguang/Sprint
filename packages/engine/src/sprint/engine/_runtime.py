@@ -1,20 +1,22 @@
-"""Per-run execution control, lifecycle state machine, lazy LM instrumentation, and errors."""
+"""Per-run execution control, lifecycle state machine, ModelGateway binding, and errors."""
 
 from __future__ import annotations
 
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
+from weakref import WeakValueDictionary
 
 import dspy
 from dspy.clients.base_lm import BaseLM
-from dspy.lm15 import LM15Error, Request, Response, Usage
-from dspy.utils.callback import BaseCallback
+from dspy.lm15 import LM15Error, Request, Response
 from dspy.utils.exceptions import LMError
 
-from ._contracts import RuntimeConfig
+from ._contracts import InferenceSpec, RuntimeConfig
 from .events import (
     EVENT_SCHEMA_VERSION,
     CandidateValidated,
@@ -37,8 +39,16 @@ from .gateway import (
     AttemptLedger,
     AttemptRecord,
     ExecutionPhase,
+    ModelBudgetExhaustedError,
+    ModelCapabilities,
+    ModelGateway,
+    ModelGatewayError,
     ModelRequestCancelled,
     ModelRole,
+    _from_dspy_usage,
+    _HostGatewayEngine,
+    _model_call_scope,
+    create_template_lm,
     is_bindable_engine,
 )
 from .results import RuntimeStatistics, SearchResult
@@ -86,7 +96,10 @@ def _extract_request_id(exc: BaseException) -> str | None:
 
 
 def _is_model_exception(exc: BaseException) -> bool:
-    return any(isinstance(item, (LMError, LM15Error)) for item in _iter_exception_chain(exc))
+    return any(
+        isinstance(item, (LMError, LM15Error, ModelGatewayError))
+        for item in _iter_exception_chain(exc)
+    )
 
 
 def _is_delivery_exception(exc: BaseException) -> bool:
@@ -278,6 +291,8 @@ class ExecutionScope:
         self.role: ModelRole = role
         self.candidate_id: str | None = candidate_id
         self._closed = False
+        self._report_attempts: list[AttemptRecord] | None = None
+        self._untracked = 0
 
     @property
     def closed(self) -> bool:
@@ -297,12 +312,22 @@ class ExecutionScope:
                 return True
             if self._context._fatal_error is not None:
                 return True
+            if self.phase == "SEARCHING" and self._context._search_budget_exhausted is not None:
+                return True
             return self._context._control.cancel_requested
 
     def record_interception(self, request_id: str) -> None:
         _require_nonblank("request_id", request_id)
         with self._context._lock:
-            self._context._interceptions.add(request_id)
+            if (
+                self.phase == "SEARCHING"
+                and self._context._search_budget_exhausted is not None
+                and not self._context._control.cancel_requested
+                and self._context._fatal_error is None
+            ):
+                self._context._budget_interceptions.add(request_id)
+            else:
+                self._context._interceptions.add(request_id)
 
     def record_attempt(self, record: AttemptRecord) -> None:
         if not isinstance(record, AttemptRecord):
@@ -312,13 +337,33 @@ class ExecutionScope:
                 f"AttemptRecord.run_id {record.run_id!r} does not match "
                 f"context.run_id {self._context.run_id!r}"
             )
+        # Legacy bindable and direct engines do not know about worker-local IDs.
+        if self.role == "task":
+            cid, sid = self._context._worker_ids()
+            candidate = record.candidate_id or cid or self.candidate_id
+            sample = record.sample_id or sid
+            if (candidate, sample) != (record.candidate_id, record.sample_id):
+                record = replace(record, candidate_id=candidate, sample_id=sample)
         self._context._bump_thread_attempt_count()
         with self._context._lock:
             closed = self._closed or self._context._state in _TERMINAL_STATES
             if closed:
                 self._context._late_ledger.record(record)
-            else:
-                self._context._ledger.record(record)
+            elif self._context._ledger.record(record) and self._report_attempts is not None:
+                self._report_attempts.append(record)
+
+    def record_untracked_request(self) -> None:
+        with self._context._lock:
+            if not self._closed and self._context._state not in _TERMINAL_STATES:
+                self._untracked += 1
+                self._context._increment_untracked_request(self.role)
+
+    def _report_statistics(self) -> RuntimeStatistics:
+        with self._context._lock:
+            assert self._report_attempts is not None
+            attempts = tuple(self._report_attempts)
+            count = len({a.request_id for a in attempts}) + self._untracked
+            return RuntimeStatistics(task_requests=count, attempts=attempts)
 
     def record_failure(self, exc: Exception) -> None:
         if not isinstance(exc, Exception):
@@ -331,8 +376,23 @@ class ExecutionScope:
             if self._context._fatal_error is None:
                 self._context._fatal_error = exc
                 self._context._fatal_code = "MODEL"
-                self._context._fatal_candidate_id = self.candidate_id
+                cid, sid = self._context._worker_ids() if self.role == "task" else (None, None)
+                self._context._fatal_candidate_id = cid or self.candidate_id
+                self._context._fatal_sample_id = sid
                 self._context._fatal_request_id = _extract_request_id(exc)
+
+    def record_budget_exhausted(self, exc: Exception) -> None:
+        """Latch search-phase gateway budget exhaustion without poisoning fatal error state."""
+        if not isinstance(exc, Exception):
+            raise TypeError(f"budget exhaustion must be an Exception, got {type(exc).__name__}")
+        if self.phase != "SEARCHING":
+            self.record_failure(exc)
+            return
+        with self._context._lock:
+            if self._closed or self._context._state in _TERMINAL_STATES:
+                return
+            if self._context._search_budget_exhausted is None:
+                self._context._search_budget_exhausted = exc
 
 
 class _DirectEngineWrapper:
@@ -363,14 +423,13 @@ class _DirectEngineWrapper:
             if isinstance(exc, ModelRequestCancelled):
                 raise
             raw_usage = getattr(exc, "usage", None)
-            usage = raw_usage if isinstance(raw_usage, Usage) else Usage()
-            model_name = _resolve_model_name(request, None)
+            usage = _from_dspy_usage(raw_usage)
             self._scope.record_attempt(
                 AttemptRecord(
                     run_id=self._context.run_id,
                     phase=self._scope.phase,
                     role=self._scope.role,
-                    model=model_name,
+                    model=_model_name(request) or "unknown",
                     request_id=request_id,
                     attempt_id=attempt_id,
                     attempt_no=1,
@@ -386,8 +445,7 @@ class _DirectEngineWrapper:
 
         elapsed = max(0.0, time.monotonic() - started)
         raw_usage = getattr(response, "usage", None)
-        usage = raw_usage if isinstance(raw_usage, Usage) else Usage()
-        model_name = _resolve_model_name(request, response)
+        usage = _from_dspy_usage(raw_usage)
         raw_provider_id = getattr(response, "id", None)
         provider_id = (
             raw_provider_id
@@ -399,7 +457,8 @@ class _DirectEngineWrapper:
                 run_id=self._context.run_id,
                 phase=self._scope.phase,
                 role=self._scope.role,
-                model=model_name,
+                model=_model_name(request) or "unknown",
+                response_model=_model_name(response),
                 request_id=request_id,
                 attempt_id=attempt_id,
                 attempt_no=1,
@@ -428,29 +487,37 @@ class _GatewayEngineWrapper:
         bound: Any,
         scope: ExecutionScope,
         context: ExecutionContext,
+        *,
+        profiled_task: bool,
     ) -> None:
         self._bound = bound
         self._scope = scope
         self._context = context
+        self._sprint_profiled_task = profiled_task
 
     def complete(self, request: Request) -> Response:
         before_thread_attempts = self._context._get_thread_attempt_count()
+        metered = getattr(self._bound, "_metered_transport", False)
         try:
             response = self._bound.complete(request)
         except Exception as exc:
-            is_cancel = any(
-                isinstance(e, ModelRequestCancelled) for e in _iter_exception_chain(exc)
+            chain = _iter_exception_chain(exc)
+            is_cancel = any(isinstance(e, ModelRequestCancelled) for e in chain)
+            budget_exc = next(
+                (e for e in chain if isinstance(e, ModelBudgetExhaustedError)),
+                None,
             )
             if not is_cancel:
-                if self._context._get_thread_attempt_count() == before_thread_attempts:
-                    with self._context._lock:
-                        self._context._increment_untracked_request(self._scope.role)
-                self._scope.record_failure(exc)
+                if not metered and self._context._get_thread_attempt_count() == before_thread_attempts:
+                    self._scope.record_untracked_request()
+                if budget_exc is not None:
+                    self._scope.record_budget_exhausted(budget_exc)
+                else:
+                    self._scope.record_failure(exc)
             raise
 
-        if self._context._get_thread_attempt_count() == before_thread_attempts:
-            with self._context._lock:
-                self._context._increment_untracked_request(self._scope.role)
+        if not metered and self._context._get_thread_attempt_count() == before_thread_attempts:
+            self._scope.record_untracked_request()
         return response
 
     def close(self) -> None:
@@ -460,72 +527,9 @@ class _GatewayEngineWrapper:
         return getattr(self._bound, name)
 
 
-class _LMCallCountingCallback(BaseCallback):
-    """Fallback per-copy DSPy callback for BaseLM instances with string/builtin engine specs."""
-
-    def __init__(self, scope: ExecutionScope, context: ExecutionContext) -> None:
-        self._scope = scope
-        self._context = context
-        self._starts: dict[str, tuple[float, str]] = {}
-        self._lock = threading.Lock()
-
-    def on_lm_start(self, call_id: str, instance: Any, inputs: dict[str, Any]) -> None:
-        if self._scope.should_abort():
-            req_id = f"req-{call_id}"
-            self._scope.record_interception(req_id)
-            raise ModelRequestCancelled(req_id)
-        model_name = getattr(instance, "model", None) or "unknown"
-        with self._lock:
-            self._starts[call_id] = (time.monotonic(), str(model_name))
-
-    def on_lm_end(
-        self,
-        call_id: str,
-        outputs: Any | None,
-        exception: Exception | None = None,
-    ) -> None:
-        with self._lock:
-            started_info = self._starts.pop(call_id, None)
-        if started_info is None:
-            return
-        started, model_name = started_info
-        elapsed = max(0.0, time.monotonic() - started)
-        if exception is not None and any(
-            isinstance(e, ModelRequestCancelled) for e in _iter_exception_chain(exception)
-        ):
-            return
-        usage = Usage()
-        if exception is None and outputs is not None:
-            raw_usage = getattr(outputs, "usage", None)
-            if isinstance(raw_usage, Usage):
-                usage = raw_usage
-        self._scope.record_attempt(
-            AttemptRecord(
-                run_id=self._context.run_id,
-                phase=self._scope.phase,
-                role=self._scope.role,
-                model=model_name,
-                request_id=f"req-{call_id}",
-                attempt_id=f"att-{call_id}",
-                attempt_no=1,
-                outcome="error" if exception is not None else "ok",
-                usage=usage,
-                elapsed_seconds=elapsed,
-                call_id=call_id,
-                candidate_id=self._scope.candidate_id,
-                error_code=type(exception).__name__ if exception is not None else None,
-            )
-        )
-        if exception is not None:
-            self._scope.record_failure(exception)
-
-
-def _resolve_model_name(request: Any, response: Any) -> str:
-    for obj in (response, request):
-        val = getattr(obj, "model", None)
-        if type(val) is str and val.strip():
-            return val
-    return "unknown"
+def _model_name(obj: Any) -> str | None:
+    model = getattr(obj, "model", None)
+    return model if type(model) is str and model.strip() else None
 
 
 class ExecutionContext:
@@ -537,11 +541,62 @@ class ExecutionContext:
         task_lm: Any = None,
         reflection_lm: Any = None,
         task_adapter: Any = None,
+        gateway: ModelGateway | None = None,
+        task_model_id: str | None = None,
+        task_inference: InferenceSpec | None = None,
+        task_capabilities: ModelCapabilities | None = None,
+        reflection_model_id: str | None = None,
+        reflection_inference: InferenceSpec | None = None,
+        reflection_capabilities: ModelCapabilities | None = None,
         runtime: RuntimeConfig | None = None,
         control: ExecutionControl | None = None,
         event_handler: EventHandler | Callable[[OptimizationEvent], None] | None = None,
         mode: ExecutionMode | None = None,
     ) -> None:
+        if task_lm is not None and task_model_id is not None:
+            raise ValueError("provide either task_lm or task_model_id, not both")
+        if reflection_lm is not None and reflection_model_id is not None:
+            raise ValueError("provide either reflection_lm or reflection_model_id, not both")
+        if task_model_id is not None:
+            _require_nonblank("task_model_id", task_model_id)
+        if reflection_model_id is not None:
+            _require_nonblank("reflection_model_id", reflection_model_id)
+        if task_inference is not None and not isinstance(task_inference, InferenceSpec):
+            raise TypeError(
+                f"task_inference must be an InferenceSpec or None, "
+                f"got {type(task_inference).__name__}"
+            )
+        if reflection_inference is not None and not isinstance(reflection_inference, InferenceSpec):
+            raise TypeError(
+                f"reflection_inference must be an InferenceSpec or None, "
+                f"got {type(reflection_inference).__name__}"
+            )
+        if task_capabilities is not None and not isinstance(task_capabilities, ModelCapabilities):
+            raise TypeError(
+                f"task_capabilities must be a ModelCapabilities or None, "
+                f"got {type(task_capabilities).__name__}"
+            )
+        if reflection_capabilities is not None and not isinstance(
+            reflection_capabilities, ModelCapabilities
+        ):
+            raise TypeError(
+                f"reflection_capabilities must be a ModelCapabilities or None, "
+                f"got {type(reflection_capabilities).__name__}"
+            )
+
+        resolved_gateway: ModelGateway | None
+        if gateway is None:
+            resolved_gateway = None
+        elif isinstance(gateway, ModelGateway):
+            resolved_gateway = gateway
+        else:
+            raise TypeError(
+                f"gateway must implement ModelGateway or be None, got {type(gateway).__name__}"
+            )
+
+        if (task_model_id is not None or reflection_model_id is not None) and resolved_gateway is None:
+            raise ValueError("gateway is required when task_model_id or reflection_model_id is provided")
+
         resolved_runtime = RuntimeConfig() if runtime is None else runtime
         if not isinstance(resolved_runtime, RuntimeConfig):
             raise TypeError(
@@ -561,7 +616,11 @@ class ExecutionContext:
             )
 
         if mode is None:
-            resolved_mode: ExecutionMode = "search" if reflection_lm is not None else "evaluate"
+            resolved_mode: ExecutionMode = (
+                "search"
+                if (reflection_lm is not None or reflection_model_id is not None)
+                else "evaluate"
+            )
         else:
             if mode not in _VALID_MODES:
                 raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}, got {mode!r}")
@@ -580,13 +639,24 @@ class ExecutionContext:
         self._runtime: RuntimeConfig = resolved_runtime
         self._control: ExecutionControl = resolved_control
         self._event_handler = event_handler
+        self._gateway: ModelGateway | None = resolved_gateway
+        self._task_model_id: str | None = task_model_id
+        self._task_inference: InferenceSpec = (
+            InferenceSpec() if task_inference is None else task_inference
+        )
+        self._task_capabilities: ModelCapabilities | None = task_capabilities
+        self._reflection_model_id: str | None = reflection_model_id
+        self._reflection_inference: InferenceSpec = (
+            InferenceSpec() if reflection_inference is None else reflection_inference
+        )
+        self._reflection_capabilities: ModelCapabilities | None = reflection_capabilities
 
-        # Raw LMs stored lazily; instrumentation occurs only on first access.
+        # Raw LMs / templates stored lazily; binding occurs only on first access.
         self._raw_task_lm: Any = task_lm
         self._raw_reflection_lm: Any = reflection_lm
         self._bound_task_lm: Any = None
         self._bound_reflection_lm: Any = None
-        self._instrumented_ids: set[int] = set()
+        self._instrumented_ids: WeakValueDictionary[int, BaseLM] = WeakValueDictionary()
         self._task_adapter: Any = task_adapter
 
         # Gateway scopes, attempt ledgers, interceptions, and error state.
@@ -596,9 +666,12 @@ class ExecutionContext:
         self._untracked_task_requests: int = 0
         self._untracked_reflection_requests: int = 0
         self._interceptions: set[str] = set()
+        self._budget_interceptions: set[str] = set()
+        self._search_budget_exhausted: Exception | None = None
         self._fatal_error: Exception | None = None
         self._fatal_code: str | None = None
         self._fatal_candidate_id: str | None = None
+        self._fatal_sample_id: str | None = None
         self._fatal_request_id: str | None = None
 
         # Partial result and progress tracking.
@@ -674,19 +747,83 @@ class ExecutionContext:
         self._task_adapter = value
 
     @property
+    def gateway(self) -> ModelGateway | None:
+        return self._gateway
+
+    @property
+    def task_model_id(self) -> str | None:
+        return self._task_model_id
+
+    @property
+    def task_inference(self) -> InferenceSpec:
+        return self._task_inference
+
+    @property
+    def task_capabilities(self) -> ModelCapabilities | None:
+        return self._task_capabilities
+
+    @property
+    def reflection_model_id(self) -> str | None:
+        return self._reflection_model_id
+
+    @property
+    def reflection_inference(self) -> InferenceSpec:
+        return self._reflection_inference
+
+    @property
+    def reflection_capabilities(self) -> ModelCapabilities | None:
+        return self._reflection_capabilities
+
+    def bind_model(
+        self,
+        model_id: str,
+        inference: InferenceSpec | None = None,
+        *,
+        capabilities: ModelCapabilities | None = None,
+        phase: ExecutionPhase,
+        role: ModelRole,
+        candidate_id: str | None = None,
+    ) -> BaseLM:
+        """Bind ``(model_id, inference)`` via this context's host ``ModelGateway``."""
+        if self._gateway is None:
+            raise ValueError("ExecutionContext has no configured ModelGateway")
+        template = create_template_lm(
+            self._gateway,
+            model_id,
+            InferenceSpec() if inference is None else inference,
+            capabilities=capabilities,
+            role=role,
+        )
+        return self._instrument_lm(
+            template,
+            role=role,
+            phase=phase,
+            candidate_id=candidate_id,
+        )
+
+    @property
     def task_lm(self) -> Any:
         with self._lock:
-            if self._raw_task_lm is None:
+            if self._raw_task_lm is None and self._task_model_id is None:
                 return None
             if self._bound_task_lm is not None:
                 return self._bound_task_lm
 
         with self._lm_init_lock:
             with self._lock:
-                if self._raw_task_lm is None:
+                if self._raw_task_lm is None and self._task_model_id is None:
                     return None
                 if self._bound_task_lm is not None:
                     return self._bound_task_lm
+                if self._raw_task_lm is None and self._task_model_id is not None:
+                    assert self._gateway is not None
+                    self._raw_task_lm = create_template_lm(
+                        self._gateway,
+                        self._task_model_id,
+                        self._task_inference,
+                        capabilities=self._task_capabilities,
+                        role="task",
+                    )
                 raw = self._raw_task_lm
                 phase = self._default_phase_for_role("task")
                 candidate_id = self._active_candidate_id if phase == "EVALUATING" else None
@@ -707,6 +844,8 @@ class ExecutionContext:
         with self._lm_init_lock, self._lock:
             if value is not None and value is self._bound_task_lm:
                 return
+            self._task_model_id = None
+            self._task_capabilities = None
             self._raw_task_lm = value
             self._bound_task_lm = (
                 value if (value is not None and id(value) in self._instrumented_ids) else None
@@ -715,17 +854,26 @@ class ExecutionContext:
     @property
     def reflection_lm(self) -> Any:
         with self._lock:
-            if self._raw_reflection_lm is None:
+            if self._raw_reflection_lm is None and self._reflection_model_id is None:
                 return None
             if self._bound_reflection_lm is not None:
                 return self._bound_reflection_lm
 
         with self._lm_init_lock:
             with self._lock:
-                if self._raw_reflection_lm is None:
+                if self._raw_reflection_lm is None and self._reflection_model_id is None:
                     return None
                 if self._bound_reflection_lm is not None:
                     return self._bound_reflection_lm
+                if self._raw_reflection_lm is None and self._reflection_model_id is not None:
+                    assert self._gateway is not None
+                    self._raw_reflection_lm = create_template_lm(
+                        self._gateway,
+                        self._reflection_model_id,
+                        self._reflection_inference,
+                        capabilities=self._reflection_capabilities,
+                        role="reflection",
+                    )
                 raw = self._raw_reflection_lm
 
             instrumented = self._instrument_lm(
@@ -744,6 +892,8 @@ class ExecutionContext:
         with self._lm_init_lock, self._lock:
             if value is not None and value is self._bound_reflection_lm:
                 return
+            self._reflection_model_id = None
+            self._reflection_capabilities = None
             self._raw_reflection_lm = value
             self._bound_reflection_lm = (
                 value if (value is not None and id(value) in self._instrumented_ids) else None
@@ -754,6 +904,22 @@ class ExecutionContext:
 
     def _get_thread_attempt_count(self) -> int:
         return int(getattr(self._thread_local, "attempt_count", 0))
+
+    def _worker_ids(self) -> tuple[str | None, str | None]:
+        return getattr(self._thread_local, "prediction", (None, None))
+
+    @contextmanager
+    def prediction_scope(
+        self, candidate_id: str | None, sample_id: str | None
+    ) -> Iterator[None]:
+        """Bind IDs only around this worker's task calls, including retries."""
+        previous = self._worker_ids()
+        with _model_call_scope(sample_id=sample_id, candidate_id=candidate_id):
+            self._thread_local.prediction = (candidate_id, sample_id)
+            try:
+                yield
+            finally:
+                self._thread_local.prediction = previous
 
     def _default_phase_for_role(self, role: ModelRole) -> ExecutionPhase:
         if role == "reflection":
@@ -803,6 +969,7 @@ class ExecutionContext:
         role: ModelRole,
         phase: ExecutionPhase,
         candidate_id: str | None,
+        scope: ExecutionScope | None = None,
     ) -> Any:
         if template is None:
             return None
@@ -813,37 +980,43 @@ class ExecutionContext:
             return template
 
         engine = template.engine
-        if is_bindable_engine(engine):
+        if scope is None:
             scope = self.scope(phase, role, candidate_id)
-            bound_backend = engine.bind(
-                run_id=self.run_id,
-                phase=phase,
-                role=role,
-                candidate_id=candidate_id,
-                cancelled=scope.should_abort,
-                on_cancel=scope.record_interception,
-                on_attempt=scope.record_attempt,
-                on_failure=scope.record_failure,
-            )
+        if is_bindable_engine(engine):
+            bind_kwargs: dict[str, Any] = {
+                "run_id": self.run_id,
+                "phase": phase,
+                "role": role,
+                "candidate_id": candidate_id,
+                "cancelled": scope.should_abort,
+                "on_cancel": scope.record_interception,
+                "on_attempt": scope.record_attempt,
+                "on_failure": scope.record_failure,
+                "on_budget_exhausted": scope.record_budget_exhausted,
+            }
+            profiled = isinstance(engine, _HostGatewayEngine)
+            bound_backend = engine.bind(**bind_kwargs)
             if not callable(getattr(bound_backend, "complete", None)):
                 raise TypeError(
                     "gateway bind(...) must return an engine implementing complete(Request)"
                 )
-            wrapper: Any = _GatewayEngineWrapper(bound_backend, scope, self)
+            wrapper: Any = _GatewayEngineWrapper(
+                bound_backend, scope, self, profiled_task=profiled and role == "task",
+            )
             isolated = BaseLM.copy(template, engine=wrapper, cache=False, num_retries=0)
         elif engine is not None and not isinstance(engine, str):
-            scope = self.scope(phase, role, candidate_id)
             wrapper = _DirectEngineWrapper(engine, scope, self)
             # Use BaseLM.copy directly so DummyLM/SpyDummyLM do not discard our wrapper
             # while still keeping the original script iterator and spy engine intact.
             isolated = BaseLM.copy(template, engine=wrapper, cache=False, num_retries=0)
         else:
-            scope = self.scope(phase, role, candidate_id)
-            isolated = template.copy(cache=False, num_retries=0)
-            isolated.callbacks.append(_LMCallCountingCallback(scope, self))
+            raise TypeError(
+                "Legacy external string-engine dspy.LM injection is no longer supported; "
+                "inject a ModelGateway implementation and pass model_id/InferenceSpec instead."
+            )
 
         with self._lock:
-            self._instrumented_ids.add(id(isolated))
+            self._instrumented_ids[id(isolated)] = isolated
         return isolated
 
     def enter_phase(self, phase: ExecutionPhase) -> None:
@@ -873,6 +1046,9 @@ class ExecutionContext:
                     f"invalid transition {self._state!r} -> {phase!r} for mode {self._mode!r}"
                 )
             previous = self._state
+            if phase == "SEARCHING" and self._search_metric_calls is None:
+                # The workflow can enter SEARCHING before GEPA announces its limit.
+                self._search_metric_calls = 0
             if previous == "SEARCHING" and phase == "EVALUATING":
                 for item in self._scopes:
                     if item.phase == "SEARCHING":
@@ -913,6 +1089,7 @@ class ExecutionContext:
         with self._lock:
             self._completed_reports.append(report)
             self._active_candidate_id = None
+            self._bound_task_lm = None
             self._completed_samples = 0
             self._expected_samples = None
 
@@ -925,7 +1102,9 @@ class ExecutionContext:
         program_count: int | None = None,
         expected_rows: int | None = None,
     ) -> None:
-        with self._lock:
+        with self._lm_init_lock, self._lock:
+            if candidate_id != self._active_candidate_id:
+                self._bound_task_lm = None
             self._active_candidate_id = candidate_id
             self._completed_samples = completed_samples
             self._expected_samples = expected_samples
@@ -947,6 +1126,7 @@ class ExecutionContext:
             partial=partial,
             code=code,
             candidate_id=self._fatal_candidate_id,
+            sample_id=self._fatal_sample_id,
             request_id=self._fatal_request_id,
         )
 
@@ -1012,8 +1192,45 @@ class ExecutionContext:
                     partial=self._build_partial_locked(),
                 )
 
+    @contextmanager
+    def bind_evaluation(
+        self, candidate_id: str, adapter: Any
+    ) -> Iterator[tuple[Callable[[Any, dspy.Example], dspy.Prediction], Callable[[], RuntimeStatistics]]]:
+        """Bind one LM and one report ledger for all workers of this evaluation."""
+        self.check()
+        scope = self.scope("EVALUATING", "task", candidate_id)
+        scope._report_attempts = []
+        try:
+            template = self._raw_task_lm
+            if self._task_model_id is not None:
+                assert self._gateway is not None
+                template = create_template_lm(
+                    self._gateway,
+                    self._task_model_id,
+                    self._task_inference,
+                    capabilities=self._task_capabilities,
+                    role="task",
+                )
+            lm = self._instrument_lm(
+                template, role="task", phase="EVALUATING", candidate_id=candidate_id, scope=scope,
+            )
+
+            def predict(program: Any, row: dspy.Example) -> dspy.Prediction:
+                return self._predict(program, row, lm, adapter, candidate_id)
+
+            yield predict, scope._report_statistics
+        finally:
+            scope.close()
+            scope._report_attempts = None
+
     def predict(self, program: Any, row: dspy.Example) -> dspy.Prediction:
         """Execute ``program(**row.inputs())`` inside an isolated per-thread ``dspy.context``."""
+        self.check()
+        return self._predict(program, row, self.task_lm, self.task_adapter, None)
+
+    def _predict(
+        self, program: Any, row: dspy.Example, lm: Any, adapter: Any, candidate_id: str | None
+    ) -> dspy.Prediction:
         self.check()
         events_to_send: list[OptimizationEvent] = []
         with self._lock:
@@ -1026,10 +1243,13 @@ class ExecutionContext:
         if events_to_send:
             self._deliver_events(events_to_send)
 
-        lm = self.task_lm
-        adapter = self._task_adapter if self._task_adapter is not None else dspy.JSONAdapter()
+        if adapter is None:
+            adapter = dspy.JSONAdapter()
         try:
-            with dspy.context(lm=lm, adapter=adapter, disable_history=True, trace=[]):
+            with (
+                self.prediction_scope(candidate_id, row.get("sample_id")),
+                dspy.context(lm=lm, adapter=adapter, disable_history=True, trace=[]),
+            ):
                 result = program(**row.inputs())
         except Exception as exc:
             if self._is_cancellation_exception(exc):
@@ -1052,15 +1272,16 @@ class ExecutionContext:
 
     def statistics(self) -> RuntimeStatistics:
         """Return an immutable snapshot of deduplicated attempts and role request counts."""
+        with self._lock:
+            return self._statistics_locked()
+
+    def _statistics_locked(self) -> RuntimeStatistics:
         attempts = self._ledger.snapshot()
         task_req_ids = {rec.request_id for rec in attempts if rec.role == "task"}
         refl_req_ids = {rec.request_id for rec in attempts if rec.role == "reflection"}
-        with self._lock:
-            untracked_task = self._untracked_task_requests
-            untracked_refl = self._untracked_reflection_requests
         return RuntimeStatistics(
-            task_requests=len(task_req_ids) + untracked_task,
-            reflection_requests=len(refl_req_ids) + untracked_refl,
+            task_requests=len(task_req_ids) + self._untracked_task_requests,
+            reflection_requests=len(refl_req_ids) + self._untracked_reflection_requests,
             attempts=attempts,
         )
 
@@ -1069,21 +1290,13 @@ class ExecutionContext:
             return self._build_partial_locked()
 
     def _build_partial_locked(self) -> PartialResult:
-        attempts = self._ledger.snapshot()
-        task_req_ids = {rec.request_id for rec in attempts if rec.role == "task"}
-        refl_req_ids = {rec.request_id for rec in attempts if rec.role == "reflection"}
-        stats = RuntimeStatistics(
-            task_requests=len(task_req_ids) + self._untracked_task_requests,
-            reflection_requests=len(refl_req_ids) + self._untracked_reflection_requests,
-            attempts=attempts,
-        )
         return PartialResult(
             search=self._sealed_search,
             completed_reports=tuple(self._completed_reports),
             active_candidate_id=self._active_candidate_id,
             completed_samples=self._completed_samples,
             expected_samples=self._expected_samples,
-            runtime_statistics=stats,
+            runtime_statistics=self._statistics_locked(),
         )
 
     def emit(self, stage: str, **details: Any) -> None:
@@ -1094,26 +1307,36 @@ class ExecutionContext:
             if self._events_closed:
                 return
 
-            stage_lower = stage.lower()
+            budget_started = False
             if (
-                stage_lower == "optimization_started"
-                and self._state == "VALIDATING"
+                stage.lower() == "optimization_started"
+                and self._state in ("VALIDATING", "SEARCHING")
                 and self._mode in ("search", "run")
             ):
-                self._state = "SEARCHING"
-                self._control._set_state("SEARCHING")
-                events_to_send.extend(
-                    self._prepare_state_events(
-                        previous="VALIDATING", new_state="SEARCHING", error_code=None
+                if details.get("max_metric_calls") is not None:
+                    self._search_max_metric_calls = int(details["max_metric_calls"])
+                if details.get("metric_calls") is not None:
+                    self._search_metric_calls = int(details["metric_calls"])
+                if self._state == "VALIDATING":
+                    self._state = "SEARCHING"
+                    self._control._set_state("SEARCHING")
+                    events_to_send.extend(
+                        self._prepare_state_events(
+                            previous="VALIDATING", new_state="SEARCHING", error_code=None
+                        )
                     )
-                )
+                else:
+                    # Managed runs enter SEARCHING before GEPA announces its budget.
+                    budget_started = details.get("metric_calls") is not None or (
+                        details.get("max_metric_calls") is not None
+                    )
 
             kind, payload, immediate_progress, throttled_progress = self._build_event_locked(
                 stage, details
             )
             events_to_send.append(self._make_event_locked(kind, payload))
 
-            if immediate_progress:
+            if immediate_progress or budget_started:
                 events_to_send.append(self._make_progress_event_locked(immediate=True))
             elif throttled_progress:
                 maybe_prog = self._maybe_make_throttled_progress_locked()
@@ -1142,7 +1365,7 @@ class ExecutionContext:
                 explicit_cid = self._fatal_candidate_id
                 explicit_req_id = self._fatal_request_id
             else:
-                is_cancel = self._is_cancellation_exception(exc)
+                is_cancel = self._is_cancellation_exception_locked(exc)
                 source_exc = exc
                 explicit_code = None
                 explicit_cid = self._active_candidate_id
@@ -1187,6 +1410,7 @@ class ExecutionContext:
                         partial=partial,
                         code=error_code,
                         candidate_id=explicit_cid,
+                        sample_id=self._fatal_sample_id,
                         request_id=explicit_req_id,
                     )
 
@@ -1308,14 +1532,55 @@ class ExecutionContext:
             raise interrupt_exc
         return
 
+    @property
+    def budget_exhausted_error(self) -> Exception | None:
+        """Return the active SEARCHING-phase gateway budget error, if latched."""
+        with self._lock:
+            if self._state != "SEARCHING":
+                return None
+            return self._search_budget_exhausted
+
+    def is_budget_exhausted_error(self, exc: BaseException) -> bool:
+        """Return True when ``exc`` is or wraps an explicit ``ModelBudgetExhaustedError``."""
+        return any(
+            isinstance(item, ModelBudgetExhaustedError) for item in _iter_exception_chain(exc)
+        )
+
+    def _is_budget_interception(self, exc: BaseException) -> bool:
+        """Return True for a ``ModelRequestCancelled`` caused purely by search budget abort."""
+        with self._lock:
+            if (
+                self._search_budget_exhausted is None
+                or self._control.cancel_requested
+                or self._fatal_error is not None
+            ):
+                return False
+            return any(
+                isinstance(item, ModelRequestCancelled)
+                and item.request_id is not None
+                and item.request_id in self._budget_interceptions
+                for item in _iter_exception_chain(exc)
+            )
+
     def _is_cancellation_exception(self, exc: BaseException) -> bool:
+        with self._lock:
+            return self._is_cancellation_exception_locked(exc)
+
+    def _is_cancellation_exception_locked(self, exc: BaseException) -> bool:
+        cancel_requested = self._control.cancel_requested
+        interceptions = self._interceptions
+        budget_interceptions = self._budget_interceptions
         for item in _iter_exception_chain(exc):
             if isinstance(item, ExecutionCancelled):
                 return True
             if isinstance(item, ModelRequestCancelled):
-                if item.request_id is not None and item.request_id in self._interceptions:
+                if cancel_requested:
                     return True
-                if self._control.cancel_requested:
+                if (
+                    item.request_id is not None
+                    and item.request_id in interceptions
+                    and item.request_id not in budget_interceptions
+                ):
                     return True
         return False
 
@@ -1354,14 +1619,6 @@ class ExecutionContext:
         )
 
     def _build_progress_locked(self, elapsed: float) -> OptimizationProgress:
-        attempts = self._ledger.snapshot()
-        task_req_ids = {rec.request_id for rec in attempts if rec.role == "task"}
-        refl_req_ids = {rec.request_id for rec in attempts if rec.role == "reflection"}
-        stats = RuntimeStatistics(
-            task_requests=len(task_req_ids) + self._untracked_task_requests,
-            reflection_requests=len(refl_req_ids) + self._untracked_reflection_requests,
-            attempts=attempts,
-        )
         search_progress: SearchProgress | None = None
         if self._mode in ("search", "run") and (
             self._state != "VALIDATING" or self._search_candidates or self._search_metric_calls is not None
@@ -1397,7 +1654,7 @@ class ExecutionContext:
             cancel_requested=self._control.cancel_requested,
             search=search_progress,
             evaluation=eval_progress,
-            runtime_statistics=stats,
+            runtime_statistics=self._statistics_locked(),
         )
 
     def _make_progress_event_locked(self, *, immediate: bool) -> OptimizationEvent:

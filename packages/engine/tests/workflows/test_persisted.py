@@ -1,4 +1,4 @@
-"""End-to-end persisted workflow test across three isolated Python subprocesses."""
+"""End-to-end persisted workflow test across three isolated Python subprocesses (v0.2)."""
 
 from __future__ import annotations
 
@@ -12,9 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import dspy
-from dspy.clients.engines.dummy_engine import AsyncDummyEngine, DummyEngine
-from dspy.lm15 import Request
-from dspy.utils import DummyLM
 
 from sprint.engine import (
     ClassificationTarget,
@@ -26,20 +23,28 @@ from sprint.engine import (
     ExecutionControl,
     ExecutionFailed,
     GEPAConfig,
-    OptimizationEngine,
-    PredictionInput,
+    InferenceSpec,
+    ModelCapabilities,
+    ModelGatewayError,
+    ModelRequest,
+    ModelResponse,
+    ObserverConfig,
     PredictionStatus,
     ReviewDecision,
     RuntimeConfig,
     SampleSetPlan,
-    TargetSignal,
-    TaskView,
+    SprintEngine,
+    Task,
+    TokenUsage,
 )
 from sprint.engine.storage import ObjectNotFoundError
 
 PROPOSED_V1 = "先判断评论是否脱离简介自足。"
 PROPOSED_V2 = "结合复核修正规则再判断评论完整性。"
-PROFILE_ID = "persisted-profile-v1"
+TASK_MODEL_ID = "task-model"
+REFL_MODEL_ID = "refl-model"
+TASK_INFERENCE = InferenceSpec()
+REFL_INFERENCE = InferenceSpec()
 
 
 def _load_sqlite_storage() -> type[Any]:
@@ -51,32 +56,57 @@ def _load_sqlite_storage() -> type[Any]:
     return module.SQLiteStorage
 
 
-class _FailingAfterNEngine(DummyEngine):
-    def __init__(self, owner: DummyLM, fail_on: int) -> None:
-        super().__init__(owner)
-        self._fail_on = fail_on
-        self._count = 0
+class _StubModelGateway:
+    """Deterministic in-memory host ModelGateway with optional failure injection."""
 
-    def complete(self, request: Request) -> Any:
-        self._count += 1
-        if self._count == self._fail_on:
-            raise RuntimeError("simulated model outage")
-        return super().complete(request)
+    def __init__(
+        self,
+        task_seq: str,
+        reflection_instructions: list[str],
+        *,
+        fail_task_on: int | None = None,
+    ) -> None:
+        self._task_iter = iter(task_seq)
+        self._refl_iter = iter(reflection_instructions)
+        self._fail_task_on = fail_task_on
+        self._task_count = 0
+
+    def describe(self, model_id: str) -> ModelCapabilities:
+        if model_id not in (TASK_MODEL_ID, REFL_MODEL_ID):
+            raise KeyError(f"Unknown model_id: {model_id!r}")
+        return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="r1")
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        if request.role == "reflection":
+            text = json.dumps({"new_instruction": next(self._refl_iter)}, ensure_ascii=False)
+            return ModelResponse(
+                text=text,
+                usage=TokenUsage(input_tokens=10, output_tokens=4, total_tokens=14),
+                provider_request_id="persisted-refl-req",
+                response_model=request.model_id,
+                http_status=200,
+            )
+        self._task_count += 1
+        if self._fail_task_on is not None and self._task_count == self._fail_task_on:
+            raise ModelGatewayError("simulated model outage", error_code="UPSTREAM_ERROR")
+        return ModelResponse(
+            text=json.dumps({"label": next(self._task_iter)}, ensure_ascii=False),
+            usage=TokenUsage(input_tokens=10, output_tokens=4, total_tokens=14),
+            provider_request_id="persisted-task-req",
+            response_model=request.model_id,
+            http_status=200,
+        )
 
 
-class _FailingAfterNDummyLM(DummyLM):
-    def __init__(self, answers: list[dict[str, Any]], *, fail_on: int) -> None:
-        super().__init__(answers)
-        self._fail_on = fail_on
-        self._engine_spec = _FailingAfterNEngine(self, fail_on)
-        self._async_engine_spec = AsyncDummyEngine(self._engine_spec)
-
-    def copy(self, **kwargs: Any) -> _FailingAfterNDummyLM:
-        copied = super().copy(**kwargs)
-        copied._fail_on = self._fail_on
-        copied._engine_spec = _FailingAfterNEngine(copied, self._fail_on)
-        copied._async_engine_spec = AsyncDummyEngine(copied._engine_spec)
-        return copied
+def _make_gateway(
+    task_seq: str,
+    reflection_instructions: list[str],
+    *,
+    fail_task_on: int | None = None,
+) -> _StubModelGateway:
+    return _StubModelGateway(
+        task_seq, reflection_instructions, fail_task_on=fail_task_on
+    )
 
 
 def _row(sample_id: str, review: str, label: str, synopsis: str = "") -> dspy.Example:
@@ -127,85 +157,49 @@ def _build_task() -> ClassificationTask:
     )
 
 
-def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
+def _stage_a(db_path: Path, _task_id: str) -> dict[str, Any]:
     sqlite_storage_cls = _load_sqlite_storage()
     with sqlite_storage_cls(db_path) as storage:
-        replay_engine = OptimizationEngine(storage=storage, runtime=RuntimeConfig(num_threads=1))
-        created = replay_engine.create_task(task_id, _build_task(), profile=PROFILE_ID)
-        assert created.revision == 1
+        eval_seq = "CBC" + "CBC"
+        search_seq = "AACA"
+        post_eval_seq = "AAC" + "ABC"
+        engine = SprintEngine(
+            storage=storage,
+            gateway=_make_gateway(eval_seq + search_seq + post_eval_seq, [PROPOSED_V1]),
+            runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+        )
+        task = engine.tasks.create(_build_task())
+        assert task.revision == 1
+        seed_prog = task.programs.create(
+            task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+        )
+        task = task.refresh()
+        assert task.revision == 2
+        task_id = task.task_id
 
-        preds_fam1 = (
-            PredictionInput(
-                "tr-1",
-                dspy.Prediction(label="C"),
-                PredictionStatus.VALID,
-                signals={
-                    "completeness": TargetSignal(
-                        profile_id=PROFILE_ID,
-                        probabilities={"A": 0.10, "B": 0.10, "C": 0.80},
-                    )
-                },
-            ),
-            PredictionInput(
-                "tr-2",
-                dspy.Prediction(label="B"),
-                PredictionStatus.VALID,
-                signals={
-                    "completeness": TargetSignal(
-                        profile_id=PROFILE_ID,
-                        probabilities={"A": 0.45, "B": 0.50, "C": 0.05},
-                    )
-                },
-            ),
-            PredictionInput(
-                "tr-3",
-                dspy.Prediction(label="C"),
-                PredictionStatus.VALID,
-                signals={
-                    "completeness": TargetSignal(
-                        profile_id=PROFILE_ID,
-                        probabilities={"A": 0.05, "B": 0.10, "C": 0.85},
-                    )
-                },
-            ),
-        )
-        preds_fam2 = (
-            PredictionInput("tr-1", dspy.Prediction(label="C"), PredictionStatus.VALID),
-            PredictionInput("tr-2", dspy.Prediction(label="B"), PredictionStatus.VALID),
-            PredictionInput("tr-3", dspy.Prediction(label="C"), PredictionStatus.VALID),
-        )
-        rep1 = replay_engine.replay_predictions(
-            task_id, predictions=preds_fam1, split="train", family_id="fam-1"
-        )
-        rep2 = replay_engine.replay_predictions(
-            task_id, predictions=preds_fam2, split="train", family_id="fam-2"
-        )
-        assert rep1.prediction_source == "replay"
-        assert rep1.runtime_statistics.task_requests == 0
-        assert rep1.runtime_statistics.reflection_requests == 0
+        rep1 = task.evaluate(seed_prog.program_id, split="train", family_id="fam-1").execute()
+        task = task.refresh()
+        rep2 = task.evaluate(seed_prog.program_id, split="train", family_id="fam-2").execute()
+        task = task.refresh()
+        assert rep1.prediction_source == "program"
 
         plan = SampleSetPlan(
             split="train",
             policy=DiagnosticPolicy(
                 version="diag-v1",
                 min_sources=2,
-                max_margin={("completeness", PROFILE_ID): 0.15},
             ),
             source_refs=(rep1.run_id, rep2.run_id),
             reference=(rep1.run_id, rep1.candidate_id),
         )
 
-        # seed=0 picks tr-3 (gold C) for minibatch 1: val(A), mb0(A->wrong), mb1(C->right), val(A).
-        search_seq = "AACA"
-        eval_seq = "AAC" + "ABC"
-        engine = OptimizationEngine(
-            storage=storage,
-            task_lm=DummyLM([{"label": p} for p in search_seq + eval_seq]),
-            reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
-            task_adapter=dspy.JSONAdapter(),
-            runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
-        )
-        opt = engine.optimize(task_id, mode="run", sample_plan=plan)
+        opt = task.optimize(
+            seed_prog.program_id,
+            mode="run",
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+            sample_plan=plan,
+        ).execute()
         assert len(opt.search.candidates) == 2
         assert opt.search.baseline_id == "0"
         assert opt.search.candidates[1].parent_ids == ("0",)
@@ -228,16 +222,20 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
         assert (comp.both_correct, comp.fixed, comp.regressed, comp.both_wrong) == (2, 1, 0, 0)
 
         # Partial failure during candidate 1 evaluation preserves sealed search + baseline report.
-        fail_engine = OptimizationEngine(
+        fail_engine = SprintEngine(
             storage=storage,
-            task_lm=_FailingAfterNDummyLM([{"label": p} for p in search_seq + eval_seq], fail_on=8),
-            reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
-            task_adapter=dspy.JSONAdapter(),
+            gateway=_make_gateway(search_seq + eval_seq, [PROPOSED_V1], fail_task_on=8),
             runtime=RuntimeConfig(num_threads=1),
         )
         fail_ctrl = ExecutionControl(run_id="run-fail")
         try:
-            fail_engine.optimize(task_id, mode="run", control=fail_ctrl)
+            fail_engine.tasks.get(task_id).optimize(
+                seed_prog.program_id,
+                mode="run",
+                reflection_model_id=REFL_MODEL_ID,
+                reflection_inference=REFL_INFERENCE,
+                baseline_evaluation=None,
+            ).execute(control=fail_ctrl)
         except ExecutionFailed as exc:
             assert exc.run_id == "run-fail"
         else:
@@ -250,16 +248,20 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
             if event.kind == "STATE_CHANGED" and event.state == "EVALUATING":
                 cancel_ctrl.request_cancel()
 
-        cancel_engine = OptimizationEngine(
+        cancel_engine = SprintEngine(
             storage=storage,
-            task_lm=DummyLM([{"label": p} for p in search_seq + eval_seq]),
-            reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
-            task_adapter=dspy.JSONAdapter(),
+            gateway=_make_gateway(search_seq + eval_seq, [PROPOSED_V1]),
             runtime=RuntimeConfig(num_threads=1),
-            event_handler=_cancel_on_eval,
+            observer=ObserverConfig(event_handler=_cancel_on_eval),
         )
         try:
-            cancel_engine.optimize(task_id, mode="run", control=cancel_ctrl)
+            cancel_engine.tasks.get(task_id).optimize(
+                seed_prog.program_id,
+                mode="run",
+                reflection_model_id=REFL_MODEL_ID,
+                reflection_inference=REFL_INFERENCE,
+                baseline_evaluation=None,
+            ).execute(control=cancel_ctrl)
         except ExecutionCancelled as exc:
             assert exc.run_id == "run-cancel"
         else:
@@ -267,6 +269,7 @@ def _stage_a(db_path: Path, task_id: str) -> dict[str, Any]:
 
         return {
             "pid": os.getpid(),
+            "task_id": task_id,
             "opt_run_id": opt.search.run_id,
             "sample_set_ref": opt.sample_sets.ref,
             "selected_program_id": opt.search.candidates[1].program_id,
@@ -287,7 +290,7 @@ def _collect_pages(fetch: Any) -> list[Any]:
 def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
     sqlite_storage_cls = _load_sqlite_storage()
     with sqlite_storage_cls(db_path) as storage:
-        view = TaskView.load(storage, task_id)
+        view = Task.load(storage, task_id)
         assert view.active_run_id is None
         assert view.definition.current_dataset_version == "v1"
 
@@ -343,7 +346,7 @@ def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
         assert [r.sample_id for r in recs_c1] == ["test-1", "test-2", "test-3"]
         assert [r.predicted["completeness"] for r in recs_c1] == ["A", "B", "C"]
         assert res.search.validation_dataset_version == "v1"
-        assert res.search.validation_records is None  # separately paged
+        assert res.search.validation_records is None
         for cid in ("0", "1"):
             page = res.records(source="search", candidate_id=cid)
             assert page.total_count == 1
@@ -357,10 +360,6 @@ def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
         sample_sets = view.samples.list().items
         assert len(sample_sets) == 1
         ss_ref = sample_sets[0].ref
-        low_margin = view.samples.query(ref=ss_ref, target="completeness", any_tags=("LOW_MARGIN",))
-        assert [m.sample_id for m in low_margin.items] == ["tr-2"]
-        assert {"LOW_MARGIN", "BOUNDARY"} <= set(low_margin.items[0].tags)
-
         suspected = view.samples.query(
             ref=ss_ref, target="completeness", any_tags=("SUSPECTED_LABEL",)
         )
@@ -370,12 +369,12 @@ def _stage_b(db_path: Path, task_id: str) -> dict[str, Any]:
             lambda c: view.samples.query(
                 ref=ss_ref,
                 target="completeness",
-                any_tags=("LOW_MARGIN", "SUSPECTED_LABEL"),
+                any_tags=("SUSPECTED_LABEL",),
                 cursor=c,
                 limit=1,
             )
         )
-        assert [m.sample_id for m in union_items] == ["tr-1", "tr-2"]
+        assert [m.sample_id for m in union_items] == ["tr-1"]
         assert view.diagnostics.get(ss_ref).policy_version == "diag-v1"
 
         return {
@@ -391,14 +390,12 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
     with sqlite_storage_cls(db_path) as storage:
         search_seq = "AACA"
         eval_seq = "ABC" + "ABC"
-        engine = OptimizationEngine(
+        engine = SprintEngine(
             storage=storage,
-            task_lm=DummyLM([{"label": p} for p in search_seq + eval_seq]),
-            reflection_lm=DummyLM([{"new_instruction": PROPOSED_V2}]),
-            task_adapter=dspy.JSONAdapter(),
+            gateway=_make_gateway(search_seq + eval_seq, [PROPOSED_V2]),
             runtime=RuntimeConfig(num_threads=1),
         )
-        before = engine.load_task(task_id)
+        before = engine.tasks.get(task_id)
         old_rev = before.revision
         old_run = before.runs.list(mode="run", status="SUCCEEDED").items[0]
         assert old_run.sample_set_ref is not None
@@ -413,20 +410,11 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
                 new_label="C",
                 reason="Confirmed C after review",
             ),
-            ReviewDecision(
-                sample_id="tr-2",
-                target="completeness",
-                outcome="CONFIRM",
-                add_tags=("boundary-checked",),
-                reason="Confirmed boundary B",
-            ),
         ]
-        updated = engine.apply_reviews(
-            task_id,
+        updated = before.datasets.apply_reviews(
+            decisions,
             sample_set_ref=old_run.sample_set_ref,
-            decisions=decisions,
-            expected_revision=old_rev,
-        )
+        ).execute()
         assert updated.revision == old_rev + 1
         assert updated.definition.current_dataset_version == "v2"
 
@@ -434,18 +422,16 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
         ds_v2 = updated.datasets.get("v2")
         assert {ex["sample_id"]: ex["label"] for ex in ds_v1.train}["tr-1"] == "A"
         assert {ex["sample_id"]: ex["label"] for ex in ds_v2.train}["tr-1"] == "C"
-        tr2_v2 = next(ex for ex in ds_v2.train if ex["sample_id"] == "tr-2")
-        assert "boundary-checked" in tr2_v2["metadata"]["tags_by_target"]["completeness"]
         assert (
-            engine.load_task(task_id, revision=old_rev).definition.current_dataset_version == "v1"
+            engine.tasks.get(task_id, revision=old_rev).definition.current_dataset_version == "v1"
         )
 
-        opt2 = engine.optimize(
-            task_id,
+        opt2 = updated.optimize(
+            program_id=selected_pid,
             mode="run",
-            baseline_program_id=selected_pid,
-            expected_revision=updated.revision,
-        )
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+        ).execute()
         assert opt2.search.candidates[0].program is not None
         assert opt2.search.candidates[1].program is not None
         assert PROPOSED_V1 in _instruction(opt2.search.candidates[0].program)
@@ -455,7 +441,7 @@ def _stage_c(db_path: Path, task_id: str) -> dict[str, Any]:
         assert opt2.runtime_statistics.task_requests == 10
         assert opt2.runtime_statistics.reflection_requests == 1
 
-        final_view = engine.load_task(task_id)
+        final_view = engine.tasks.get(task_id)
         assert final_view.active_run_id is None
         old_run_after = final_view.runs.get(old_run.run_id)
         new_run = final_view.runs.get(opt2.search.run_id)
@@ -496,9 +482,9 @@ def _run_subprocess(stage: str, db_path: Path, task_id: str, cwd: Path) -> dict[
 
 def test_persisted_three_subprocess_workflow(tmp_path: Path) -> None:
     db_path = tmp_path / "persisted_workflow.db"
-    task_id = "persisted-book-review"
 
-    out_a = _run_subprocess("a", db_path, task_id, tmp_path)
+    out_a = _run_subprocess("a", db_path, "-", tmp_path)
+    task_id = out_a["task_id"]
     out_b = _run_subprocess("b", db_path, task_id, tmp_path)
     out_c = _run_subprocess("c", db_path, task_id, tmp_path)
 
@@ -519,17 +505,24 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
 
     storage = MemoryTaskStorage()
     runtime = RuntimeConfig(capture_search_predictions=True)
-    engine = OptimizationEngine(
-        storage=storage, runtime=runtime, task_adapter=dspy.JSONAdapter(),
-        task_lm=DummyLM([{"label": p} for p in "BACB"]),
-        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    engine = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("BACB", [PROPOSED_V1]),
+        runtime=runtime,
     )
-    engine.create_task("book", _build_task(), profile=PROFILE_ID)
-    search = engine.optimize("book", control=ExecutionControl(run_id="s:1"))
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE)
+    task = task.refresh()
+    plan = task.optimize(
+        prog.program_id,
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+    )
+    search = plan.execute(control=ExecutionControl(run_id="s:1"))
     assert search.validation_records is not None
     assert search.runtime_statistics.task_requests == 4
-    offline = OptimizationEngine(storage=storage, runtime=runtime)
-    view = offline.load_task("book")
+    offline = SprintEngine(storage=storage, runtime=runtime)
+    view = offline.tasks.get(task.task_id)
     assert not view.samples.list().items
     result = view.results.get("s:1")
     assert not result.reports
@@ -537,29 +530,46 @@ def test_validation_evidence_is_explicit_versioned_and_read_only() -> None:
         page = result.records(source="search", candidate_id=cid)
         assert page.items == search.validation_records[cid]
         assert page.items[0].score == 0 and page.items[0].status == PredictionStatus.VALID
-    retry = offline.optimize("book", control=ExecutionControl(run_id="s:1"))
-    assert retry.validation_records == search.validation_records
-    assert offline.load_task("book").revision == view.revision
-    with pytest.raises(CommitConflictError):
-        OptimizationEngine(storage=storage).optimize("book", control=ExecutionControl(run_id="s:1"))
+    # Idempotent retry of succeeded run works offline via direct workflow or plan from original revision.
+    from sprint.engine.workflows.optimization import optimize as _wf_optimize
 
-    plan = SampleSetPlan(
-        split="validation", policy=DiagnosticPolicy(version="pick"),
-        source_refs=("search:s:1:0", "search:s:1:1"), reference=("s:1", "0"),
+    retry = _wf_optimize(
+        offline,
+        task.task_id,
+        program_id=prog.program_id,
+        expected_revision=task.revision,
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        control=ExecutionControl(run_id="s:1"),
     )
-    diag = offline.diagnose("book", plan=plan, expected_revision=view.revision)
+    assert retry.validation_records == search.validation_records
+    assert offline.tasks.get(task.task_id).revision == view.revision
+    with pytest.raises(CommitConflictError):
+        _wf_optimize(
+            SprintEngine(storage=storage),
+            task.task_id,
+            program_id=prog.program_id,
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+            control=ExecutionControl(run_id="s:1"),
+        )
+
+    diag_plan = SampleSetPlan(
+        split="validation",
+        policy=DiagnosticPolicy(version="pick"),
+        source_refs=("search:s:1:0", "search:s:1:1"),
+        reference=("s:1", "0"),
+    )
+    diag = view.diagnose(diag_plan).execute()
     assert diag.split == "validation" and diag.dataset_version == "v1"
-    # Two wrong candidates from one family warrant a spot check, not consensus.
     assert diag.review_items[0].reasons == ("DISAGREEMENT",)
     assert len({v.family_id for v in diag.review_items[0].source_votes}) == 1
-    with pytest.raises(ValueError):
-        offline.optimize("book", sample_plan=plan)
-    with pytest.raises(ValueError):
-        offline.apply_reviews("book", sample_set_ref=diag.sample_sets.ref, decisions=[])
-    offline.add_samples("book", examples=[_row("new", "新增样本", "B")], new_version="v2")
-    with pytest.raises(ValueError, match="dataset_version"):
-        offline.diagnose("book", plan=plan)
-    assert offline.diagnose("book", plan=plan, dataset_version="v1") == diag
+    assert view.optimize(prog.program_id, sample_plan=diag_plan).ok is False
+    view = view.refresh()
+    assert view.datasets.apply_reviews([], sample_set_ref=diag.sample_sets.ref).ok is False
+    view = view.datasets.add_samples([_row("new", "新增样本", "B")], new_version="v2").execute()
+    assert view.diagnose(diag_plan).ok is False
+    assert view.diagnose(diag_plan, dataset_version="v1").execute() == diag
 
 
 def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
@@ -584,29 +594,54 @@ def test_capture_recovers_unconfirmed_commit_and_missing_history() -> None:
 
     storage = LostAck()
     runtime = RuntimeConfig(capture_search_predictions=True)
-    engine = OptimizationEngine(
-        storage=storage, runtime=runtime, task_adapter=dspy.JSONAdapter(),
-        task_lm=DummyLM([{"label": p} for p in "BACB"]),
-        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    engine = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("BACB", [PROPOSED_V1]),
+        runtime=runtime,
     )
-    engine.create_task("book", _build_task(), profile=PROFILE_ID)
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE)
+    task = task.refresh()
+    plan = task.optimize(
+        prog.program_id,
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+    )
     with pytest.raises(CommitUnconfirmed) as error:
-        engine.optimize("book", control=ExecutionControl(run_id="captured"))
+        plan.execute(control=ExecutionControl(run_id="captured"))
     storage.offline = False
-    reader = OptimizationEngine(storage=storage, runtime=runtime)
-    assert reader.resolve_commit("book", error.value.commit_id) == reader.load_task("book").revision
-    retry = reader.optimize("book", control=ExecutionControl(run_id="captured"))
+    reader = SprintEngine(storage=storage, runtime=runtime)
+    assert (
+        reader.resolve_commit(task.task_id, error.value.commit_id)
+        == reader.tasks.get(task.task_id).revision
+    )
+    retry = plan.execute(control=ExecutionControl(run_id="captured"))
     assert set(retry.validation_records) == {"0", "1"}
-    engine.runtime = RuntimeConfig()
-    engine.task_lm = DummyLM([{"label": p} for p in "BACB"])
-    engine.reflection_lm = DummyLM([{"new_instruction": PROPOSED_V1}])
-    engine.optimize("book", control=ExecutionControl(run_id="legacy"))
+
+    no_capture = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("BACB", [PROPOSED_V1]),
+        runtime=RuntimeConfig(),
+    )
+    no_capture.tasks.get(task.task_id).optimize(
+        prog.program_id,
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        baseline_evaluation=None,
+    ).execute(control=ExecutionControl(run_id="legacy"))
+    refreshed = reader.tasks.get(task.task_id)
     with pytest.raises(ObjectNotFoundError, match="unavailable"):
-        reader.load_task("book").results.get("legacy").records(source="search", candidate_id="0")
-    with pytest.raises(ObjectNotFoundError, match="unavailable"):
-        reader.diagnose("book", plan=SampleSetPlan(
-            split="validation", source_refs=("search:legacy:0",), policy=DiagnosticPolicy("v1")
-        ))
+        refreshed.results.get("legacy").records(source="search", candidate_id="0")
+    bad_diag = refreshed.diagnose(
+        SampleSetPlan(
+            split="validation",
+            source_refs=("search:legacy:0",),
+            policy=DiagnosticPolicy("v1"),
+        )
+    )
+    assert bad_diag.ok is False
+    with pytest.raises(ValueError, match="unavailable"):
+        bad_diag.execute()
 
 
 def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -> None:
@@ -617,13 +652,15 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
     from sprint.engine.workflows import validation
 
     storage = MemoryTaskStorage()
-    engine = OptimizationEngine(
-        storage=storage, runtime=RuntimeConfig(capture_search_predictions=True),
-        task_adapter=dspy.JSONAdapter(), task_lm=DummyLM([{"label": p} for p in "BACB"]),
-        reflection_lm=DummyLM([{"new_instruction": PROPOSED_V1}]),
+    engine = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("BACB", [PROPOSED_V1]),
+        runtime=RuntimeConfig(capture_search_predictions=True),
     )
     control = ExecutionControl(run_id="cancel-seal")
-    engine.create_task("book", _build_task(), profile=PROFILE_ID)
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE)
+    task = task.refresh()
     stage = validation.stage_validation
 
     def cancel(*args: Any) -> None:
@@ -632,9 +669,331 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
 
     monkeypatch.setattr(validation, "stage_validation", cancel)
     with pytest.raises(ExecutionCancelled):
-        engine.optimize("book", control=control)
-    assert not Repository(storage, "book").root.get("validation_records")
-    assert engine.load_task("book").runs.get("cancel-seal").partial.search is None
+        task.optimize(
+            prog.program_id,
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+        ).execute(control=control)
+    assert not Repository(storage, task.task_id).root.get("validation_records")
+    assert "cancel-seal" not in Repository(storage, task.task_id).root.get("sealed_searches", {})
+    assert engine.tasks.get(task.task_id).runs.get("cancel-seal").partial.search is None
+
+
+def test_sealed_search_dedup_in_search_and_run_modes_and_recovery(monkeypatch: Any) -> None:
+    import pytest
+
+    from sprint.engine._persistence import Repository
+    from sprint.engine.storage import (
+        CommitConflictError,
+        CommitUnconfirmed,
+        MemoryTaskStorage,
+        StorageCorruptionError,
+    )
+    from sprint.engine.workflows import validation
+
+    # (a) mode="search": sealed_searches[run_id] == results[run_id], zero duplicate SearchResult blobs,
+    #     SEALING RunRecord does not inline SearchResult or duplicate runtime_statistics.
+    storage = MemoryTaskStorage()
+    engine = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("AACA", [PROPOSED_V1]),
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(
+        task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    task = task.refresh()
+
+    search_res = task.optimize(
+        prog.program_id,
+        mode="search",
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        baseline_evaluation=None,
+    ).execute(control=ExecutionControl(run_id="s-dedup"))
+    assert search_res.run_id == "s-dedup"
+
+    seal_rev = storage.find_commit(task.task_id, "seal-search:s-dedup")
+    finish_rev = storage.find_commit(task.task_id, "finish:s-dedup")
+    assert seal_rev is not None and finish_rev is not None
+    sealed_repo = Repository(storage, task.task_id, seal_rev)
+    final_repo = Repository(storage, task.task_id, finish_rev)
+
+    sealed_ref = sealed_repo.root["sealed_searches"]["s-dedup"]
+    assert final_repo.root["sealed_searches"]["s-dedup"] == sealed_ref
+    assert final_repo.root["results"]["s-dedup"] == sealed_ref
+
+    raw_sealed_run = sealed_repo.get(sealed_repo.root["runs"]["s-dedup"])
+    assert raw_sealed_run.phase == "SEALING"
+    assert raw_sealed_run.partial.search is None
+    assert raw_sealed_run.partial.search_ref == sealed_ref
+    assert raw_sealed_run.partial.runtime_statistics is None
+
+    sealed_run_bytes = storage.read_object(task.task_id, sealed_repo.root["runs"]["s-dedup"])
+    sealed_search_bytes = storage.read_object(task.task_id, sealed_ref)
+    assert b"SearchResult" not in sealed_run_bytes
+    assert len(sealed_run_bytes) < len(sealed_search_bytes)
+
+    # Hydrated view at seal_rev transparently restores partial.search and partial.runtime_statistics.
+    hydrated_at_seal = Task.load(storage, task.task_id, revision=seal_rev).runs.get("s-dedup")
+    assert hydrated_at_seal.partial.search is not None
+    assert hydrated_at_seal.partial.search.run_id == "s-dedup"
+    assert hydrated_at_seal.partial.runtime_statistics is not None
+    assert (
+        hydrated_at_seal.partial.runtime_statistics
+        == hydrated_at_seal.partial.search.runtime_statistics
+    )
+
+    # (e) Pre-reservation collision on sealed_searches is rejected with zero writes or model calls.
+    collide_storage = MemoryTaskStorage()
+    collide_gateway = _make_gateway("AACA", [PROPOSED_V1])
+    collide_engine = SprintEngine(
+        storage=collide_storage,
+        gateway=collide_gateway,
+        runtime=RuntimeConfig(num_threads=1),
+    )
+    ctask = collide_engine.tasks.create(_build_task())
+    cprog = ctask.programs.create(
+        ctask.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    crepo = Repository(collide_storage, ctask.task_id)
+    sentinel_ref = crepo.put(())
+    crepo.root.setdefault("sealed_searches", {})["collide"] = sentinel_ref
+    crepo.commit(crepo.revision, commit_id="preexisting-seal")
+    ctask = ctask.refresh()
+    calls_before = collide_gateway._task_count
+    rev_before = ctask.revision
+    with pytest.raises(CommitConflictError) as exc_info:
+        ctask.optimize(
+            cprog.program_id,
+            mode="search",
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+            baseline_evaluation=None,
+        ).execute(control=ExecutionControl(run_id="collide"))
+    assert exc_info.value.identifier == "collide"
+    assert collide_gateway._task_count == calls_before
+    assert ctask.refresh().revision == rev_before
+    assert Repository(collide_storage, ctask.task_id).root["sealed_searches"]["collide"] == sentinel_ref
+
+    # (b) mode="run": seal-report does not re-inline SearchResult.
+    run_storage = MemoryTaskStorage()
+    run_engine = SprintEngine(
+        storage=run_storage,
+        gateway=_make_gateway("AACA" + "AAC" + "ABC", [PROPOSED_V1]),
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    rtask = run_engine.tasks.create(_build_task())
+    rprog = rtask.programs.create(
+        rtask.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    rtask = rtask.refresh()
+    rtask.optimize(
+        rprog.program_id,
+        mode="run",
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        baseline_evaluation=None,
+    ).execute(control=ExecutionControl(run_id="r-dedup"))
+
+    r_seal_ref = Repository(run_storage, rtask.task_id).root["sealed_searches"]["r-dedup"]
+    for cid in ("0", "1"):
+        rep_rev = run_storage.find_commit(rtask.task_id, f"seal-report:r-dedup:{cid}")
+        assert rep_rev is not None
+        rep_repo = Repository(run_storage, rtask.task_id, rep_rev)
+        raw_rep_run = rep_repo.get(rep_repo.root["runs"]["r-dedup"])
+        assert raw_rep_run.partial.search is None
+        assert raw_rep_run.partial.search_ref == r_seal_ref
+        rep_run_bytes = run_storage.read_object(rtask.task_id, rep_repo.root["runs"]["r-dedup"])
+        assert b"SearchResult" not in rep_run_bytes
+
+    # (c) CommitUnconfirmed on seal-search reconciles cleanly and preserves hydrated partial.search.
+    from sprint.engine._persistence import resolve_commit
+
+    uc_storage = MemoryTaskStorage()
+    orig_commit = uc_storage.commit_root
+    orig_find = uc_storage.find_commit
+    lost_commits: set[str] = set()
+    hide_find = False
+
+    def _lose_seal_ack(
+        task_id: str,
+        *,
+        expected_revision: int,
+        commit_id: str,
+        data: bytes,
+    ) -> int:
+        nonlocal hide_find
+        if commit_id == "seal-search:s-uc":
+            if commit_id not in lost_commits:
+                lost_commits.add(commit_id)
+                hide_find = True
+                orig_commit(
+                    task_id,
+                    expected_revision=expected_revision,
+                    commit_id=commit_id,
+                    data=data,
+                )
+            if hide_find:
+                raise RuntimeError("simulated lost ack")
+        return orig_commit(
+            task_id,
+            expected_revision=expected_revision,
+            commit_id=commit_id,
+            data=data,
+        )
+
+    def _hide_until_recovered(task_id: str, commit_id: str) -> int | None:
+        if hide_find and commit_id == "seal-search:s-uc":
+            return None
+        return orig_find(task_id, commit_id)
+
+    uc_storage.commit_root = _lose_seal_ack  # type: ignore[method-assign]
+    uc_storage.find_commit = _hide_until_recovered  # type: ignore[method-assign]
+    uc_engine = SprintEngine(
+        storage=uc_storage,
+        gateway=_make_gateway("AACA", [PROPOSED_V1]),
+        runtime=RuntimeConfig(num_threads=1),
+    )
+    utask = uc_engine.tasks.create(_build_task())
+    uprog = utask.programs.create(
+        utask.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    utask = utask.refresh()
+    with pytest.raises(CommitUnconfirmed):
+        utask.optimize(
+            uprog.program_id,
+            mode="search",
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+            baseline_evaluation=None,
+        ).execute(control=ExecutionControl(run_id="s-uc"))
+    hide_find = False
+    confirmed_rev = resolve_commit(uc_storage, utask.task_id, "seal-search:s-uc")
+    assert confirmed_rev is not None
+    uc_hydrated = Task.load(uc_storage, utask.task_id, revision=confirmed_rev).runs.get("s-uc")
+    assert uc_hydrated.status == "RUNNING"
+    assert uc_hydrated.partial.search is not None
+    assert uc_hydrated.partial.search.run_id == "s-uc"
+    assert uc_hydrated.partial.runtime_statistics is not None
+
+    # Tampered sealed_searches entry fails closed on Task.runs.get.
+    tamper_repo = Repository(uc_storage, utask.task_id)
+    tamper_repo.root["sealed_searches"]["s-uc"] = tamper_repo.put(())
+    tamper_repo.commit(tamper_repo.revision, commit_id="tamper-seal")
+    with pytest.raises(StorageCorruptionError, match="does not match"):
+        Task.load(uc_storage, utask.task_id).runs.get("s-uc")
+
+    # (d) Legacy inline PartialRunState (search set, search_ref=None, no sealed_searches key)
+    #     still passes _history and _sealed_search.
+    from sprint.engine._managed import PartialRunState
+
+    l_hist_storage = MemoryTaskStorage()
+    l_hist_engine = SprintEngine(
+        storage=l_hist_storage,
+        gateway=_make_gateway("AACA", [PROPOSED_V1]),
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    htask = l_hist_engine.tasks.create(_build_task())
+    hprog = htask.programs.create(
+        htask.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    htask = htask.refresh()
+    h_search = htask.optimize(
+        hprog.program_id,
+        mode="search",
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        baseline_evaluation=None,
+    ).execute(control=ExecutionControl(run_id="s-hist-src"))
+    h_src_repo = Repository(l_hist_storage, htask.task_id)
+    h_src_run = h_src_repo.get(h_src_repo.root["runs"]["s-hist-src"])
+    h_src_meta = h_src_repo.get(h_src_repo.root["run_metadata"]["s-hist-src"])
+    h_src_search = h_src_repo.get(h_src_repo.root["sealed_searches"]["s-hist-src"])
+    # Write a fresh inline seal-search:s-hist-legacy -> fail:s-hist-legacy history.
+    inline_repo = Repository(l_hist_storage, htask.task_id)
+    inline_base_rev = inline_repo.revision
+    inline_base_run = h_src_run.__class__(
+        run_id="s-hist-legacy",
+        mode="search",
+        status="RUNNING",
+        dataset_version=h_src_run.dataset_version,
+        program_id=h_src_run.program_id,
+        request_key="req-legacy",
+        revision=inline_base_rev,
+        phase="SEARCHING",
+    )
+    inline_meta = h_src_meta.__class__(
+        run_id="s-hist-legacy",
+        family_id=h_src_meta.family_id,
+        dataset_version=h_src_meta.dataset_version,
+        split="validation",
+        program_id=h_src_meta.program_id,
+        spec_id=h_src_meta.spec_id,
+        spec_digest=h_src_meta.spec_digest,
+        model_id=h_src_meta.model_id,
+        model_fingerprint=h_src_meta.model_fingerprint,
+        reflection_model_id=h_src_meta.reflection_model_id,
+        reflection_model_fingerprint=h_src_meta.reflection_model_fingerprint,
+    )
+    inline_repo.root["runs"]["s-hist-legacy"] = inline_repo.put(inline_base_run)
+    inline_repo.root["run_metadata"]["s-hist-legacy"] = inline_repo.put(inline_meta)
+    inline_repo.root["active"] = "s-hist-legacy"
+    rev_r = inline_repo.commit(inline_repo.revision, commit_id="reserve:s-hist-legacy")
+    inline_repo = Repository(l_hist_storage, htask.task_id, rev_r)
+    inline_search_obj = h_src_search.__class__(
+        run_id="s-hist-legacy",
+        candidates=h_src_search.candidates,
+        baseline_id=h_src_search.baseline_id,
+        optimizer_best_id=h_src_search.optimizer_best_id,
+        seed=h_src_search.seed,
+        iterations=h_src_search.iterations,
+        statistics=h_src_search.statistics,
+        runtime_statistics=h_search.runtime_statistics,
+        validation_dataset_version=h_src_search.validation_dataset_version,
+    )
+    inline_sealed = inline_base_run.__class__(
+        run_id="s-hist-legacy",
+        mode="search",
+        status="RUNNING",
+        dataset_version=h_src_run.dataset_version,
+        program_id=h_src_run.program_id,
+        partial=PartialRunState(search=inline_search_obj, runtime_statistics=h_search.runtime_statistics),
+        request_key="req-legacy",
+        revision=inline_base_rev,
+        phase="SEALING",
+    )
+    inline_repo.root["runs"]["s-hist-legacy"] = inline_repo.put(inline_sealed)
+    rev_s = inline_repo.commit(rev_r, commit_id="seal-search:s-hist-legacy")
+    inline_repo = Repository(l_hist_storage, htask.task_id, rev_s)
+    inline_failed = inline_sealed.__class__(
+        run_id="s-hist-legacy",
+        mode="search",
+        status="FAILED",
+        dataset_version=h_src_run.dataset_version,
+        program_id=h_src_run.program_id,
+        partial=PartialRunState(search=inline_search_obj, runtime_statistics=h_search.runtime_statistics),
+        request_key="req-legacy",
+        revision=inline_base_rev,
+        phase="SEALING",
+    )
+    inline_repo.root["runs"]["s-hist-legacy"] = inline_repo.put(inline_failed)
+    inline_repo.root["active"] = None
+    rev_f = inline_repo.commit(rev_s, commit_id="fail:s-hist-legacy")
+    final_inline_repo = Repository(l_hist_storage, htask.task_id, rev_f)
+    assert "s-hist-legacy" not in final_inline_repo.root.get("sealed_searches", {})
+    found_search, _, _ = validation._sealed_search(
+        final_inline_repo, "s-hist-legacy", h_src_run.dataset_version, require_success=False
+    )
+    assert found_search == inline_search_obj
+    # Public read view also returns inline partial.search unchanged.
+    assert (
+        Task.load(l_hist_storage, htask.task_id, revision=rev_f)
+        .runs.get("s-hist-legacy")
+        .partial.search
+        == inline_search_obj
+    )
 
 
 if __name__ == "__main__":

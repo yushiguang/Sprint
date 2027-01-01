@@ -57,7 +57,7 @@ def _check_wire_baseline(paths: HarnessPaths) -> list[str]:
     if not paths.wire_baseline_path.is_file():
         rel = paths.wire_baseline_path.relative_to(paths.repo_root).as_posix()
         return [
-            f"Missing v1 wire baseline file: {rel} (run harness generate to initialize it)"
+            f"Missing wire baseline file: {rel} (run harness generate to initialize it)"
         ]
     baseline = json.loads(paths.wire_baseline_path.read_text(encoding="utf-8"))
     current = extract_wire_snapshot(paths)
@@ -193,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen_p.add_argument(
         "--allow-breaking-wire-change",
         action="store_true",
-        help="Allow overwriting wire-types-v1.json even if an existing v1 wire ID was removed or renamed.",
+        help="Allow overwriting wire-types-v1.json even if an existing wire ID was removed or renamed.",
     )
 
     check_p = subparsers.add_parser(

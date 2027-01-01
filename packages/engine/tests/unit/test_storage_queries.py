@@ -11,6 +11,7 @@ from typing import Any
 import dspy
 import pytest
 
+from sprint.engine import SprintEngine
 from sprint.engine._contracts import ClassificationTarget, Dataset
 from sprint.engine._persistence import Repository
 from sprint.engine.results import (
@@ -171,6 +172,13 @@ class _MeteredAuthStorage:
 
     def find_commit(self, task_id: str, commit_id: str) -> int | None:
         return self.inner.find_commit(task_id, commit_id)
+
+    def list_tasks(
+        self, *, cursor: str | None = None, limit: int = 100
+    ) -> tuple[tuple[str, ...], str | None]:
+        if not self.allowed:
+            raise AccessDeniedError("list_tasks access revoked")
+        return self.inner.list_tasks(cursor=cursor, limit=limit)  # type: ignore[attr-defined]
 
 
 @pytest.fixture(params=["memory", "sqlite"])
@@ -721,3 +729,23 @@ def test_cursor_binding_rejects_mismatched_task_revision_scope_and_filters(
         task_r1.runs.list(limit=0)
     with pytest.raises(ValueError):
         task_r1.runs.list(limit=True)  # type: ignore[arg-type]
+
+
+def test_task_handle_lazy_reads_and_list_tasks(storage: _MeteredAuthStorage) -> None:
+    """SprintEngine without gateway lists tasks and reads lazily."""
+    _seed_rich_task(storage, "alpha-task")
+    _seed_rich_task(storage, "beta-task")
+
+    engine = SprintEngine(storage=storage)
+
+    listed = engine.tasks.list(limit=10)
+    assert set(listed.items) == {"alpha-task", "beta-task"}
+
+    # Read-only engine without gateway opens lazy revision-pinned Task handle (zero object pre-reads).
+    reads_before = storage.object_reads
+    handle = engine.tasks.get("alpha-task")
+    assert handle.task_id == "alpha-task"
+    assert handle.revision == 1
+    assert storage.object_reads == reads_before
+    assert handle.refresh().revision == 1
+

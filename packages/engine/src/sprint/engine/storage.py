@@ -1,13 +1,15 @@
 """Task storage protocol, persistence errors, and in-memory test adapter.
 
 Business applications implement :class:`TaskStorage` to back
-``OptimizationEngine`` tasks with their own database/object store and access
+``SprintEngine`` tasks with their own database/object store and access
 controls. The engine owns serialization, schema versioning, integrity checks,
 and catalog indexing on top of this protocol.
 """
 
 from __future__ import annotations
 
+import base64
+import json
 from threading import RLock
 from typing import Protocol, runtime_checkable
 
@@ -16,6 +18,7 @@ __all__ = [
     "CommitConflictError",
     "CommitUnconfirmed",
     "CursorError",
+    "ListableTaskStorage",
     "MemoryTaskStorage",
     "ObjectNotFoundError",
     "RevisionConflictError",
@@ -172,6 +175,36 @@ def _require_bytes(name: str, value: bytes) -> None:
         raise TypeError(f"{name} must be bytes")
 
 
+def _encode_task_list_cursor(after: str) -> str:
+    payload = json.dumps(
+        {"v": 2, "scope": "tasks", "after": after},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii")
+
+
+def _decode_task_list_cursor(cursor: str | None) -> str | None:
+    if cursor is None:
+        return None
+    if type(cursor) is not str or not cursor:
+        raise CursorError("Cursor must be a non-empty string")
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise CursorError("Malformed task list cursor") from exc
+    if type(data) is not dict or set(data.keys()) != {"v", "scope", "after"}:
+        raise CursorError("Task list cursor has invalid structure")
+    if data["v"] != 2 or data["scope"] != "tasks":
+        raise CursorError("Task list cursor does not match scope or version")
+    after = data["after"]
+    if type(after) is not str or not after.strip():
+        raise CursorError("Task list cursor 'after' must be a nonblank string")
+    return after
+
+
 @runtime_checkable
 class TaskStorage(Protocol):
     """Low-level storage protocol implemented by business adapters.
@@ -236,6 +269,20 @@ class TaskStorage(Protocol):
 
     def find_commit(self, task_id: str, commit_id: str) -> int | None:
         """Return the committed revision number for ``(task_id, commit_id)``, or ``None``."""
+        ...
+
+
+@runtime_checkable
+class ListableTaskStorage(Protocol):
+    """Optional :class:`TaskStorage` extension for tenant-transparent task discovery."""
+
+    def list_tasks(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> tuple[tuple[str, ...], str | None]:
+        """Return ``(task_ids, next_cursor)`` in deterministic sorted order."""
         ...
 
 
@@ -346,3 +393,19 @@ class MemoryTaskStorage:
             if not task_commits or commit_id not in task_commits:
                 return None
             return task_commits[commit_id][0]
+
+    def list_tasks(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> tuple[tuple[str, ...], str | None]:
+        _require_pos_int("limit", limit)
+        after = _decode_task_list_cursor(cursor)
+        with self._lock:
+            task_ids = sorted(tid for tid, roots in self._roots.items() if roots)
+        if after is not None:
+            task_ids = [tid for tid in task_ids if tid > after]
+        page = tuple(task_ids[:limit])
+        next_cursor = _encode_task_list_cursor(page[-1]) if len(task_ids) > limit else None
+        return page, next_cursor

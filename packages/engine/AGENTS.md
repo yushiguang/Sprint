@@ -4,7 +4,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) and [`CONTRIBUTING.md`](../../CONTR
 
 ## Package Facts
 
-- Distribution: `sprint-engine` (`0.1.0`), import path: `sprint.engine` (PEP 420 namespace: **no** `src/sprint/__init__.py`).
+- Distribution: `sprint-engine` (`0.2.0`), import path: `sprint.engine` (PEP 420 namespace: **no** `src/sprint/__init__.py`).
 - Runtime deps (`[project].dependencies`): strictly `dspy==3.5.1` and `gepa==0.1.4`. **Never** add dev/harness deps here.
 - Dev/harness deps (`[dependency-groups].dev`): `build`, `mypy`, `pytest`, `ruff`, `griffe`, `import-linter`, `jsonschema`, `pyyaml`.
 - Impact-routing index: [`../../architecture/generated/agent-index.json`](../../architecture/generated/agent-index.json). Check your target file there **before** editing to see its `module_id`, `layer`, applicable `INV-*` invariants, `primary_tests`, and exported symbols.
@@ -42,7 +42,7 @@ uv run --directory packages/engine python ../../tools/harness/cli.py check --bas
 
 - **Test-split isolation (`INV-001`, `INV-013`)**: Held-out test split must never enter search or reflection. Search validation evidence is strictly scoped to the validation split.
 - **Gold label exclusion (`INV-002`)**: Examples declare explicit `.with_inputs(...)`; gold labels are restricted to scoring.
-- **v1 wire compatibility (`INV-003`, `INV-015`)**: Persisted v1 wire type IDs (including `classification_engine.*` tags tracked in `architecture/generated/wire-types-v1.json`) are immutable. Use safe allowlisted JSON-only serialization.
+- **Persisted wire compatibility (`INV-003`, `INV-015`)**: Persisted wire type IDs (114 types, `schema_version=2`, `obj:v2:`, tracked in `architecture/generated/wire-types-v1.json`) are immutable without an explicit migration ADR and `--allow-breaking-wire-change`. Use safe allowlisted JSON-only serialization.
 - **Concurrency & commit safety (`INV-004`, `INV-005`, `INV-012`)**: Validate `expected_revision`; handle `CommitUnconfirmed` via `resolve_commit` with the same `run_id`; keep cancellation vs committed results consistent.
-- **Evaluation & isolation (`INV-006`, `INV-007`, `INV-008`, `INV-009`, `INV-010`, `INV-014`)**: Isolate search/reflection traces, enforce strict output schemas and distinguish invalid output from model errors, keep online vs replay scoring parity, enforce evidence digests, keep multi-process program restoration, and isolate per-thread DSPy context.
+- **Evaluation & isolation (`INV-006`, `INV-007`, `INV-008`, `INV-009`, `INV-010`, `INV-014`)**: Isolate search/reflection traces (and keep reflection independent of `InferenceSpec`), enforce strict output schemas and distinguish invalid output from model errors, keep online vs stateless `DatasetEvaluator.evaluate_predictions` scoring parity, enforce `model_fingerprint` evidence digests, keep multi-process program restoration, and isolate per-thread DSPy context.
 - **Public API boundary (`INV-011`)**: Only export intended symbols via `__all__` and documented public submodules (`architecture/generated/api-snapshot.json`). Keep internal `_*.py` modules private.

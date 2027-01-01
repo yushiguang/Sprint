@@ -12,7 +12,7 @@ import dspy
 from . import metrics as _metrics
 from ._contracts import ClassificationTarget, EvaluationDataset
 from .metrics import EvaluationAccumulator, EvaluationReport, EvaluationStatistics
-from .results import PredictionRecord, PredictionStatus
+from .results import PredictionRecord, PredictionStatus, TargetSignal
 from .sample_sets import (
     _parse_search_ref,
     _require_nonblank,
@@ -31,6 +31,8 @@ class SearchEvidence:
     dataset_version: str
     records: tuple[PredictionRecord, ...]
     source_ref: str
+    program_id: str | None = None
+    model_fingerprint: str | None = None
 
     # Search candidates lack independent family provenance, even across runs.
     family_id: ClassVar[str] = "search"
@@ -40,6 +42,10 @@ class SearchEvidence:
         if _parse_search_ref(self.source_ref) != (self.run_id, self.candidate_id):
             raise ValueError("search source_ref does not match run_id and candidate_id")
         _require_nonblank(self.dataset_version, "dataset_version")
+        if self.program_id is not None:
+            _require_nonblank(self.program_id, "program_id")
+        if self.model_fingerprint is not None:
+            _require_nonblank(self.model_fingerprint, "model_fingerprint")
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,33 @@ def _opt_float_close(a: float | None, b: float | None) -> bool:
     if a is None or b is None:
         return a is b
     return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+
+
+def _validate_record_shape(record: PredictionRecord, candidate_id: str) -> None:
+    """Check wire field types before equality (StrEnum == str and bool == int)."""
+    if not isinstance(record, PredictionRecord):
+        raise TypeError("expected PredictionRecord")
+    if type(record.candidate_id) is not str or record.candidate_id != candidate_id:
+        raise ValueError("record candidate_id mismatch")
+    _require_nonblank(record.sample_id, "record.sample_id")
+    if type(record.status) is not PredictionStatus:
+        raise ValueError("record status must be a PredictionStatus")
+    if not all(isinstance(m, Mapping) for m in (
+        record.entity_ids, record.gold, record.predicted, record.target_scores,
+    )):
+        raise ValueError("invalid record mappings")
+    if not all(type(v) in (int, float) and 0 <= v <= 1
+               for v in (record.score, *record.target_scores.values())):
+        raise ValueError("invalid score or target_scores")
+    if not isinstance(record.call_ids, tuple) or any(type(v) is not str for v in record.call_ids):
+        raise ValueError("invalid record call_ids")
+    if record.rationale is not None and type(record.rationale) is not str:
+        raise ValueError("invalid record rationale")
+    if record.signals is not None and (
+        not isinstance(record.signals, Mapping)
+        or any(not isinstance(v, TargetSignal) for v in record.signals.values())
+    ):
+        raise ValueError("invalid record signals")
 
 
 def _verify_report_summary(
@@ -219,10 +252,18 @@ def align_sources(
     examples_by_id: Mapping[str, dspy.Example],
     targets: Sequence[ClassificationTarget],
     sources: Sequence[EvidenceSource | SearchEvidence],
+    *,
+    expected_program_id: str | None = None,
+    expected_model_fingerprint: str | None = None,
 ) -> tuple[_AlignedSource, ...]:
     aligned: list[_AlignedSource] = []
     seen_report_keys: set[tuple[str, str]] = set()
     expected_count = len(examples_by_id)
+
+    if expected_program_id is not None:
+        _require_nonblank(expected_program_id, "expected_program_id")
+    if expected_model_fingerprint is not None:
+        _require_nonblank(expected_model_fingerprint, "expected_model_fingerprint")
 
     if dataset.split == "validation" and not sources:
         raise ValueError("validation split requires persisted search evidence")
@@ -248,6 +289,19 @@ def align_sources(
                 f"source {report_key!r} dataset_version {evidence.dataset_version!r} "
                 f"does not match dataset version {dataset.version!r}"
             )
+        if expected_program_id is not None and source.program_id != expected_program_id:
+            raise ValueError(
+                f"source {report_key!r} program_id {source.program_id!r} "
+                f"does not match expected program_id {expected_program_id!r}"
+            )
+        if (
+            expected_model_fingerprint is not None
+            and source.model_fingerprint != expected_model_fingerprint
+        ):
+            raise ValueError(
+                f"source {report_key!r} model_fingerprint {source.model_fingerprint!r} "
+                f"does not match expected model_fingerprint {expected_model_fingerprint!r}"
+            )
         if isinstance(source, SearchEvidence):
             records = source.records
             if len(records) != expected_count:
@@ -262,13 +316,7 @@ def align_sources(
 
         records_by_id: dict[str, PredictionRecord] = {}
         for rec in records:
-            if not isinstance(rec, PredictionRecord):
-                raise TypeError("expected PredictionRecord")
-            if rec.candidate_id != candidate_id:
-                raise ValueError(
-                    f"record for sample {rec.sample_id!r} has candidate_id {rec.candidate_id!r}, "
-                    f"expected {candidate_id!r}"
-                )
+            _validate_record_shape(rec, candidate_id)
             if rec.sample_id not in examples_by_id:
                 raise ValueError(
                     f"record references unknown sample_id {rec.sample_id!r} in source {report_key!r}"

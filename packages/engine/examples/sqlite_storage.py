@@ -6,6 +6,8 @@ suites, not a production multi-tenant database deployment.
 
 from __future__ import annotations
 
+import base64
+import json
 import sqlite3
 from pathlib import Path
 from threading import RLock
@@ -13,6 +15,7 @@ from typing import Self
 
 from sprint.engine.storage import (
     CommitConflictError,
+    CursorError,
     ObjectNotFoundError,
     RevisionConflictError,
 )
@@ -38,6 +41,36 @@ def _require_pos_int(name: str, value: int) -> None:
 def _require_bytes(name: str, value: bytes) -> None:
     if not isinstance(value, bytes):
         raise TypeError(f"{name} must be bytes")
+
+
+def _encode_task_list_cursor(after: str) -> str:
+    payload = json.dumps(
+        {"v": 2, "scope": "tasks", "after": after},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii")
+
+
+def _decode_task_list_cursor(cursor: str | None) -> str | None:
+    if cursor is None:
+        return None
+    if type(cursor) is not str or not cursor:
+        raise CursorError("Cursor must be a non-empty string")
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise CursorError("Malformed task list cursor") from exc
+    if type(data) is not dict or set(data.keys()) != {"v", "scope", "after"}:
+        raise CursorError("Task list cursor has invalid structure")
+    if data["v"] != 2 or data["scope"] != "tasks":
+        raise CursorError("Task list cursor does not match scope or version")
+    after = data["after"]
+    if type(after) is not str or not after.strip():
+        raise CursorError("Task list cursor 'after' must be a nonblank string")
+    return after
 
 
 class SQLiteStorage:
@@ -235,6 +268,31 @@ class SQLiteStorage:
                 (task_id, commit_id),
             ).fetchone()
             return int(row[0]) if row is not None else None
+
+    def list_tasks(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> tuple[tuple[str, ...], str | None]:
+        _require_pos_int("limit", limit)
+        after = _decode_task_list_cursor(cursor)
+        with self._lock:
+            if after is None:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT task_id FROM roots ORDER BY task_id ASC LIMIT ?",
+                    (limit + 1,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT task_id FROM roots "
+                    "WHERE task_id > ? ORDER BY task_id ASC LIMIT ?",
+                    (after, limit + 1),
+                ).fetchall()
+        task_ids = [str(row[0]) for row in rows]
+        page = tuple(task_ids[:limit])
+        next_cursor = _encode_task_list_cursor(page[-1]) if len(task_ids) > limit else None
+        return page, next_cursor
 
 
 if __name__ == "__main__":

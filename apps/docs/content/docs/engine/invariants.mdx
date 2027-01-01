@@ -19,7 +19,7 @@ description: 由 Layered SSOT 自动投影的 INV-001..INV-015 硬不变量目�
 | --- | --- | --- |
 | **分层依赖契约 (`import-linter`)** | `packages/engine/pyproject.toml` | 强制执行 8 条 `forbidden` 依赖契约，禁止新增跨层逆向依赖；仅允许 Issue `#11` 追踪的存量循环依赖白名单。 |
 | **公共 API 快照 (`Griffe`)** | `tools/harness/api_snapshot.py` | 持续生成 `architecture/generated/api-snapshot.json`，并在 `--base-ref <git-ref>` 下检查公共 API 破坏性变更。 |
-| **v1 线协议守卫 (`wire-types-v1`)** | `tools/harness/wire_guard.py` | 锁定 `architecture/generated/wire-types-v1.json` 中的 103 项 v1 持久化类型标识（`INV-003`）；未经迁移 ADR 与 `--allow-breaking-wire-change` 拒绝删除或重命名。 |
+| **v2 线协议守卫 (`wire-guard`)** | `tools/harness/wire_guard.py` | 按 ADR-0002 及 ADR-0004–0006 锁定 Schema v2 持久化类型标识（`INV-003`）；未经迁移 ADR 与 `--allow-breaking-wire-change` 拒绝删除或重命名。 |
 | **Code ↔ Registry ↔ LikeC4 守卫** | `tools/harness/likec4_guard.py` | 校验 `modules.yaml` 的 100% 文件覆盖率、每个 `likec4_id` 在 `model/*.c4` 中存在，且领域依赖边与 `allowed_dependencies` 严格一致。 |
 | **统一校验入口 (`cli.py check`)** | `tools/harness/cli.py` | 一次性执行 Schema 校验、文件覆盖率、`pytest --collect-only` 节点存在性、线协议守卫、LikeC4 对齐、`import-linter` 与生成视图新鲜度比对。 |
 

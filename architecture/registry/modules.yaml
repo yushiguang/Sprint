@@ -4,8 +4,9 @@ modules:
   - id: storage
     name: 契约与持久化存储
     description: >-
-      共享不可变契约、预测与搜索结果类型、TaskStorage 协议、支持 CAS 提交的
-      v1 白名单 JSON 编解码持久化，以及按修订版本固定的只读 TaskView 查询门面。
+      共享不可变契约（含 InferenceSpec 与 Program）、预测与搜索结果类型、TaskStorage /
+      ListableTaskStorage 协议、CAS 提交、Schema v2 JSON 编解码与 Harness 共用的显式类型准入表，
+      以及按修订版本固定的惰性 OO Task 句柄门面。
     layer: foundation
     likec4_id: sprint_engine.storage
     paths:
@@ -13,6 +14,7 @@ modules:
       - packages/engine/src/sprint/engine/results.py
       - packages/engine/src/sprint/engine/storage.py
       - packages/engine/src/sprint/engine/_persistence.py
+      - packages/engine/src/sprint/engine/_wire_types.py
       - packages/engine/src/sprint/engine/tasks.py
     public_modules:
       - sprint.engine.results
@@ -27,14 +29,16 @@ modules:
   - id: runtime
     name: 执行运行时与网关
     description: >-
-      单次执行的 ExecutionControl 生命周期、协作式取消、按线程隔离的 DSPy
-      上下文、LM 惰性插桩、带版本号的执行事件与进度快照，以及网关绑定和按
-      attempt 去重的用量统计。
+      单次执行的 ExecutionControl 生命周期、协作式取消、按线程隔离的 DSPy 上下文、
+      宿主注入的 ModelGateway 协议与类型（describe/complete、ModelCapabilities、
+      InferenceSpec 校验与指纹计算、TokenUsage、逻辑请求与 attempt 汇总），
+      以及内部 DSPy BaseLM 桥接与带版本号的执行事件和进度快照。
     layer: runtime
     likec4_id: sprint_engine.runtime
     paths:
       - packages/engine/src/sprint/engine/events.py
       - packages/engine/src/sprint/engine/gateway.py
+      - packages/engine/src/sprint/engine/_gateway_bridge.py
       - packages/engine/src/sprint/engine/_runtime.py
     public_modules:
       - sprint.engine.events
@@ -44,12 +48,14 @@ modules:
     primary_tests:
       - packages/engine/tests/unit/test_runtime.py
       - packages/engine/tests/unit/test_runtime_gateway.py
+      - packages/engine/tests/unit/test_model_gateway.py
 
   - id: core
     name: 程序、资产与数据治理
     description: >-
-      分类程序规范与严格受控的 JSON Adapter（不向响应 schema 暴露解析默认值）、
-      安全的程序资产序列化与跨进程恢复、带分组与指纹隔离的数据集快照及对照库校验，
+      三层正交领域模型中的分类规则规范（ClassificationSpec / SpecContract /
+      SpecDefinition）与严格受控的 JSON Adapter（不向响应 schema 暴露解析默认值）、
+      安全资产序列化与跨进程恢复、带分组与指纹隔离的数据集快照及对照库校验，
       以及不触发模型推理的离线数据质量预检。
     layer: domain
     likec4_id: sprint_engine.core
@@ -74,8 +80,8 @@ modules:
   - id: evaluation
     name: 评分与独立评价
     description: >-
-      单目标与多目标分类评分及聚合、评价目标与指标报告、顺序无关记录摘要与
-      报告对比，以及单样本评价、零 LM 调用的离线历史预测回放和有界批并发
+      单目标与多目标分类评分及聚合、评价目标与指标报告、顺序无关记录摘要与报告对比，
+      复用验证记录的零 LM 离线核验，以及单样本评价、离线历史预测回放和有界批并发
       DatasetEvaluator。
     layer: domain
     likec4_id: sprint_engine.evaluation
@@ -124,14 +130,16 @@ modules:
   - id: optimization
     name: 优化器与搜索集成
     description: >-
-      反馈提供者、对照样本检索及优化器内部集成层（包含提案生成、诊断隔离、
-      回调与停止控制、并发批次失败快速取消、验证事件采集合并等）。当前内置
-      dspy.GEPA 作为默认优化器实现之一，领域语义本身不与 GEPA 强绑定。
+      反馈提供者、对照样本检索及优化器内部集成层（包含提案生成、诊断隔离、回调与
+      停止控制、并发批次失败快速取消、种子验证复用与验证事件采集合并）。内置适配器
+      复用官方 GEPAEngine.run，按 max_metric_calls 在分派前整批限制新增样本评分，
+      领域语义本身不与 GEPA 强绑定。
     layer: integration
     likec4_id: sprint_engine.optimization
     paths:
       - packages/engine/src/sprint/engine/feedback.py
       - packages/engine/src/sprint/engine/_integrations/__init__.py
+      - packages/engine/src/sprint/engine/_integrations/budget.py
       - packages/engine/src/sprint/engine/_integrations/callbacks.py
       - packages/engine/src/sprint/engine/_integrations/capture.py
       - packages/engine/src/sprint/engine/_integrations/gepa.py
@@ -150,22 +158,29 @@ modules:
   - id: engine
     name: 引擎入口与工作流编排
     description: >-
-      sprint.engine 顶层公共门面（__init__.py）与 OptimizationEngine 编排器，
-      组合搜索、独立评价、离线回放、诊断、人工复核与补样工作流、幂等持久化执行，
-      以及封存的搜索验证预测存储。
+      sprint.engine 顶层公共门面（__init__.py）、SprintEngine（含 TaskRegistry）、
+      两阶段同步 Plan -> execute() 的只读预检与输入快照、模型能力与修订绑定、
+      Scope I 基线复用与诊断共用的历史证据核验、搜索候选与验证摘要封存，
+      以及评价、比较、诊断、复核与补样的幂等编排和取消裁决。
     layer: workflow
     likec4_id: sprint_engine.engine
     paths:
       - packages/engine/src/sprint/engine/__init__.py
       - packages/engine/src/sprint/engine/_engine.py
       - packages/engine/src/sprint/engine/_managed.py
+      - packages/engine/src/sprint/engine/plans.py
       - packages/engine/src/sprint/engine/workflows/__init__.py
+      - packages/engine/src/sprint/engine/workflows/_bindings.py
+      - packages/engine/src/sprint/engine/workflows/_preparation.py
+      - packages/engine/src/sprint/engine/workflows/_publication.py
+      - packages/engine/src/sprint/engine/workflows/baseline_reuse.py
       - packages/engine/src/sprint/engine/workflows/evaluation.py
       - packages/engine/src/sprint/engine/workflows/optimization.py
       - packages/engine/src/sprint/engine/workflows/samples.py
       - packages/engine/src/sprint/engine/workflows/validation.py
     public_modules:
       - sprint.engine
+      - sprint.engine.plans
     allowed_dependencies:
       - storage
       - runtime
@@ -175,5 +190,12 @@ modules:
       - optimization
     primary_tests:
       - packages/engine/tests/workflows/test_acceptance.py
+      - packages/engine/tests/workflows/test_baseline_reuse.py
+      - packages/engine/tests/workflows/test_classification_parity.py
+      - packages/engine/tests/workflows/test_execution_bindings.py
+      - packages/engine/tests/workflows/test_gepa_budget_interruption.py
       - packages/engine/tests/workflows/test_managed.py
+      - packages/engine/tests/workflows/test_offline_cancellation.py
       - packages/engine/tests/workflows/test_persisted.py
+      - packages/engine/tests/workflows/test_plan_preparation.py
+      - packages/engine/tests/workflows/test_v2_program_bindings.py

@@ -20,6 +20,9 @@ invariants:
       - tests/workflows/test_acceptance.py::test_run_end_to_end_workflow_requests_reports_comparison_and_no_leakage
       - tests/workflows/test_managed.py::test_holdout_rejects_rows_used_in_earlier_search
       - tests/workflows/test_managed.py::test_optimize_run_rejects_missing_test_split_before_reservation
+      - tests/workflows/test_plan_preparation.py::test_invalid_preparation_never_writes[no-test]
+      - tests/workflows/test_plan_preparation.py::test_run_charges_seed_once_and_tests_all_three_candidates[reuse]
+      - tests/workflows/test_baseline_reuse.py::test_real_test_excluded_from_reuse
 
   - id: INV-002
     title: 金标与保留字段严禁进入模型输入且强制分组隔离
@@ -33,6 +36,7 @@ invariants:
       - core
       - evaluation
       - diagnostics
+      - engine
     enforcement_type: pytest
     verification_tests:
       - tests/unit/test_program_data.py::test_validate_dataset_rejects_sample_id_and_label_boundary_violations
@@ -40,25 +44,37 @@ invariants:
       - tests/unit/test_evaluation_dataset.py::test_dataset_validation_rejects_missing_ids_duplicates_group_by_and_label_leak
       - tests/unit/test_diagnostic_sample_sets.py::test_prepare_next_snapshot_normalized_input_leak_rejected
       - tests/unit/test_quality.py::test_invalid_gold_does_not_mask_isolation_errors_on_the_same_row
+      - tests/workflows/test_plan_preparation.py::test_add_samples_validates_the_proposed_snapshot[gold]
+      - tests/workflows/test_plan_preparation.py::test_add_samples_validates_the_proposed_snapshot[group-leak]
+      - tests/workflows/test_classification_parity.py::test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay
 
   - id: INV-003
-    title: v1 存储线协议类型标识不可变
+    title: Schema v2 存储线协议类型标识不可变
     severity: critical
     statement: >-
-      已持久化的 v1 schema 线协议类型标识（_WIRE_PACKAGE = "classification_engine"、
-      SCHEMA_VERSION = 1、OBJECT_REF_PREFIX = "obj:v1:"、TYPE_TAG = "__ce_type__"
-      及白名单内建/数据类线协议名）必须保持不可变，确保历史 v1 任务在包名或内部模块
-      重构后无需迁移即可直接读取。
+      Per ADR-0002，v0.2 升级至干净的 Schema v2 线协议（_WIRE_PACKAGE = "sprint.engine"、
+      SCHEMA_VERSION = 2、OBJECT_REF_PREFIX = "obj:v2:"、TYPE_TAG = "__sprint_type__"）
+      并显式拒绝历史 v1 载荷。编解码器与 Harness 共用显式准入表，ADR-0003 批准排除五个
+      误收的运行时类型，ADR-0004 批准移除 ReplayPlan，ADR-0005 批准将 TaskDefinition
+      字段 seed_program_id 替换为 seed_spec_id，ADR-0006 批准将 ModelProfile 替换为
+      InferenceSpec、准入 TokenUsage、移除根映射 models 并将模型引用与指纹字段统一为
+      model_id / model_fingerprint。其余白名单内建/数据类/枚举的 Schema v2 线协议类型标识
+      与字段必须保持不可变，未经新 ADR 与 --allow-breaking-wire-change 不得删除或重命名。
     rationale: >-
-      v1 类型标识直接参与记录摘要、对象信封和幂等性校验；重命名或删除会破坏既有
-      持久化数据的向后兼容性。
+      Schema v2 类型标识直接参与记录摘要、对象信封和幂等性校验；静默重命名或删除会
+      破坏持久化任务的可读性与完整性校验。
     affected_modules:
       - storage
     enforcement_type: both
     verification_tests:
-      - tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[value0]
-      - tests/unit/test_storage_codec.py::test_namespace_rename_preserves_v1_type_ids[VALID]
+      - tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[value0]
+      - tests/unit/test_storage_codec.py::test_schema_v2_wire_roundtrip_and_rejects_v1[VALID]
       - tests/unit/test_storage_codec.py::test_real_sibling_domain_dataclasses_roundtrip_without_extra_types
+      - tests/unit/test_storage_codec.py::test_inference_spec_and_program_roundtrip_and_validation
+      - tests/unit/test_storage_codec.py::test_wire_admission_requires_canonical_identity_and_kind
+      - tests/unit/test_storage_codec.py::test_wire_admission_keeps_metering_and_search_values
+      - tests/unit/test_storage_codec.py::test_unlisted_wire_id_rejected_before_module_import
+      - tests/workflows/test_v2_program_bindings.py::test_fingerprint_isolates_inference_revision_and_response_schema
     static_checks:
       - harness:wire-types-v1
 
@@ -67,6 +83,7 @@ invariants:
     severity: critical
     statement: >-
       所有任务变更必须基于 CAS 修订号锁定，在提交前拒绝悬空引用或跨任务引用，
+      预留前拦截已知键冲突，封存时不得覆盖历史资产、证据或数据版本，
       在 mark_interrupted 后拦截陈旧 worker，并在确认丢失时向上传播 CommitUnconfirmed，
       不得静默更换 run_id 重跑或掩盖字节冲突。
     rationale: >-
@@ -83,6 +100,17 @@ invariants:
       - tests/unit/test_storage.py::test_commit_recovery_detects_conflicting_bytes[sqlite_file]
       - tests/workflows/test_managed.py::test_commit_unconfirmed_on_finish_propagates_and_recovers_without_rerun
       - tests/workflows/test_managed.py::test_mark_interrupted_authorization_and_stale_worker_fencing
+      - tests/workflows/test_managed.py::test_two_stage_plan_execute_sync_and_invalid_plan_rejection
+      - tests/unit/test_storage_queries.py::test_task_handle_lazy_reads_and_list_tasks[memory]
+      - tests/workflows/test_baseline_reuse.py::test_collision_rejected_before_reservation[programs]
+      - tests/workflows/test_baseline_reuse.py::test_collision_rejected_before_reservation[specs]
+      - tests/workflows/test_baseline_reuse.py::test_collision_rejected_before_reservation[validation_records]
+      - tests/workflows/test_plan_preparation.py::test_invalid_preparation_never_writes[overwrite-reviewed-version]
+      - tests/workflows/test_plan_preparation.py::test_plans_keep_the_task_storage_even_when_revision_and_keys_match[optimize-after-plan]
+      - tests/workflows/test_plan_preparation.py::test_plans_keep_the_task_storage_even_when_revision_and_keys_match[append-after-plan]
+      - tests/workflows/test_plan_preparation.py::test_param_specs_preflight_rejects_unsupported_or_out_of_range_inference[evaluate-temp-out-of-range]
+      - tests/workflows/test_plan_preparation.py::test_param_specs_preflight_rejects_unsupported_or_out_of_range_inference[optimize-unsupported-seed]
+      - tests/workflows/test_offline_cancellation.py::test_lost_ack_preserves_commit_unconfirmed_and_blocks_cancel[compare]
 
   - id: INV-005
     title: 取消判定与已提交结果严格一致（含并发中止隔离）
@@ -110,6 +138,14 @@ invariants:
       - tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[None]
       - tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[BudgetExceededError]
       - tests/contracts/test_search_capture.py::test_parallel_abort_isolates_inflight_request[RuntimeError]
+      - tests/workflows/test_offline_cancellation.py::test_pre_cancelled_plan_never_stages_or_commits[compare]
+      - tests/workflows/test_offline_cancellation.py::test_cancel_during_staging_never_publishes[diagnose]
+      - tests/workflows/test_offline_cancellation.py::test_cancel_inside_cas_is_too_late[apply_reviews]
+      - tests/workflows/test_offline_cancellation.py::test_bound_control_cannot_be_reused_even_for_same_commit[add_samples]
+      - tests/contracts/test_search_capture.py::test_cancel_or_host_error_wins_over_insufficient_validation_budget[None]
+      - tests/workflows/test_gepa_budget_interruption.py::test_cancelled_batch_only_reports_completed_scores[True-True]
+      - tests/workflows/test_gepa_budget_interruption.py::test_cancelled_batch_only_reports_completed_scores[False-False]
+      - tests/workflows/test_execution_bindings.py::test_rejected_search_key_closes_control_without_publishing_failure[search]
 
   - id: INV-006
     title: 搜索追踪与反思诊断信息严格隔离
@@ -118,6 +154,9 @@ invariants:
       分类感知的反思提案器在向反思 LM 暴露记录前，必须递归过滤内部/非契约诊断字段
       （包括命名置信度与自定义分数字段），将内部诊断与定向指令修改分离，同时保留
       原始记录与多模态 DSPy 图像输入，并拦截不一致/未归一化的输出及解释泄漏。
+      反思请求必须使用 response_format="text" 且 response_schema=None，严禁向反思
+      LM 暴露或由其修改 InferenceSpec 或 model_id，派生子 Program 必须原样继承基线
+      Program 的 (model_id, inference)。
     rationale: >-
       未过滤的诊断元数据会把禁止信号泄漏到生成指令中，而原地改写原始记录会破坏
       审计追溯能力。
@@ -129,8 +168,11 @@ invariants:
       - tests/contracts/test_gepa_reflection_feedback.py::test_reflection_separates_diagnosis_from_targeted_edits_and_filters_custom_score
       - tests/contracts/test_gepa_reflection_feedback.py::test_reflection_disable_guidance_keeps_contract_and_filtering
       - tests/contracts/test_gepa_reflection_feedback.py::test_reflection_recursively_filters_nested_diagnostics_preserving_images
+      - tests/contracts/test_gepa_reflection_feedback.py::test_reflection_preserves_multimodal_dspy_image_inputs
       - tests/contracts/test_gepa_reflection_feedback.py::test_reflection_rejects_inconsistent_and_unnormalized_outputs
       - tests/contracts/test_gepa_reflection_feedback.py::test_feedback_reexports_data_contrast_types_and_guards_explanation
+      - tests/contracts/test_gepa_reflection_feedback.py::test_reflection_request_excludes_inference_spec_and_model_id_inv_006
+      - tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation
 
   - id: INV-007
     title: 严格输出解析与无效输出/模型故障分离
@@ -159,7 +201,10 @@ invariants:
       - tests/contracts/test_reference.py::test_literal_invalid_business_label_does_not_collide_with_invalid_status
       - tests/contracts/test_gepa_search.py::test_search_guard_surfaces_swallowed_metric_exception
       - tests/contracts/test_gepa_search.py::test_search_guard_surfaces_program_exception_before_metric
-      - tests/unit/test_runtime_gateway.py::test_swallowed_gateway_fatal_error_raised_at_check_and_concurrent_lazy_bind_once
+      - tests/unit/test_model_gateway.py::test_supports_response_schema_true_vs_false_and_malformed_json_scores_format_error
+      - tests/unit/test_model_gateway.py::test_reflection_role_excludes_response_format_and_sends_text
+      - tests/unit/test_model_gateway.py::test_gateway_error_aborts_and_cancelled_raises_execution_cancelled
+      - tests/workflows/test_plan_preparation.py::test_creation_rejects_predictor_override_before_first_put
 
   - id: INV-008
     title: 在线评价与离线历史回放计分完全一致
@@ -167,12 +212,13 @@ invariants:
     statement: >-
       在相同 EvaluationPolicy 下，在线执行评价与离线回放归一化预测必须得到完全相同
       的单样本得分、聚合统计、零分母未定义规则及顺序无关记录摘要，且离线回放不得触发
-      任何 LM 请求。
+      任何 LM 请求。复用前须离线核验每行得分、均值、稀疏目标与封存摘要。
     rationale: >-
       计分一致性保证了历史审计、回归基线和跨运行对比反映真实程序差异，而非评价器漂移。
     affected_modules:
       - evaluation
       - storage
+      - engine
     enforcement_type: pytest
     verification_tests:
       - tests/contracts/test_reference.py::test_exhaustive_1728_evaluate_predictions_against_oracle
@@ -181,6 +227,11 @@ invariants:
       - tests/unit/test_evaluation_metrics.py::test_records_digest_order_independent_includes_signals_and_checked_by_compare_reports
       - tests/unit/test_evaluation_dataset.py::test_program_evaluation_roundtrip_to_replay_and_engine_internal_evaluate
       - tests/unit/test_runtime.py::test_public_replay_preserves_value_errors_and_zero_lm_requests
+      - tests/workflows/test_baseline_reuse.py::test_reused_records_offline_scoring_and_objective_parity
+      - tests/workflows/test_baseline_reuse.py::test_independent_proof_fails_closed_and_retains_auto_warnings[metadata_digest]
+      - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[objectives]
+      - tests/workflows/test_classification_parity.py::test_gateway_classification_matches_managed_fresh_reuse_and_offline_replay
+      - tests/workflows/test_v2_program_bindings.py::test_fingerprint_isolates_inference_revision_and_response_schema
 
   - id: INV-009
     title: 诊断证据摘要校验与人工裁决成员归属约束
@@ -195,6 +246,7 @@ invariants:
     affected_modules:
       - diagnostics
       - core
+      - engine
     enforcement_type: pytest
     verification_tests:
       - tests/unit/test_diagnostics.py::test_external_records_digest_rejects_swapped_records_across_runs
@@ -204,6 +256,11 @@ invariants:
       - tests/unit/test_search_diagnostics.py::test_search_record_alignment[changes4-gold mismatch]
       - tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[eval-run-reference0]
       - tests/unit/test_search_diagnostics.py::test_validation_error_explains_both_reference_formats[search:run:0-search:run:0]
+      - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[equal_score_swap]
+      - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[ambiguous]
+      - tests/workflows/test_baseline_reuse.py::test_search_requires_original_finish_and_both_sealed_roles[swapped_roles]
+      - tests/workflows/test_plan_preparation.py::test_invalid_preparation_never_writes[held-out-review]
+      - tests/workflows/test_plan_preparation.py::test_valid_review_preserves_the_original_snapshot
 
   - id: INV-010
     title: 多进程程序恢复兼容性
@@ -211,7 +268,7 @@ invariants:
     statement: >-
       导出的程序资产必须在全新的 Python 子进程中无闭包依赖地恢复出一致的候选状态，
       在调用自定义工厂前先校验标准规范和可信工厂参数绑定，并支持仅凭 task_id 重开完整
-      任务生命周期。
+      任务生命周期。Program 内嵌 (model_id, inference)，无需网关即可跨进程读取恢复。
     rationale: >-
       搜索候选与持久化任务需在独立 worker 和服务进程间传递；静默状态不一致会使离线
       评价证据失效。
@@ -224,7 +281,13 @@ invariants:
       - tests/unit/test_program_assets.py::test_standard_spec_definition_roundtrip_and_incompatibility_checks
       - tests/unit/test_program_assets.py::test_restore_program_rejects_conflicting_factory_kwargs_before_invoking_factory
       - tests/unit/test_program_assets.py::test_cross_process_gepa_candidate_restoration
+      - tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance
       - tests/workflows/test_persisted.py::test_persisted_three_subprocess_workflow
+      - tests/workflows/test_execution_bindings.py::test_auto_decision_and_roles_survive_reopening_and_redelivery[True]
+      - tests/workflows/test_execution_bindings.py::test_role_snapshots_resolve_in_a_fresh_process_without_catalog_or_gateway
+      - tests/workflows/test_v2_program_bindings.py::test_program_with_embedded_inference_reopens_across_subprocess_without_gateway
+      - tests/workflows/test_v2_program_bindings.py::test_fingerprint_isolates_inference_revision_and_response_schema
+      - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[original_spec]
 
   - id: INV-011
     title: 公共/私有 API 边界与内部分层约束
@@ -233,7 +296,7 @@ invariants:
       业务调用方必须仅从公共入口 sprint.engine 导入（PEP 420 共享命名空间，含
       py.typed 且无 sprint/__init__.py）。内部模块依赖必须遵守 [tool.importlinter]
       契约（仅允许 GitHub Issue #11 追踪的存量循环依赖白名单），公共 API 快照由
-      Griffe 持续追踪。
+      Griffe 持续追踪，0.1.0 → 0.2.0 仅允许 ADR-0003 列明的精确迁移差异。
     rationale: >-
       防止调用方耦合私有模块和新增跨层依赖，保留后续拆分大文件（Issue #12）与
       多包演进（Issue #14）的自由度。
@@ -259,9 +322,10 @@ invariants:
     title: run_id 幂等执行与并发竞争单次计费
     severity: critical
     statement: >-
-      在 search、run、evaluate 或 replay 工作流中对同一逻辑 run_id 进行重试或并发
-      竞争时，底层模型网关最多计费一次；同一 run_id 携带冲突参数必须被拒绝；网关
-      attempt 记账必须去重并检测冲突。
+      在 search、run 或 evaluate 工作流中对同一逻辑 run_id 进行重试或并发
+      竞争时，只有一次执行可触发模型工作。请求键必须绑定原修订、输入与配置快照、
+      角色模型 ID 与摘要及复用决策；同一 run_id 携带冲突参数必须被拒绝。网关
+      必须按逻辑请求汇总重试，对 attempt 去重并检测冲突。
     rationale: >-
       分布式后端中重试与响应丢失是常态；重复执行会浪费预算并造成运行历史分叉。
     affected_modules:
@@ -273,8 +337,19 @@ invariants:
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[search]
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[run]
       - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[evaluate]
-      - tests/workflows/test_managed.py::test_concurrent_same_run_id_barrier_race_bills_once[replay]
-      - tests/unit/test_runtime_gateway.py::test_attempt_ledger_dedup_and_conflict_detection
+      - tests/unit/test_runtime_gateway.py::test_attempt_ledger_deduplicates_by_attempt_id
+      - tests/unit/test_runtime_gateway.py::test_logical_request_metering_aggregates_attempt_count_and_token_usage
+      - tests/workflows/test_managed.py::test_baseline_continuation_inherits_spec_and_reuses_validation
+      - tests/workflows/test_execution_bindings.py::test_runtime_pinned_for_execution_and_redelivery[evaluate]
+      - tests/workflows/test_execution_bindings.py::test_auto_decision_and_roles_survive_reopening_and_redelivery[False]
+      - tests/workflows/test_execution_bindings.py::test_reflection_validated_independently_before_reserve[same-endpoint]
+      - tests/workflows/test_plan_preparation.py::test_describe_drift_is_rejected_before_reserve[change0-evaluate]
+      - tests/workflows/test_plan_preparation.py::test_describe_drift_is_rejected_before_reserve[change1-optimize]
+      - tests/workflows/test_execution_bindings.py::test_report_redelivery_uses_finish_snapshot[records-evaluate]
+      - tests/workflows/test_execution_bindings.py::test_redelivery_rejects_forged_finish_after_failed_post_test
+      - tests/workflows/test_execution_bindings.py::test_search_redelivery_hydrates_only_from_finish_snapshot[run]
+      - tests/workflows/test_execution_bindings.py::test_redelivery_requires_a_matching_finish_commit[missing]
+      - tests/workflows/test_classification_parity.py::test_concurrent_candidate_reports_match_worker_attempts
 
   - id: INV-013
     title: 搜索验证预测证据严格限定于 validation 分区
@@ -283,7 +358,8 @@ invariants:
       按需采集的 GEPA 搜索验证预测必须严格限定于 validation 分区（含并发验证批次
       中种子与子代预测的独立采集合并），诊断时必须显式传入
       search:<run_id>:<candidate_id> 引用，仅绑定官方采纳的验证证据（排除 merge
-      探测），并在任何不一致时失败闭合。
+      探测），并在任何不一致时失败闭合。max_metric_calls 限制新增搜索评分，复用种子
+      不占额度；预算不足的批次不得分派，未完整验证的候选不得发布。
     rationale: >-
       若将未采纳的 merge 探测或搜索期验证记录升格为独立评价报告，会破坏实验结论有效性。
     affected_modules:
@@ -300,6 +376,22 @@ invariants:
       - tests/unit/test_search_diagnostics.py::test_search_is_validation_only[train]
       - tests/unit/test_search_diagnostics.py::test_validation_plan_requires_explicit_search_refs[refs0]
       - tests/workflows/test_persisted.py::test_validation_evidence_is_explicit_versioned_and_read_only
+      - tests/workflows/test_baseline_reuse.py::test_auto_explicit_and_disabled_baseline_reuse_scope_1
+      - tests/contracts/test_gepa_search.py::test_reused_seed_releases_full_max_metric_calls_budget
+      - tests/contracts/test_gepa_search.py::test_reused_seed_with_capture_objectives_and_demo_inheritance
+      - tests/contracts/test_gepa_search.py::test_reused_seed_rejects_invalid_records_before_any_lm_call
+      - tests/contracts/test_gepa_search.py::test_ten_reused_rows_require_full_validation_before_publication[6]
+      - tests/contracts/test_gepa_search.py::test_ten_reused_rows_require_full_validation_before_publication[12]
+      - tests/contracts/test_search_capture.py::test_merge_budget_stops_before_probe_or_full_validation[7-6-2]
+      - tests/contracts/test_search_capture.py::test_merge_budget_stops_before_probe_or_full_validation[9-8-2]
+      - tests/workflows/test_baseline_reuse.py::test_seal_publishes_candidate_digests_and_independent_sources
+      - tests/workflows/test_baseline_reuse.py::test_search_proof_shared_with_diagnosis[missing_digest]
+      - tests/workflows/test_baseline_reuse.py::test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success[forged-success]
+      - tests/workflows/test_execution_bindings.py::test_selected_auto_source_cannot_fall_back_when_unreadable_once
+      - tests/workflows/test_execution_bindings.py::test_selected_digest_is_checked_before_reserve_and_on_retry
+      - tests/workflows/test_gepa_budget_interruption.py::test_denied_validation_wins_over_same_iteration_stop[True-True]
+      - tests/workflows/test_v2_program_bindings.py::test_fingerprint_isolates_inference_revision_and_response_schema
+      - tests/workflows/test_plan_preparation.py::test_budget_separates_seed_exploration_and_all_post_tests[run-fresh]
 
   - id: INV-014
     title: 线程级 DSPy 上下文与 LM trace/history 隔离
@@ -321,6 +413,11 @@ invariants:
       - tests/unit/test_runtime.py::test_predict_isolates_shared_dspy_trace_and_global_history
       - tests/contracts/test_gepa_search.py::test_search_isolates_dspy_settings_trace
       - tests/workflows/test_acceptance.py::test_concurrent_dspy_context_isolation_probe
+      - tests/unit/test_runtime_gateway.py::test_concurrent_calls_isolate_candidate_and_sample_scopes
+      - tests/unit/test_runtime.py::test_active_candidate_rebinds_and_restores_sample_context_on_failure
+      - tests/contracts/test_search_capture.py::test_search_scopes_real_workers_and_uses_bound_profile[False]
+      - tests/contracts/test_search_capture.py::test_search_scopes_real_workers_and_uses_bound_profile[True]
+      - tests/workflows/test_classification_parity.py::test_concurrent_candidate_reports_match_worker_attempts
 
   - id: INV-015
     title: 安全的纯 JSON 白名单序列化与持久化编解码
@@ -328,12 +425,16 @@ invariants:
     statement: >-
       资产与存储编解码器必须仅允许白名单内的基础类型、容器、DSPy 数据对象和领域数据类，
       拒绝 pickle、重复 JSON 键、NaN/Inf 浮点数、未知字段、被篡改信封、凭据以及在线
-      dspy.Module 实例。
+      dspy.Module 实例。运行时网关端口类型（ModelCapabilities / ModelRequest /
+      ModelResponse）与观察器（ObserverConfig）不得经嵌套或扩展类型进入存储，引擎绝不
+      持久化凭据、URL 或原始提示词（ADR-0006）。
     rationale: >-
       持久化制品跨越信任与进程边界；不安全反序列化或凭据泄漏会带来安全与完整性风险。
     affected_modules:
       - storage
       - core
+      - runtime
+      - engine
     enforcement_type: pytest
     verification_tests:
       - tests/unit/test_program_assets.py::test_safe_deserialization_rejects_pickle_duplicates_nan_unknown_fields_and_credentials
@@ -341,3 +442,15 @@ invariants:
       - tests/unit/test_storage_codec.py::test_disallowed_values_and_nonfinite_floats_rejected
       - tests/unit/test_storage_codec.py::test_decode_rejects_unallowlisted_classes_and_tampered_envelopes
       - tests/unit/test_storage_codec.py::test_root_envelope_validation_and_integrity
+      - tests/unit/test_storage_codec.py::test_inference_spec_and_program_roundtrip_and_validation
+      - tests/unit/test_model_gateway.py::test_gateway_message_types_have_zero_dspy_objects
+      - tests/unit/test_program_assets.py::test_three_layer_spec_profile_program_roundtrip_and_inheritance
+      - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[ModelCapabilities]
+      - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[ModelRequest]
+      - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[ModelResponse]
+      - tests/unit/test_storage_codec.py::test_runtime_only_types_rejected_by_codec[ObserverConfig]
+      - tests/unit/test_storage_codec.py::test_removed_replay_plan_wire_envelope_fails_closed_and_stateless_eval_preserved
+      - tests/unit/test_storage_codec.py::test_explicit_policy_extension_reads_original_v2_scorer
+      - tests/unit/test_storage_codec.py::test_task_load_reads_original_v2_policy_with_explicit_scorer
+      - tests/unit/test_storage_codec.py::test_policy_protocol_cannot_override_reserved_extension_id_or_base
+      - tests/workflows/test_baseline_reuse.py::test_failure_keeps_exception_chain_out_of_persistence

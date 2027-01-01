@@ -267,7 +267,7 @@ def test_dummy_lm_dict_mode_and_failed_engine_attempt_accounting() -> None:
                 raise RuntimeError("transient engine crash")
             return Response(
                 id="prov-2",
-                model=request.model,
+                model="response-alias",
                 message=Message.assistant('{"label": "A"}'),
                 finish_reason="stop",
                 usage=Usage(input_tokens=12, output_tokens=3),
@@ -286,7 +286,9 @@ def test_dummy_lm_dict_mode_and_failed_engine_attempt_accounting() -> None:
     assert stats2.task_requests == 1
     assert len(stats2.attempts) == 1
     assert stats2.attempts[0].outcome == "error"
-    assert stats2.attempts[0].usage == Usage()
+    from sprint.engine.gateway import TokenUsage
+
+    assert stats2.attempts[0].usage == TokenUsage()
 
     # Second run using the same template LM succeeds cleanly with isolated context
     ctx3 = ExecutionContext(task_lm=flaky_lm, task_adapter=dspy.JSONAdapter())
@@ -295,7 +297,9 @@ def test_dummy_lm_dict_mode_and_failed_engine_attempt_accounting() -> None:
     assert stats3.task_requests == 1
     assert len(stats3.attempts) == 1
     assert stats3.attempts[0].outcome == "ok"
-    assert stats3.attempts[0].usage == Usage(input_tokens=12, output_tokens=3)
+    assert stats3.attempts[0].usage == TokenUsage(input_tokens=12, output_tokens=3)
+    assert stats3.attempts[0].model == stats2.attempts[0].model == "offline/flaky"
+    assert stats3.attempts[0].response_model == "response-alias"
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +351,26 @@ def test_predict_uses_isolated_per_thread_dspy_context() -> None:
 # ---------------------------------------------------------------------------
 # Lifecycle, events, nonfatal event handler, fail/finish semantics
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("entered", [False, True])
+def test_optimization_started_reports_zero_new_scores_for_reused_seed(entered: bool) -> None:
+    events: list[OptimizationEvent] = []
+    ctx = ExecutionContext(mode="search", event_handler=events.append)
+    if entered:
+        ctx.enter_phase("SEARCHING")
+        assert events[-1].payload.search.metric_calls == 0
+    events.clear()
+    ctx.emit("optimization_started", metric_calls=0, max_metric_calls=6)
+    ctx.emit("candidate_validated", candidate_id="0", evaluated=10, total=10)
+    snapshots = [event.payload.search for event in events if event.kind == "PROGRESS"]
+    assert [(s.candidate_count, s.metric_calls, s.max_metric_calls) for s in snapshots] == [
+        (0, 0, 6), (1, 0, 6)
+    ]
+    ctx.emit("budget_updated", metric_calls=2)
+    ctx.finish()
+    terminal = events[-2].payload.search
+    assert (terminal.metric_calls, terminal.max_metric_calls) == (2, 6)
 
 
 def test_events_sequence_canonical_payloads_and_nonfatal_handler() -> None:
@@ -767,3 +791,28 @@ def test_predict_isolates_shared_dspy_trace_and_global_history() -> None:
     assert len(GLOBAL_HISTORY) == history_before
     assert lm.history == []
     assert program.history == []
+
+
+def test_active_candidate_rebinds_and_restores_sample_context_on_failure() -> None:
+    ctx = ExecutionContext(task_lm=DummyLM([{"label": "A"}] * 3))
+    program = dspy.Predict("review, synopsis -> label")
+    ctx.enter_phase("EVALUATING")
+    first = ctx.task_lm
+    for candidate in ("0", "1"):
+        ctx.set_active_evaluation(candidate)
+        ctx.predict(program, _row("same-id", "input", "A"))
+        assert ctx.task_lm is not first
+        first = ctx.task_lm
+    assert [(a.candidate_id, a.sample_id) for a in ctx.statistics().attempts] == [
+        ("0", "same-id"), ("1", "same-id"),
+    ]
+
+    def fail(**kwargs: Any) -> None:
+        raise RuntimeError("failed in worker")
+
+    with pytest.raises(RuntimeError, match="failed in worker"):
+        ctx.predict(fail, _row("failed-id", "input", "A"))
+    with dspy.context(lm=ctx.task_lm, adapter=dspy.JSONAdapter(), disable_history=True, trace=[]):
+        program(review="outside", synopsis="")
+    assert ctx.statistics().attempts[-1].sample_id is None
+    ctx.finish()

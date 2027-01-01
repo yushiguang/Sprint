@@ -1,25 +1,25 @@
 ---
 title: 总览与定位
-description: sprint-engine V0.1 的当前能力边界、系统依赖上下文与权威文档导航。
+description: sprint-engine v0.2.0 的能力边界、宿主注入 ModelGateway 端口、InferenceSpec 与权威文档导航。
 ---
 
 import { Boxes, Code2, GitBranch, Rocket, ShieldCheck, Sparkles, Workflow } from 'lucide-react';
 
-`sprint-engine`（导入入口 `sprint.engine`）是一个可独立安装的分类提示词优化、评价与数据集诊断引擎，运行环境为 **Python 3.12**、**DSPy 3.5.1** 与 **GEPA 0.1.4**，不依赖文档站点或 Node.js。
+`sprint-engine`（导入入口 `sprint.engine`）是一个可独立安装的分类提示词优化、评价与数据集诊断引擎，运行环境为 **Python 3.12**、**DSPy 3.5.1** 与 **GEPA 0.1.4**（零新增运行期依赖），不依赖文档站点或 Node.js。
 
-本目录是与代码库分层单一权威源（Layered SSOT）自动同步的**活文档**：领域文件、能力状态、硬不变量、公共 API 与 v1 持久化线协议均在构建期直接从 `architecture/generated/*.json` 与 `architecture/model/*.c4` 投影，不再手工抄写易漂移的签名或清单。
+本目录是与代码库分层单一权威源（Layered SSOT）自动同步的**活文档**：领域文件、能力状态、硬不变量、公共 API 与 Schema v2 持久化线协议均在构建期直接从 `architecture/generated/*.json` 与 `architecture/model/*.c4` 投影，不再手工抄写易漂移的签名或清单。
 
-<Callout type="info" title="当前版本基线（V0.1，含 PR #8）">
-  引擎已完成离线可用闭环：支持并发 GEPA 搜索（批次锁定、慢任务不重投、中止时隔离在途请求）、严格 JSON 响应 schema（不向模型暴露解析默认值）、并发搜索验证预测按需采集合并、引用格式双提示诊断、零推理数据预检 `validate_dataset` 与三进程 CAS 恢复。真实模型网关与生产数据 Pilot 仍待执行（见 [能力状态与路线图](/docs/engine/capabilities/) / Issue `#15`）。
+<Callout type="info" title="当前版本基线（v0.2.0，Schema v2 / ADR-0002..0006）">
+  `v0.2.0` 完成了四项核心升级：**模型无关建档与引擎生成 ID**（`ADR-0005`：`engine.tasks.create(task)` 生成 `task_id` 与 `seed_spec_id`，`task.programs.create(...)` 显式绑定 `(model_id, InferenceSpec)` 并生成 `program_id`）、**宿主注入 2 方法 `ModelGateway` 端口与嵌入式 `InferenceSpec`**（`ADR-0006`：`describe` + `complete`，移除内置 HTTP 网关与 `engine.models`）、**面向对象 `SprintEngine` → `Task` 句柄与强制两阶段同步 `Plan -> execute(control=...)`**（并按 `ADR-0004` 移除持久化 `task.replay` / `ReplayPlan`），以及 **Scope I 基线验证复用**（复用 `evaluate` 或 `search:<run_id>:<cid>`，0 task-LM 调用并释放全部 `max_metric_calls` 搜索预算）。真实模型网关与生产数据 Pilot 仍待执行（见 [能力状态与路线图](/docs/engine/capabilities/) / Issue `#15`）。
 </Callout>
 
 ## 系统职责边界
 
 | 参与方 | 职责范围 | 明确不负责 |
 | --- | --- | --- |
-| **业务应用（Business App）** | 持有业务权限、模型网关限额与计费、5 操作 `TaskStorage` 实现、数据集授权与人工裁决交互 | 不直接导入私有 `_` 模块；不得将 `test` 分区传入搜索 |
-| **Sprint 引擎（`sprint-engine`）** | 编排分类程序构建、零推理预检、搜索与独立评价、离线回放、诊断与复核快照、CAS 幂等与取消裁决 | 不托管真实模型网关、鉴权、账单数据库或生产在线流量 |
-| **DSPy（`3.5.1`）** | 提供 `Signature`、`Example`、`Prediction`、`Predict`、JSON Adapter 与每线程上下文机制 | 不直接承担任务持久化、修订冲突控制或证据摘要对齐 |
+| **业务应用（Business App）** | 持有业务权限、实现宿主 2 方法 `ModelGateway` 端口（`describe` + `complete`，自管鉴权、重试、限流、超时与原始 HTTP 日志）、实现 `TaskStorage` / `ListableTaskStorage`、管理数据集授权与人工裁决交互 | 不直接导入私有 `_` 模块；不得将 `test` 分区传入搜索；不向 `InferenceSpec` 写入密钥或 URL |
+| **Sprint 引擎（`sprint-engine`）** | 编排 `ClassificationSpec` / `InferenceSpec` / `Program`、基于 `ModelCapabilities.param_specs` 的零推理预检、`Plan -> execute()` 同步编排、Scope I 基线验证复用、搜索与独立评价、无状态离线评分/诊断与复核快照、CAS 幂等、取消裁决与逻辑 `TokenUsage` 计量 | 不内置 OpenAI/Azure HTTP 传输或重试循环；不托管鉴权中心、账单数据库或生产在线流量；默认不在存储中落盘提示词、URL、凭据或完整请求/响应正文 |
+| **DSPy（`3.5.1`）** | 提供 `Signature`、`Example`、`Prediction`、`Predict`、JSON Adapter、`dspy.lm15` 传输抽象与每线程上下文机制 | 不直接承担任务持久化、修订冲突控制或证据摘要对齐 |
 | **优化器后端（当前内置 `GEPA 0.1.4`）** | 作为 `optimization` 领域下的一种内置搜索实现，执行候选演化与合并 | 领域语义与契约不与 GEPA 强绑定，不直接读写存储 |
 
 <ArchitectureExplorerCard />
@@ -37,22 +37,22 @@ import { Boxes, Code2, GitBranch, Rocket, ShieldCheck, Sparkles, Workflow } from
 
 <Cards>
   <Card icon={<Rocket />} title="安装与接入指南" href="/docs/engine/quickstart/">
-    包安装方式、旧版迁移说明与基于 examples/offline.py 的五步接入流程。
+    包安装方式、v0.1→v0.2 迁移说明与基于 SprintEngine / Plan.execute() 的五步接入流程。
   </Card>
   <Card icon={<Boxes />} title="七大领域与模块边界" href="/docs/engine/domains/">
-    自动投影 7 个领域与 32 个源码文件、允许依赖方向及 L3 交互视图。
+    自动投影 7 个领域与 40 个源码文件、允许依赖方向及 L3 交互视图。
   </Card>
   <Card icon={<Workflow />} title="核心执行链路" href="/docs/engine/workflows/">
-    optimize(mode="run")、诊断复核闭环与跨进程恢复的动态流程与并发围栏。
+    两阶段 Plan → execute()、Scope I 基线复用、诊断复核闭环与跨进程恢复动态流程。
   </Card>
   <Card icon={<Sparkles />} title="能力状态与路线图" href="/docs/engine/capabilities/">
-    CAP-001..CAP-012 能力矩阵、状态图例与 Issues #15–#18 演进规划。
+    CAP-001..CAP-013 能力矩阵、状态图例与 Issues #15–#18 演进规划。
   </Card>
   <Card icon={<ShieldCheck />} title="硬不变量与门禁体系" href="/docs/engine/invariants/">
     INV-001..INV-015 硬不变量清单与确定性 Harness 校验门禁。
   </Card>
   <Card icon={<Code2 />} title="公共 API 与持久化契约" href="/docs/engine/api/">
-    稳定性承诺、Griffe 自动投影公共 API 参考与 103 项 v1 线协议类型守卫。
+    稳定性承诺、Griffe 自动投影公共 API 参考与 Schema v2 持久化线协议守卫。
   </Card>
   <Card icon={<GitBranch />} title="多 Agent 协同与 OpenSpec" href="/docs/engine/governance/">
     Layered SSOT、人类/Agent 双视图、Issue↔OpenSpec 联动与 4 个跨工具技能。

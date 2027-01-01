@@ -1,10 +1,13 @@
-"""Run a synthetic classification task. No API key, network model, or private data."""
+"""Run a synthetic classification task using SprintEngine v0.2. No API key or network model."""
 
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import dspy
-from dspy.utils import DummyLM
 from sqlite_storage import SQLiteStorage
 
 from sprint.engine import (
@@ -14,18 +17,52 @@ from sprint.engine import (
     DiagnosticPolicy,
     EvaluationPolicy,
     GEPAConfig,
-    OptimizationEngine,
-    PredictionInput,
-    PredictionStatus,
+    InferenceSpec,
+    ModelCapabilities,
+    ModelRequest,
+    ModelResponse,
+    ObserverConfig,
     ReviewDecision,
     RuntimeConfig,
     SampleSetPlan,
-    TargetSignal,
+    SprintEngine,
+    TokenUsage,
     validate_dataset,
 )
 
 
-def row(key: str, text: str, label: str):
+class _StubModelGateway:
+    """In-memory deterministic ModelGateway for offline demos (zero network I/O)."""
+
+    def __init__(self, responder: Callable[[ModelRequest], str]) -> None:
+        self._responder = responder
+
+    def describe(self, model_id: str) -> ModelCapabilities:
+        return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="demo")
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        return ModelResponse(
+            text=self._responder(request),
+            usage=TokenUsage(input_tokens=10, output_tokens=5),
+            provider_request_id="offline-req",
+            response_model=request.model_id,
+            http_status=200,
+        )
+
+
+def _build_gateway() -> _StubModelGateway:
+    task_answers = iter([{"label": label} for label in "BB" + "AACA" + "AAC" + "ABC"])
+    reflection_answers = iter([{"new_instruction": "先判断评论是否可以独立理解。"}])
+
+    def _respond(request: ModelRequest) -> str:
+        if request.role == "reflection":
+            return json.dumps(next(reflection_answers), ensure_ascii=False)
+        return json.dumps(next(task_answers), ensure_ascii=False)
+
+    return _StubModelGateway(_respond)
+
+
+def row(key: str, text: str, label: str) -> dspy.Example:
     return dspy.Example(
         sample_id=key,
         review=text,
@@ -34,8 +71,8 @@ def row(key: str, text: str, label: str):
     ).with_inputs("review")
 
 
-def main(path: Path):
-    task = ClassificationTask(
+def main(path: Path) -> None:
+    classification = ClassificationTask(
         dspy.Predict("review -> label"),
         (ClassificationTarget("quality", ("A", "B", "C")),),
         Dataset(
@@ -51,72 +88,84 @@ def main(path: Path):
         EvaluationPolicy(),
         GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1),
     )
-    quality = validate_dataset(task.dataset, task.targets, program=task.program, require_test=True)
+    quality = validate_dataset(
+        classification.dataset,
+        classification.targets,
+        program=classification.program,
+        require_test=True,
+    )
     if not quality.ok:
         raise ValueError(quality.errors)
+
     with SQLiteStorage(path) as storage:
-        engine = OptimizationEngine(
+        engine = SprintEngine(
             storage=storage,
+            gateway=_build_gateway(),
             runtime=RuntimeConfig(capture_search_predictions=True),
-            task_lm=DummyLM([{"label": label} for label in "AACA" + "AAC" + "ABC"]),
-            reflection_lm=DummyLM([{"new_instruction": "先判断评论是否可以独立理解。"}]),
+            observer=ObserverConfig(),
         )
-        engine.create_task("reviews", task)
-        prediction = PredictionInput(
-            "t",
-            dspy.Prediction(label="B"),
-            PredictionStatus.VALID,
-            signals={"quality": TargetSignal("teacher", {"A": 0.1, "B": 0.46, "C": 0.44})},
+        task = engine.tasks.create(classification)
+        task_id = task.task_id
+        seed_program = task.programs.create(
+            task.definition.seed_spec_id,
+            "task-model",
+            inference=InferenceSpec(),
         )
-        reports = [
-            engine.replay_predictions(
-                "reviews", split="train", family_id=family, predictions=[prediction]
+        task = task.refresh()
+
+        reports = []
+        for family in ("family-one", "family-two"):
+            reports.append(
+                task.evaluate(seed_program.program_id, split="train", family_id=family).execute()
             )
-            for family in ("family-one", "family-two")
-        ]
+            task = task.refresh()
         plan = SampleSetPlan(
             "train",
             DiagnosticPolicy(
                 "review-v1",
-                max_margin={("quality", "teacher"): 0.1},
                 min_support={("quality", "A"): 2},
             ),
             source_refs=tuple(r.run_id for r in reports),
             reference=(reports[0].run_id, reports[0].candidate_id),
         )
-        result = engine.optimize("reviews", mode="run", sample_plan=plan)
+        opt_plan = task.optimize(
+            seed_program.program_id,
+            mode="run",
+            reflection_model_id="reflection-model",
+            sample_plan=plan,
+        )
+        assert opt_plan.ok, opt_plan.errors
+        result = opt_plan.execute()
         print(
             "Scripted test accuracy:",
             {k: report.exact_match_accuracy for k, report in result.evaluation.reports.items()},
         )
 
     with SQLiteStorage(path) as storage:
-        reader = OptimizationEngine(storage=storage)
+        reader = SprintEngine(storage=storage)
+        task = reader.tasks.get(task_id)
         run_id = result.search.run_id
-        search = reader.load_task("reviews").results.get(run_id)
+        search = task.results.get(run_id)
         baseline = result.search.baseline_id
         print("Validation:", search.records(source="search", candidate_id=baseline).items)
         validation_plan = SampleSetPlan(
-            "validation", DiagnosticPolicy("validation-v1"),
+            "validation",
+            DiagnosticPolicy("validation-v1"),
             source_refs=tuple(f"search:{run_id}:{c.candidate_id}" for c in result.search.candidates),
             reference=(run_id, baseline),
         )
-        validation = reader.diagnose("reviews", plan=validation_plan)
+        validation = task.diagnose(validation_plan).execute()
         print("Validation issues:", validation.output_issues)
-        # Only the original train sample set is eligible for review.
-        view = reader.load_task("reviews")
+        task = task.refresh()
         ref = search.sample_sets.ref
-        page = view.samples.query(ref=ref, target="quality", any_tags=("SUSPECTED_LABEL",))
+        page = task.samples.query(ref=ref, target="quality", any_tags=("SUSPECTED_LABEL",))
         print("Review:", [(m.sample_id, sorted(m.tags)) for m in page.items])
-        print("Collect:", [r.action for r in view.diagnostics.get(ref).collection_requests])
-        # Simulated human decision, never inferred from the model votes.
-        updated = reader.apply_reviews(
-            "reviews",
+        print("Collect:", [r.action for r in task.diagnostics.get(ref).collection_requests])
+        updated = task.datasets.apply_reviews(
+            [ReviewDecision("t", "quality", "CONFIRM")],
             sample_set_ref=ref,
-            expected_revision=view.revision,
-            decisions=[ReviewDecision("t", "quality", "CONFIRM")],
             new_version="v2",
-        )
+        ).execute()
         print("Dataset:", updated.definition.current_dataset_version)
 
 

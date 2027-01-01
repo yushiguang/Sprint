@@ -5,14 +5,13 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import re
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, get_args, get_origin
 
 import dspy
-import json_repair
-import regex
 from dspy.adapters.json_adapter import JSONAdapter
 from dspy.adapters.utils import parse_value
 from dspy.clients.base_lm import BaseLM
@@ -20,7 +19,7 @@ from dspy.dsp.utils.settings import settings
 from dspy.lm15 import Message, Response, TextPart, Usage
 from pydantic_core import PydanticUndefined
 
-from ._contracts import ClassificationTarget
+from ._contracts import ClassificationTarget, _validate_predictor_options
 from .results import PredictionStatus
 
 RESERVED_OUTPUT_STATUS_FIELD = "output_status"
@@ -32,23 +31,55 @@ DEFAULT_CONFIDENCE_INSTRUCTIONS = (
     "Confidence score between 0 and 1 for the selected label."
 )
 
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _FORBIDDEN_CONFIG_KEYS = frozenset(
     {
         "api_key",
         "apikey",
+        "api_key_env",
         "api_base",
+        "apibase",
         "base_url",
+        "baseurl",
+        "endpoint_url",
         "token",
         "access_token",
+        "auth_token",
         "refresh_token",
+        "oauth_token",
+        "bearer",
         "secret",
+        "client_secret",
         "password",
+        "passwd",
         "authorization",
+        "proxy_authorization",
         "headers",
+        "default_headers",
         "credentials",
+        "credential",
         "cookie",
+        "set_cookie",
+        "x_api_key",
+        "http_client",
+        "transport",
         "lm",
+        "engine",
     }
+)
+_FORBIDDEN_CONFIG_SUBSTRINGS = (
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "token",
+    "authorization",
+    "cookie",
+    "credential",
+    "base_url",
+    "api_base",
+    "endpoint_url",
+    "headers",
 )
 
 _BASE_TYPE_TO_ID: dict[Any, str] = {
@@ -163,9 +194,9 @@ def validate_safe_config(config: Mapping[str, Any], *, context: str = "config") 
     for key, value in config.items():
         if not isinstance(key, str) or not key.strip():
             raise ProgramContractError(f"{context} keys must be nonblank strings")
-        lowered = key.strip().lower()
+        lowered = key.strip().lower().replace("-", "_")
         if lowered in _FORBIDDEN_CONFIG_KEYS or any(
-            secret in lowered for secret in ("api_key", "secret", "password", "token", "credential")
+            secret in lowered for secret in _FORBIDDEN_CONFIG_SUBSTRINGS
         ):
             raise ProgramContractError(f"Credential or runtime key {key!r} is forbidden in {context}")
         cleaned[key] = _validate_json_value(value, context=f"{context}.{key}")
@@ -173,7 +204,11 @@ def validate_safe_config(config: Mapping[str, Any], *, context: str = "config") 
 
 
 def _validate_json_value(value: Any, *, context: str) -> Any:
-    if value is None or type(value) in (bool, int, str):
+    if value is None or type(value) in (bool, int):
+        return value
+    if type(value) is str:
+        if _URL_SCHEME_RE.match(value.strip()):
+            raise ProgramContractError(f"URL value is forbidden in {context}")
         return value
     if type(value) is float:
         if not math.isfinite(value):
@@ -498,6 +533,10 @@ def _is_optional_float_annotation(annotation: Any) -> bool:
     return bool(args) and float in args
 
 
+def _reject_non_json_number(value: str) -> None:
+    raise ValueError("Non-JSON numeric constant")
+
+
 class ClassificationJSONAdapter(JSONAdapter):
     """JSONAdapter subclass normalizing classification responses before trace recording.
 
@@ -517,6 +556,19 @@ class ClassificationJSONAdapter(JSONAdapter):
         self._fallback_targets: tuple[ClassificationTarget, ...] = tuple(fallback_targets)
         self._diag_lock = threading.Lock()
         self._diagnostics: list[AuxiliaryDiagnostic] = []
+
+    def _call_preprocess(
+        self,
+        lm: BaseLM,
+        lm_kwargs: dict[str, Any],
+        signature: type[dspy.Signature],
+        inputs: dict[str, Any],
+    ) -> type[dspy.Signature]:
+        # Predict has merged forward(config=...) here. Validate before JSONAdapter
+        # adds its schema and DSPy consumes cache/n outside the gateway request.
+        if getattr(lm.engine, "_sprint_profiled_task", False) is True:
+            _validate_predictor_options(lm_kwargs)
+        return super()._call_preprocess(lm, lm_kwargs, signature, inputs)
 
     def _prepare_response_format(self, lm, lm_kwargs, signature):
         # DSPy 3.5.1 creates a fresh model with a precomputed strict schema.
@@ -650,27 +702,6 @@ class ClassificationJSONAdapter(JSONAdapter):
                 )
         return None
 
-    def _extract_raw_object(self, completion: str) -> dict[str, Any] | None:
-        if not isinstance(completion, str) or not completion.strip():
-            return None
-        try:
-            parsed = json_repair.loads(completion)
-        except (ValueError, TypeError, KeyError, IndexError):
-            parsed = None
-
-        if not isinstance(parsed, dict):
-            pattern = r"\{(?:[^{}]|(?R))*\}"
-            match = regex.search(pattern, completion, regex.DOTALL)
-            if match:
-                try:
-                    parsed = json_repair.loads(match.group(0))
-                except (ValueError, TypeError, KeyError, IndexError):
-                    parsed = None
-
-        if not isinstance(parsed, dict):
-            return None
-        return parsed
-
     def _normalize_completion(
         self,
         signature: type[dspy.Signature],
@@ -681,8 +712,13 @@ class ClassificationJSONAdapter(JSONAdapter):
         if completion is None or not isinstance(completion, str) or not completion.strip():
             return self._failure_row(signature, PredictionStatus.FORMAT_ERROR)
 
-        raw = self._extract_raw_object(completion)
-        if raw is None:
+        # Never salvage a truncated object, a nested object in an array, or prose
+        # containing a label: the complete classification must be one JSON object.
+        try:
+            raw = json.loads(completion, parse_constant=_reject_non_json_number)
+        except (ValueError, RecursionError):
+            return self._failure_row(signature, PredictionStatus.FORMAT_ERROR)
+        if not isinstance(raw, dict):
             return self._failure_row(signature, PredictionStatus.FORMAT_ERROR)
 
         raw = {k: v for k, v in raw.items() if k != RESERVED_OUTPUT_STATUS_FIELD}

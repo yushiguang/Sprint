@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from threading import Lock
 from typing import Any
@@ -21,10 +21,14 @@ class ValidationCapture(BaseCallback):
         validation: Sequence[dspy.Example],
         sample_ids: tuple[str, ...],
         errors: ExecutionErrorTracker,
+        *,
+        precomputed_seed_records: Sequence[PredictionRecord] | None = None,
+        budget_exhausted: Callable[[], bool] | None = None,
     ) -> None:
         self._validation = tuple(validation)
         self._ids = sample_ids
         self._errors = errors
+        self._budget_exhausted = budget_exhausted
         # GEPA lifecycle events and Evaluate start/end run on the compile
         # thread. Only the active batch and metric map cross into workers.
         self._lock = Lock()
@@ -33,6 +37,42 @@ class ValidationCapture(BaseCallback):
         self._metrics: dict[int, tuple[Any, Any, Any, PredictionRecord]] = {}
         self._pending: list[tuple[Any, PredictionRecord]] = []
         self._records: dict[str, tuple[PredictionRecord, ...]] = {}
+        self._seed_consumed = False
+        self._precomputed_seed: tuple[PredictionRecord, ...] | None = (
+            self._validate_precomputed_seed(precomputed_seed_records)
+            if precomputed_seed_records is not None
+            else None
+        )
+
+    def _validate_precomputed_seed(
+        self, records: Sequence[PredictionRecord]
+    ) -> tuple[PredictionRecord, ...]:
+        if isinstance(records, (str, bytes)):
+            raise TypeError("Validation capture: invalid precomputed seed records")
+        by_id: dict[str, PredictionRecord] = {}
+        for record in records:
+            if not isinstance(record, PredictionRecord):
+                raise TypeError("Validation capture: precomputed seed must contain PredictionRecord")
+            if record.sample_id in by_id:
+                raise ValueError(
+                    f"Validation capture: duplicate precomputed seed sample_id {record.sample_id!r}"
+                )
+            score = float(record.score)
+            if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                raise ValueError(
+                    f"Validation capture: invalid precomputed seed score for {record.sample_id!r}"
+                )
+            by_id[record.sample_id] = replace(record, candidate_id="0", rationale=None)
+        if set(by_id.keys()) != set(self._ids):
+            raise ValueError("Validation capture: precomputed seed sample coverage mismatch")
+        return tuple(by_id[sid] for sid in self._ids)
+
+    def _aborted(self) -> bool:
+        return (
+            self._errors.has_error
+            or self._errors.is_cancelled
+            or (self._budget_exhausted is not None and self._budget_exhausted())
+        )
 
     def _fail(self, reason: str) -> None:
         # Both upstream callback dispatchers can swallow exceptions.
@@ -70,7 +110,7 @@ class ValidationCapture(BaseCallback):
         record: PredictionRecord,
     ) -> None:
         with self._lock:
-            if self._active is None or self._errors.has_error or self._errors.is_cancelled:
+            if self._active is None or self._aborted():
                 return
             # A retry may score the same sample twice. Only Evaluate's adopted
             # result is authoritative, never the first or last metric call.
@@ -84,7 +124,8 @@ class ValidationCapture(BaseCallback):
                 return
             self._active = None
             metrics, self._metrics = self._metrics, {}
-        if self._errors.has_error or self._errors.is_cancelled:
+        if self._aborted():
+            self._pending.clear()
             return
         pending = []
         try:
@@ -113,7 +154,8 @@ class ValidationCapture(BaseCallback):
             self._fail("missing or malformed DSPy adopted result")
 
     def on_valset_evaluated(self, event: Mapping[str, Any]) -> None:
-        if self._errors.has_error or self._errors.is_cancelled:
+        if self._aborted():
+            self._pending.clear()
             return
         try:
             idx = event["candidate_idx"]
@@ -126,13 +168,29 @@ class ValidationCapture(BaseCallback):
                 type(idx) is not int
                 or idx < 0
                 or cid in self._records
-                or len(self._pending) != n
                 or event["num_examples_evaluated"] != n
                 or event["total_valset_size"] != n
                 or set(scores) != positions
                 or (idx != 0 and outputs is None)
                 or (outputs is not None and set(outputs) != positions)
             ):
+                self._fail("invalid candidate or validation coverage")
+                return
+            if idx == 0 and self._precomputed_seed is not None:
+                if self._seed_consumed or self._active is not None or self._pending:
+                    self._fail("invalid precomputed seed validation state")
+                    return
+                for pos, record in enumerate(self._precomputed_seed):
+                    if scores[pos] != record.score:
+                        self._fail("GEPA precomputed seed score mismatch")
+                        return
+                if not math.isclose(event["average_score"], sum(scores.values()) / n):
+                    self._fail("GEPA validation average mismatch")
+                    return
+                self._records[cid] = self._precomputed_seed
+                self._seed_consumed = True
+                return
+            if len(self._pending) != n:
                 self._fail("invalid candidate or validation coverage")
                 return
             for pos, (pred, record) in enumerate(self._pending):

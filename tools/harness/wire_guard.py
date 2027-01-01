@@ -1,4 +1,4 @@
-"""Static extractor and backwards-compatibility guard for v1 persistence wire IDs."""
+"""Static extractor and backwards-compatibility guard for persistence wire IDs."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def _dataclass_fields(class_node: ast.ClassDef) -> list[str]:
 
 
 def extract_persistence_constants(persistence_file: Path) -> dict[str, Any]:
-    """Extract v1 wire constants, root keys, builtin types, and type tags from _persistence.py."""
+    """Extract wire constants, root keys, builtin types, and type tags from _persistence.py."""
     source = persistence_file.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(persistence_file))
 
@@ -114,7 +114,7 @@ def extract_persistence_constants(persistence_file: Path) -> dict[str, Any]:
 
     type_tags: set[str] = set()
     external_types: set[str] = set()
-    type_tag_literal = constants.get("type_tag", "__ce_type__")
+    type_tag_literal = constants.get("type_tag", "__sprint_type__")
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Dict):
@@ -151,7 +151,7 @@ def extract_persistence_constants(persistence_file: Path) -> dict[str, Any]:
     missing = [k for k in required_keys if k not in constants]
     if missing:
         raise ValueError(
-            f"Missing expected v1 wire constants in {persistence_file.name}: {', '.join(missing)}"
+            f"Missing expected wire constants in {persistence_file.name}: {', '.join(missing)}"
         )
 
     constants["allowed_builtin_types"] = allowed_builtin_types
@@ -189,8 +189,42 @@ def _inherits_from(
     return False
 
 
+def _wire_admission(paths: HarnessPaths, package: str) -> dict[str, str]:
+    """Read the same literal (module, name, kind) rows used by Codec, without imports."""
+    path = paths.engine_pkg_dir / "_wire_types.py"
+    if not path.is_file():
+        raise ValueError(f"Missing wire admission table: {path}")
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tables = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "WIRE_TYPES" for t in node.targets)
+    ]
+    if len(tables) != 1 or not isinstance(tables[0], ast.Tuple) or not tables[0].elts:
+        raise ValueError("Expected a single non-empty WIRE_TYPES admission tuple")
+    admitted: dict[str, str] = {}
+    for row in tables[0].elts:
+        if not isinstance(row, ast.Tuple) or len(row.elts) != 3:
+            raise ValueError("Invalid wire admission row")
+        module, name, kind = _eval_literal(row)
+        if (
+            not isinstance(module, str)
+            or not module.startswith(f"{package}.")
+            or not isinstance(name, str)
+            or not _ALLOWED_NAME_RE.fullmatch(name)
+            or kind not in ("dataclass", "enum")
+        ):
+            raise ValueError(f"Invalid wire admission for {module}.{name}")
+        key = f"{module}.{name}"
+        if key in admitted:
+            raise ValueError(f"Duplicate wire admission for {key}")
+        admitted[key] = kind
+    return admitted
+
+
 def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
-    """Extract the complete deterministic v1 storage wire schema from source ASTs."""
+    """Extract the complete deterministic storage wire schema from source ASTs."""
     constants = extract_persistence_constants(paths.persistence_file)
     package = str(constants["package"])
     wire_package = str(constants["wire_package"])
@@ -215,9 +249,20 @@ def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
             bases_by_key[key] = bases
             short_to_keys.setdefault(stmt.name, []).append(key)
 
+    persistence = _module_name_from_path(paths.persistence_file, paths.engine_src_dir)
+    # A standalone schema without a Codec can declare its records directly in
+    # the persistence file. An engine codec always requires explicit admission.
+    admission = (
+        _wire_admission(paths, package)
+        if f"{persistence}.Codec" in class_nodes or (paths.engine_pkg_dir / "_wire_types.py").exists()
+        else None
+    )
     wire_types: dict[str, dict[str, Any]] = {}
     for key, (mod_name, class_node) in sorted(class_nodes.items()):
-        if not (mod_name == package or mod_name.startswith(f"{package}.")):
+        if admission is None:
+            if mod_name != persistence:
+                continue
+        elif key not in admission:
             continue
         if _inherits_from(key, _DSPY_MODULE_BASES, bases_by_key, short_to_keys):
             continue
@@ -226,6 +271,10 @@ def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
         is_enum = _inherits_from(key, _STR_ENUM_BASES, bases_by_key, short_to_keys)
         if not (is_dc or is_enum):
             continue
+        if admission is not None:
+            expected = admission.pop(key)
+            if is_dc != (expected == "dataclass") or is_enum != (expected == "enum"):
+                raise ValueError(f"Wire admission kind mismatch for {key}: expected {expected}")
 
         wire_module = wire_package + mod_name.removeprefix(package)
         wire_id = f"{wire_module}.{class_node.name}"
@@ -244,6 +293,9 @@ def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
                 "fields": _dataclass_fields(class_node),
             }
 
+    if admission:
+        raise ValueError(f"Missing or invalid wire admission definitions: {', '.join(sorted(admission))}")
+
     return {
         "allowed_builtin_types": constants["allowed_builtin_types"],
         "external_types": constants["external_types"],
@@ -261,8 +313,10 @@ def extract_wire_snapshot(paths: HarnessPaths) -> dict[str, Any]:
 
 
 def diff_wire_baseline(baseline: dict[str, Any], current: dict[str, Any]) -> list[str]:
-    """Compare current v1 wire schema against committed baseline; report breaking changes."""
+    """Compare current wire schema against committed baseline; report breaking changes."""
     errors: list[str] = []
+    ver = baseline.get("schema_version", "?")
+    label = f"v{ver} wire"
 
     for scalar_key in (
         "schema_version",
@@ -275,7 +329,7 @@ def diff_wire_baseline(baseline: dict[str, Any], current: dict[str, Any]) -> lis
         new_val = current.get(scalar_key)
         if old_val != new_val:
             errors.append(
-                f"Breaking v1 wire constant change: {scalar_key} changed from {old_val!r} to {new_val!r}"
+                f"Breaking {label} constant change: {scalar_key} changed from {old_val!r} to {new_val!r}"
             )
 
     for list_key in (
@@ -291,34 +345,34 @@ def diff_wire_baseline(baseline: dict[str, Any], current: dict[str, Any]) -> lis
         removed = sorted(old_items - new_items)
         if removed:
             errors.append(
-                f"Breaking v1 wire removal in {list_key}: {', '.join(removed)}"
+                f"Breaking {label} removal in {list_key}: {', '.join(removed)}"
             )
 
     old_types: dict[str, dict[str, Any]] = baseline.get("wire_types", {})
     new_types: dict[str, dict[str, Any]] = current.get("wire_types", {})
     for wire_id in sorted(old_types):
         if wire_id not in new_types:
-            errors.append(f"Breaking v1 wire type removed or renamed: {wire_id}")
+            errors.append(f"Breaking {label} type removed or renamed: {wire_id}")
             continue
         old_entry = old_types[wire_id]
         new_entry = new_types[wire_id]
         for attr in ("kind", "module", "name"):
             if old_entry.get(attr) != new_entry.get(attr):
                 errors.append(
-                    f"Breaking v1 wire type metadata change for {wire_id}: "
+                    f"Breaking {label} type metadata change for {wire_id}: "
                     f"{attr} changed from {old_entry.get(attr)!r} to {new_entry.get(attr)!r}"
                 )
         if old_entry.get("kind") == "dataclass" and new_entry.get("kind") == "dataclass":
             removed_fields = sorted(set(old_entry.get("fields", [])) - set(new_entry.get("fields", [])))
             if removed_fields:
                 errors.append(
-                    f"Breaking v1 dataclass field(s) removed from {wire_id}: {', '.join(removed_fields)}"
+                    f"Breaking {label} dataclass field(s) removed from {wire_id}: {', '.join(removed_fields)}"
                 )
         if old_entry.get("kind") == "enum" and new_entry.get("kind") == "enum":
             removed_values = sorted(set(old_entry.get("values", [])) - set(new_entry.get("values", [])))
             if removed_values:
                 errors.append(
-                    f"Breaking v1 enum value(s) removed from {wire_id}: {', '.join(removed_values)}"
+                    f"Breaking {label} enum value(s) removed from {wire_id}: {', '.join(removed_values)}"
                 )
 
     return errors

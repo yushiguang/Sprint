@@ -18,14 +18,17 @@ from sprint.engine._contracts import (
     ClassificationTarget,
     EvaluationDataset,
     EvaluationPolicy,
+    InferenceSpec,
     RuntimeConfig,
 )
 from sprint.engine._evaluation import (
     DatasetEvaluator,
     PredictionBatch,
     prediction_input_from_record,
+    verify_reused_validation_records,
 )
 from sprint.engine._runtime import ExecutionFailed
+from sprint.engine.gateway import ModelCapabilities, ModelRequest, ModelResponse, TokenUsage
 from sprint.engine.metrics import (
     Accuracy,
     MacroF1,
@@ -759,3 +762,275 @@ def test_standalone_evaluate_defaults_to_classification_adapter_and_rejects_boun
             program=clean_program, dataset=no_inputs_ds
         )
     assert calls == 0
+
+
+def test_verify_reused_validation_records_happy_path_and_objectives() -> None:
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    examples = (
+        dspy.Example(
+            sample_id="v1", entity_ids={"collection_id": "c1"}, review="r1", label="A"
+        ).with_inputs("review"),
+        dspy.Example(
+            sample_id="v2", entity_ids={"collection_id": "c2"}, review="r2", label="B"
+        ).with_inputs("review"),
+        dspy.Example(
+            sample_id="v3", entity_ids={"collection_id": "c3"}, review="r3", label="C"
+        ).with_inputs("review"),
+    )
+    dataset = EvaluationDataset(
+        examples=examples,
+        split="validation",
+        version="val-v1",
+        group_by=("collection_id",),
+    )
+    policy = EvaluationPolicy(
+        scorers={target.name: MatrixScorer(REVIEW_MATRIX)},
+        objectives=(Precision(target, "A"), Recall(target, "B")),
+    )
+    ev = DatasetEvaluator(targets=(target,), evaluation=policy)
+    report = ev.evaluate_predictions(
+        dataset=dataset,
+        predictions=(
+            PredictionInput("v1", dspy.Prediction(label="A"), PredictionStatus.VALID),
+            PredictionInput("v2", dspy.Prediction(label="C"), PredictionStatus.VALID),
+            PredictionInput("v3", None, PredictionStatus.FORMAT_ERROR),
+        ),
+        candidate_ref=("search-1", "0"),
+    )
+    assert report.records is not None
+    shuffled = (report.records[2], report.records[0], report.records[1])
+
+    verified = verify_reused_validation_records(
+        dataset,
+        (target,),
+        policy,
+        shuffled,
+        expected_digest=report.records_digest,
+    )
+    assert tuple(r.sample_id for r in verified) == ("v1", "v2", "v3")
+    assert verified[1].score == 0.5
+    assert verified[2].status == PredictionStatus.FORMAT_ERROR
+    assert verified[2].score == 0.0
+
+    # Also works when expected_digest is omitted.
+    verified_no_digest = verify_reused_validation_records(dataset, (target,), policy, shuffled)
+    assert verified_no_digest == verified
+
+
+def test_verify_reused_validation_records_rejections() -> None:
+    from dataclasses import replace
+
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    examples = (
+        dspy.Example(
+            sample_id="v1", entity_ids={"collection_id": "c1"}, review="r1", label="A"
+        ).with_inputs("review"),
+        dspy.Example(
+            sample_id="v2", entity_ids={"collection_id": "c2"}, review="r2", label="B"
+        ).with_inputs("review"),
+    )
+    dataset = EvaluationDataset(
+        examples=examples,
+        split="validation",
+        version="val-v1",
+        group_by=("collection_id",),
+    )
+    exact_policy = EvaluationPolicy()
+    matrix_policy = EvaluationPolicy(scorers={target.name: MatrixScorer(REVIEW_MATRIX)})
+
+    report = DatasetEvaluator(targets=(target,), evaluation=exact_policy).evaluate_predictions(
+        dataset=dataset,
+        predictions=(
+            PredictionInput("v1", dspy.Prediction(label="A"), PredictionStatus.VALID),
+            PredictionInput("v2", dspy.Prediction(label="C"), PredictionStatus.VALID),
+        ),
+    )
+    assert report.records is not None
+    rec1, rec2 = report.records
+    good = (rec1, rec2)
+
+    # Non-validation split rejected (INV-001).
+    for bad_split in ("test", "train", "development"):
+        with pytest.raises(ValueError, match="split='validation'"):
+            verify_reused_validation_records(
+                replace(dataset, split=bad_split), (target,), exact_policy, good
+            )
+
+    # Digest mismatch rejected.
+    with pytest.raises(ValueError, match="records_digest mismatch"):
+        verify_reused_validation_records(
+            dataset, (target,), exact_policy, good, expected_digest="0" * 64
+        )
+
+    # Missing / duplicate / extra sample_id rejected.
+    with pytest.raises(ValueError, match="coverage mismatch"):
+        verify_reused_validation_records(dataset, (target,), exact_policy, (rec1,))
+    with pytest.raises(ValueError, match="duplicate sample_id"):
+        verify_reused_validation_records(dataset, (target,), exact_policy, (rec1, rec1))
+    extra = replace(rec1, sample_id="v3")
+    with pytest.raises(ValueError, match="coverage mismatch"):
+        verify_reused_validation_records(dataset, (target,), exact_policy, (rec1, rec2, extra))
+
+    # entity_ids mismatch rejected.
+    with pytest.raises(ValueError, match="entity_ids mismatch"):
+        verify_reused_validation_records(
+            dataset,
+            (target,),
+            exact_policy,
+            (replace(rec1, entity_ids={"collection_id": "other"}), rec2),
+        )
+
+    # Gold label mismatch rejected.
+    with pytest.raises(ValueError, match="gold label mismatch"):
+        verify_reused_validation_records(
+            dataset,
+            (target,),
+            exact_policy,
+            (replace(rec1, gold={"completeness": "C"}), rec2),
+        )
+
+    # Status / predicted / target_scores / score drift rejected (INV-008).
+    with pytest.raises(ValueError, match="status"):
+        verify_reused_validation_records(
+            dataset,
+            (target,),
+            exact_policy,
+            (replace(rec1, status=PredictionStatus.FORMAT_ERROR), rec2),
+        )
+    with pytest.raises(ValueError, match="score mismatch|target_scores mismatch"):
+        verify_reused_validation_records(
+            dataset,
+            (target,),
+            exact_policy,
+            (replace(rec1, score=0.25), rec2),
+        )
+    with pytest.raises(ValueError, match="target_scores mismatch"):
+        verify_reused_validation_records(
+            dataset,
+            (target,),
+            exact_policy,
+            (replace(rec1, target_scores={"completeness": 0.5}), rec2),
+        )
+    with pytest.raises(ValueError, match="target_scores mismatch"):
+        # Exact-match records fail verification under MatrixScorer (v2: B->C scores 0.5).
+        verify_reused_validation_records(dataset, (target,), matrix_policy, good)
+
+    # Gold leak in dataset inputs rejected (INV-002).
+    leaked_ds = EvaluationDataset(
+        examples=(
+            dspy.Example(
+                sample_id="v1", entity_ids={"collection_id": "c1"}, review="r1", label="A"
+            ).with_inputs("review", "label"),
+            examples[1],
+        ),
+        split="validation",
+        version="val-v1",
+        group_by=("collection_id",),
+    )
+    with pytest.raises(ValueError, match="leaks gold field"):
+        verify_reused_validation_records(leaked_ds, (target,), exact_policy, good)
+
+
+@pytest.mark.parametrize("text", ['{"label":"1"', '[{"label":"1"}]', '{"label":"1"} trailing'])
+def test_malformed_completion_never_repairs_a_valid_label(text: str) -> None:
+    target = ClassificationTarget("kind", ("1", "invalid"))
+    program = ClassificationProgramBuilder.build(ClassificationProgramSpec(
+        instructions="Classify text.", inputs=(InputSpec("review"),), target=target,
+    ))
+    adapter = ClassificationJSONAdapter.for_program(program, (target,))
+    parsed = adapter.parse(program.signature, text)
+    assert parsed["output_status"] == PredictionStatus.FORMAT_ERROR.value
+    assert parsed["label"] is None
+
+
+def test_dataset_evaluator_executes_via_model_gateway_and_profile() -> None:
+    import json
+
+    class _StubGateway:
+        def __init__(self, labels: list[str]) -> None:
+            self._labels = iter(labels)
+            self.requests: list[ModelRequest] = []
+
+        def describe(self, model_id: str) -> ModelCapabilities:
+            return ModelCapabilities(model_id=model_id, supports_response_schema=True, revision="r1")
+
+        def complete(self, request: ModelRequest) -> ModelResponse:
+            self.requests.append(request)
+            label = next(self._labels)
+            return ModelResponse(
+                text=json.dumps({"label": label, "confidence": 0.8}),
+                usage=TokenUsage(input_tokens=10, output_tokens=5),
+                provider_request_id=f"req-{len(self.requests)}",
+                response_model="gpt-4o-mini",
+                http_status=200,
+            )
+
+    gateway = _StubGateway(["A", "C"])
+    inference = InferenceSpec(temperature=0.0)
+    target = ClassificationTarget("completeness", ("A", "B", "C"))
+    spec = ClassificationProgramSpec(
+        instructions="Classify completeness.",
+        inputs=(InputSpec("review", str),),
+        target=target,
+        enable_confidence_output=True,
+    )
+    program = ClassificationProgramBuilder.build(spec)
+    dataset = EvaluationDataset(
+        examples=(
+            dspy.Example(sample_id="s1", review="good", label="A").with_inputs("review"),
+            dspy.Example(sample_id="s2", review="bad", label="B").with_inputs("review"),
+        ),
+        split="validation",
+        version="gw-v1",
+    )
+
+    with pytest.raises(ValueError, match="either task_lm or model_id"):
+        DatasetEvaluator(
+            targets=(target,),
+            task_lm=DummyLM([]),
+            gateway=gateway,
+            model_id="gpt-4o-mini",
+            inference=inference,
+        )
+    with pytest.raises(ValueError, match="gateway is required"):
+        DatasetEvaluator(targets=(target,), model_id="gpt-4o-mini", inference=inference)
+
+    evaluator = DatasetEvaluator(
+        targets=(target,),
+        gateway=gateway,
+        model_id="gpt-4o-mini",
+        inference=inference,
+    )
+    report = evaluator.evaluate(program=program, dataset=dataset)
+    assert report.prediction_source == "program"
+    assert report.total_count == 2
+    assert report.valid_count == 2
+    assert math.isclose(report.mean_score, 0.5)
+    assert report.records is not None
+    assert report.records[0].signals is not None
+    assert report.records[0].signals["completeness"].profile_id == "gpt-4o-mini"
+    assert report.runtime_statistics.task_requests == 2
+    assert len(gateway.requests) == 2
+
+    # Replay must not touch the gateway.
+    replay_report = evaluator.evaluate_predictions(
+        dataset=dataset,
+        predictions=(
+            PredictionInput("s1", dspy.Prediction(label="A"), PredictionStatus.VALID),
+            PredictionInput("s2", dspy.Prediction(label="C"), PredictionStatus.VALID),
+        ),
+    )
+    assert replay_report.prediction_source == "replay"
+    assert len(gateway.requests) == 2
+
+    # Per-call gateway + model_id override on a bare DatasetEvaluator works too.
+    override_gateway = _StubGateway(["A", "B"])
+    bare_report = DatasetEvaluator(targets=(target,)).evaluate(
+        program=program,
+        dataset=dataset,
+        gateway=override_gateway,
+        model_id="gpt-4o-mini",
+        inference=inference,
+    )
+    assert bare_report.mean_score == 1.0
+    assert len(override_gateway.requests) == 2

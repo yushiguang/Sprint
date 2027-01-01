@@ -135,3 +135,39 @@ def test_search_record_alignment(changes: dict, error: str) -> None:
     bad = replace(source, records=(first, replace(second, **changes)))
     with pytest.raises(ValueError, match=error):
         diagnose_dataset(VALIDATION, TARGETS, POLICY, (bad,))
+
+
+def test_search_evidence_provenance_alignment() -> None:
+    source = _source("a")
+    with pytest.raises(ValueError, match="program_id"):
+        replace(source, program_id="  ")
+    with pytest.raises(ValueError, match="model_fingerprint"):
+        replace(source, model_fingerprint="")
+
+    stamped = replace(source, program_id="prog-a", model_fingerprint="mpd-a")
+    report = diagnose_dataset(
+        VALIDATION,
+        TARGETS,
+        POLICY,
+        (stamped,),
+        expected_program_id="prog-a",
+        expected_model_fingerprint="mpd-a",
+    )
+    assert report.source_refs == (stamped.source_ref,)
+
+    with pytest.raises(ValueError, match="program_id"):
+        diagnose_dataset(
+            VALIDATION,
+            TARGETS,
+            POLICY,
+            (stamped,),
+            expected_program_id="prog-b",
+        )
+    with pytest.raises(ValueError, match="model_fingerprint"):
+        diagnose_dataset(
+            VALIDATION,
+            TARGETS,
+            POLICY,
+            (source,),
+            expected_model_fingerprint="mpd-a",
+        )
