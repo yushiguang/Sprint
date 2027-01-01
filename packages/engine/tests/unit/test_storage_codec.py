@@ -43,6 +43,7 @@ from sprint.engine._wire_types import WIRE_TYPES
 from sprint.engine.gateway import (
     AttemptRecord,
     ChatMessage,
+    ModelBudgetExhaustedError,
     ModelCapabilities,
     ModelRequest,
     ModelResponse,
@@ -465,6 +466,53 @@ def test_wire_admission_keeps_metering_and_search_values() -> None:
     )
     assert _roundtrip(values) == values
     assert _roundtrip(_UnlistedEnum.A, extra_types=(_UnlistedEnum,)) is _UnlistedEnum.A
+
+
+def test_model_budget_exhausted_error_rejected_by_codec() -> None:
+    err = ModelBudgetExhaustedError(
+        "private-quota-marker", error_code="QUOTA_EXCEEDED", http_status=429
+    )
+    with pytest.raises(SerializationError) as write_err:
+        encode_object_envelope("task-1", err)
+    assert "private-quota-marker" not in str(write_err.value)
+    payload = {
+        TYPE_TAG: "dataclass",
+        "module": ModelBudgetExhaustedError.__module__,
+        "name": ModelBudgetExhaustedError.__qualname__,
+        "fields": {"error_code": "QUOTA_EXCEEDED", "http_status": 429},
+    }
+    with pytest.raises(StorageCorruptionError, match="allowlist"):
+        Codec().decode(payload)
+    with pytest.raises(TypeError):
+        Codec(extra_types=(ModelBudgetExhaustedError,))
+    with pytest.raises(TypeError):
+        Codec(extra_types=(type("SubBudgetError", (ModelBudgetExhaustedError,), {}),))
+
+
+def test_search_statistics_budget_exhausted_roundtrip_and_default_compat() -> None:
+    stats = SearchStatistics(
+        budget_limit=5,
+        metric_calls=3,
+        num_full_val_evals=1,
+        stop_reason="GATEWAY_BUDGET",
+        iterations=1,
+        candidates=1,
+        skipped_iterations=0,
+        accepted_proposals=0,
+        rejected_proposals=0,
+        merge_attempts=0,
+        merge_accepted=0,
+        merge_rejected=0,
+        failed_iterations=0,
+        unknown_iterations=0,
+        budget_exhausted_iterations=1,
+    )
+    assert _roundtrip(stats) == stats
+    encoded = Codec().encode(stats)
+    del encoded["fields"]["budget_exhausted_iterations"]
+    decoded = Codec().decode(encoded)
+    assert isinstance(decoded, SearchStatistics)
+    assert decoded.budget_exhausted_iterations == 0
 
 
 def test_primitives_and_containers_roundtrip() -> None:

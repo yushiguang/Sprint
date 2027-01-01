@@ -18,6 +18,7 @@ from sprint.engine import (
     GEPAConfig,
     ImageContent,
     InferenceSpec,
+    ModelBudgetExhaustedError,
     ModelCapabilities,
     ModelGateway,
     ModelGatewayError,
@@ -370,3 +371,84 @@ def test_gateway_message_types_have_zero_dspy_objects() -> None:
     )
     assert type(req.inference) is InferenceSpec
     assert not hasattr(req, "lm15_request")
+
+
+def test_model_budget_exhausted_error_metering_and_non_budget_429_still_fails_closed() -> None:
+    assert issubclass(ModelBudgetExhaustedError, ModelGatewayError)
+    caps = ModelCapabilities("m1", supports_response_schema=True, revision="r1")
+    prog = dspy.Predict("review -> label")
+    ex = dspy.Example(sample_id="s1", review="hi", label="A").with_inputs("review")
+
+    # 1. Explicit ModelBudgetExhaustedError during SEARCHING meters error and latches scope abort.
+    budget_err = ModelBudgetExhaustedError(
+        "quota reached",
+        error_code="QUOTA_EXCEEDED",
+        http_status=429,
+        usage=TokenUsage(input_tokens=10, output_tokens=0),
+    )
+    gw_search = _RecordingGateway(capabilities={"m1": caps}, responses=[budget_err])
+    ctx_search = ExecutionContext(
+        gateway=gw_search,
+        task_model_id="m1",
+        task_capabilities=caps,
+        mode="search",
+    )
+    ctx_search.enter_phase("SEARCHING")
+    with pytest.raises(LMUnexpectedError) as search_err:
+        ctx_search.predict(prog, ex)
+    assert search_err.value.__cause__ is budget_err
+    ctx_search.check()
+    assert not ctx_search.control.cancel_requested
+    assert ctx_search.budget_exhausted_error is budget_err
+    assert ctx_search.is_budget_exhausted_error(RuntimeError("wrap")) is False
+    assert ctx_search.is_budget_exhausted_error(budget_err) is True
+    stats = ctx_search.statistics()
+    assert stats.attempts[0].outcome == "error"
+    assert stats.attempts[0].error_code == "QUOTA_EXCEEDED"
+    assert stats.attempts[0].http_status == 429
+    assert stats.attempts[0].usage.input_tokens == 10
+    assert stats.attempts[0].usage.output_tokens == 0
+
+    # Subsequent queued SEARCHING worker aborts locally without calling gateway or cancelling.
+    with pytest.raises(LMUnexpectedError) as cancel_exc:
+        ctx_search.predict(prog, ex)
+    assert isinstance(cancel_exc.value.__cause__, ModelRequestCancelled)
+    assert len(gw_search.requests) == 1
+    assert ctx_search._is_budget_interception(cancel_exc.value) is True
+    assert ctx_search._is_cancellation_exception(cancel_exc.value) is False
+
+    # 2. Non-budget ModelGatewayError(http_status=429) still fails closed as MODEL error.
+    gw_429 = _RecordingGateway(
+        capabilities={"m1": caps},
+        responses=[ModelGatewayError("rate limit", error_code="RATE_LIMIT", http_status=429)],
+    )
+    ctx_429 = ExecutionContext(
+        gateway=gw_429,
+        task_model_id="m1",
+        task_capabilities=caps,
+        mode="search",
+    )
+    ctx_429.enter_phase("SEARCHING")
+    with pytest.raises(LMUnexpectedError):
+        ctx_429.predict(prog, ex)
+    assert ctx_429.budget_exhausted_error is None
+    with pytest.raises(ExecutionFailed) as fatal_429:
+        ctx_429.check()
+    assert fatal_429.value.code == "MODEL"
+
+    # 3. ModelBudgetExhaustedError during EVALUATING fails closed.
+    gw_eval = _RecordingGateway(
+        capabilities={"m1": caps},
+        responses=[ModelBudgetExhaustedError("eval quota", error_code="QUOTA_EXCEEDED", http_status=429)],
+    )
+    ctx_eval = ExecutionContext(
+        gateway=gw_eval,
+        task_model_id="m1",
+        task_capabilities=caps,
+        mode="evaluate",
+    )
+    with pytest.raises(LMUnexpectedError):
+        ctx_eval.predict(prog, ex)
+    with pytest.raises(ExecutionFailed) as eval_fatal:
+        ctx_eval.check()
+    assert eval_fatal.value.code == "MODEL"

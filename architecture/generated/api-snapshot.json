@@ -26,6 +26,7 @@
     "ImageContent",
     "InferenceSpec",
     "ListableTaskStorage",
+    "ModelBudgetExhaustedError",
     "ModelCapabilities",
     "ModelGateway",
     "ModelGatewayError",
@@ -2799,6 +2800,19 @@
       },
       "source_path": "packages/engine/src/sprint/engine/storage.py",
       "summary": "Optional :class:`TaskStorage` extension for tenant-transparent task discovery."
+    },
+    "ModelBudgetExhaustedError": {
+      "bases": [
+        "ModelGatewayError"
+      ],
+      "canonical_path": "sprint.engine.gateway.ModelBudgetExhaustedError",
+      "fields": {},
+      "is_dataclass": false,
+      "is_enum": false,
+      "kind": "class",
+      "methods": {},
+      "source_path": "packages/engine/src/sprint/engine/gateway.py",
+      "summary": "Explicit fail-closed signal that a host gateway's token/cost/quota budget is exhausted."
     },
     "ModelCapabilities": {
       "bases": [],
@@ -9559,6 +9573,7 @@
         "AttemptRecord",
         "ChatMessage",
         "ImageContent",
+        "ModelBudgetExhaustedError",
         "ModelCapabilities",
         "ModelGateway",
         "ModelGatewayError",
@@ -10024,6 +10039,19 @@
           },
           "source_path": "packages/engine/src/sprint/engine/gateway.py",
           "summary": "Image content part inside a ``ChatMessage`` (exactly one of ``url`` or ``data``)."
+        },
+        "ModelBudgetExhaustedError": {
+          "bases": [
+            "ModelGatewayError"
+          ],
+          "canonical_path": "sprint.engine.gateway.ModelBudgetExhaustedError",
+          "fields": {},
+          "is_dataclass": false,
+          "is_enum": false,
+          "kind": "class",
+          "methods": {},
+          "source_path": "packages/engine/src/sprint/engine/gateway.py",
+          "summary": "Explicit fail-closed signal that a host gateway's token/cost/quota budget is exhausted."
         },
         "ModelCapabilities": {
           "bases": [],

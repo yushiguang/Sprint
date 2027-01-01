@@ -343,6 +343,8 @@ class ClassificationInstructionProposer(InstructionProposer):
         check_cancelled: Callable[[], None] | None = None,
         module_monitor: ModuleExecutionMonitor | None = None,
         adapter: dspy.Adapter | None = None,
+        is_budget_exhausted: Callable[[BaseException], bool] | None = None,
+        on_budget_exhausted: Callable[[Exception], None] | None = None,
     ) -> None:
         proposer_adapter = adapter if adapter is not None else JSONAdapter()
         super().__init__(adapter=proposer_adapter)
@@ -350,6 +352,8 @@ class ClassificationInstructionProposer(InstructionProposer):
         self._errors = error_tracker
         self._check_cancelled = check_cancelled
         self._module_monitor = module_monitor
+        self._is_budget_exhausted = is_budget_exhausted
+        self._on_budget_exhausted = on_budget_exhausted
         self._delegates: dict[str, InstructionProposer] = {
             name: InstructionProposer(
                 additional_instructions=spec.additional_instructions,
@@ -430,6 +434,15 @@ class ClassificationInstructionProposer(InstructionProposer):
                     if type(exc) is type(cancel_exc) or exc is cancel_exc:
                         self._errors.record_cancellation(exc)
                         raise
+            if (
+                not self._errors.has_error
+                and not self._errors.is_cancelled
+                and self._is_budget_exhausted is not None
+                and self._is_budget_exhausted(exc)
+            ):
+                if self._on_budget_exhausted is not None:
+                    self._on_budget_exhausted(exc)
+                raise
             self._errors.record(exc, code="PROPOSAL", source="reflection")
             raise
 

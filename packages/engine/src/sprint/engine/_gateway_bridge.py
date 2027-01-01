@@ -48,6 +48,7 @@ class _BridgeTypes:
     model_request: type[Any]
     model_response: type[Any]
     model_gateway_error: type[BaseException]
+    model_budget_exhausted_error: type[BaseException]
     model_request_cancelled: type[BaseException]
     attempt_record: type[Any]
 
@@ -180,6 +181,7 @@ class _BoundHostGatewayEngine:
         on_cancel: Callable[[str], None],
         on_attempt: Callable[[Any], None],
         on_failure: Callable[[Exception], None],
+        on_budget_exhausted: Callable[[Exception], None] | None = None,
     ) -> None:
         self._gateway = gateway
         self._model_id = model_id
@@ -194,6 +196,7 @@ class _BoundHostGatewayEngine:
         self._on_cancel = on_cancel
         self._on_attempt = on_attempt
         self._on_failure = on_failure
+        self._on_budget_exhausted = on_budget_exhausted or on_failure
         use_schema = role == "task" and capabilities.supports_response_schema
         self.supports_response_schema = use_schema
         self.supported_params = (
@@ -303,7 +306,10 @@ class _BoundHostGatewayEngine:
                 error_code=getattr(exc, "error_code", None),
                 http_status=getattr(exc, "http_status", None),
             )
-            self._on_failure(exc)  # type: ignore[arg-type]
+            if isinstance(exc, types.model_budget_exhausted_error):
+                self._on_budget_exhausted(exc)  # type: ignore[arg-type]
+            else:
+                self._on_failure(exc)  # type: ignore[arg-type]
             raise
         except Exception as exc:
             mono_elapsed = max(0.0, time.monotonic() - started)
@@ -407,6 +413,7 @@ class _HostGatewayEngine:
         on_cancel: Callable[[str], None],
         on_attempt: Callable[[Any], None],
         on_failure: Callable[[Exception], None],
+        on_budget_exhausted: Callable[[Exception], None] | None = None,
     ) -> _BoundHostGatewayEngine:
         return _BoundHostGatewayEngine(
             gateway=self._gateway,
@@ -422,6 +429,7 @@ class _HostGatewayEngine:
             on_cancel=on_cancel,
             on_attempt=on_attempt,
             on_failure=on_failure,
+            on_budget_exhausted=on_budget_exhausted,
         )
 
 
@@ -451,6 +459,7 @@ def bind_lm(
         on_cancel=scope.record_interception,
         on_attempt=scope.record_attempt,
         on_failure=scope.record_failure,
+        on_budget_exhausted=scope.record_budget_exhausted,
     )
     if not callable(getattr(backend, "complete", None)):
         raise TypeError("gateway bind(...) must return an engine implementing complete(Request)")

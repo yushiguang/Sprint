@@ -19,6 +19,7 @@ from .diagnostics import DiagnosticPolicy, EvidenceSource, diagnose_dataset
 from .gateway import (
     ChatMessage,
     ImageContent,
+    ModelBudgetExhaustedError,
     ModelCapabilities,
     ModelGateway,
     ModelGatewayError,
@@ -72,6 +73,7 @@ __all__ = [
     "ImageContent",
     "InferenceSpec",
     "ListableTaskStorage",
+    "ModelBudgetExhaustedError",
     "ModelCapabilities",
     "ModelGateway",
     "ModelGatewayError",

@@ -500,7 +500,9 @@ def test_search_budget_stops_before_unfunded_child_minibatch() -> None:
     assert result.statistics.metric_calls == 3
     assert result.statistics.stop_reason == "BUDGET"
     assert result.statistics.num_full_val_evals == 1
-    assert result.statistics.skipped_iterations == 1
+    assert result.statistics.budget_exhausted_iterations == 1
+    assert result.statistics.skipped_iterations == 0
+    assert result.iterations[-1].outcome == "BUDGET_EXHAUSTED"
     assert result.statistics.failed_iterations == result.statistics.unknown_iterations == 0
     assert result.candidates[0].discovery_metric_calls == 0
     assert result.candidates[0].validation_sample_scores == {"val-1": 0.0, "val-2": 1.0}
@@ -1543,7 +1545,9 @@ def test_reused_seed_releases_full_max_metric_calls_budget() -> None:
     assert stats.metric_calls == 2
     assert stats.num_full_val_evals == 0
     assert stats.stop_reason == "BUDGET"
-    assert stats.skipped_iterations == 1
+    assert stats.budget_exhausted_iterations == 1
+    assert stats.skipped_iterations == 0
+    assert result.iterations[-1].outcome == "BUDGET_EXHAUSTED"
     assert stats.rejected_proposals == stats.accepted_proposals == 0
     assert [s.metric_calls for s in seen_snapshots] == [0, 2]
     budget_events = [d["metric_calls"] for stage, d in ctx.events if stage == "budget_updated"]

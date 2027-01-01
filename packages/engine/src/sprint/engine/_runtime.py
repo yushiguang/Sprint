@@ -39,8 +39,10 @@ from .gateway import (
     AttemptLedger,
     AttemptRecord,
     ExecutionPhase,
+    ModelBudgetExhaustedError,
     ModelCapabilities,
     ModelGateway,
+    ModelGatewayError,
     ModelRequestCancelled,
     ModelRole,
     _from_dspy_usage,
@@ -94,7 +96,10 @@ def _extract_request_id(exc: BaseException) -> str | None:
 
 
 def _is_model_exception(exc: BaseException) -> bool:
-    return any(isinstance(item, (LMError, LM15Error)) for item in _iter_exception_chain(exc))
+    return any(
+        isinstance(item, (LMError, LM15Error, ModelGatewayError))
+        for item in _iter_exception_chain(exc)
+    )
 
 
 def _is_delivery_exception(exc: BaseException) -> bool:
@@ -307,12 +312,22 @@ class ExecutionScope:
                 return True
             if self._context._fatal_error is not None:
                 return True
+            if self.phase == "SEARCHING" and self._context._search_budget_exhausted is not None:
+                return True
             return self._context._control.cancel_requested
 
     def record_interception(self, request_id: str) -> None:
         _require_nonblank("request_id", request_id)
         with self._context._lock:
-            self._context._interceptions.add(request_id)
+            if (
+                self.phase == "SEARCHING"
+                and self._context._search_budget_exhausted is not None
+                and not self._context._control.cancel_requested
+                and self._context._fatal_error is None
+            ):
+                self._context._budget_interceptions.add(request_id)
+            else:
+                self._context._interceptions.add(request_id)
 
     def record_attempt(self, record: AttemptRecord) -> None:
         if not isinstance(record, AttemptRecord):
@@ -365,6 +380,19 @@ class ExecutionScope:
                 self._context._fatal_candidate_id = cid or self.candidate_id
                 self._context._fatal_sample_id = sid
                 self._context._fatal_request_id = _extract_request_id(exc)
+
+    def record_budget_exhausted(self, exc: Exception) -> None:
+        """Latch search-phase gateway budget exhaustion without poisoning fatal error state."""
+        if not isinstance(exc, Exception):
+            raise TypeError(f"budget exhaustion must be an Exception, got {type(exc).__name__}")
+        if self.phase != "SEARCHING":
+            self.record_failure(exc)
+            return
+        with self._context._lock:
+            if self._closed or self._context._state in _TERMINAL_STATES:
+                return
+            if self._context._search_budget_exhausted is None:
+                self._context._search_budget_exhausted = exc
 
 
 class _DirectEngineWrapper:
@@ -473,13 +501,19 @@ class _GatewayEngineWrapper:
         try:
             response = self._bound.complete(request)
         except Exception as exc:
-            is_cancel = any(
-                isinstance(e, ModelRequestCancelled) for e in _iter_exception_chain(exc)
+            chain = _iter_exception_chain(exc)
+            is_cancel = any(isinstance(e, ModelRequestCancelled) for e in chain)
+            budget_exc = next(
+                (e for e in chain if isinstance(e, ModelBudgetExhaustedError)),
+                None,
             )
             if not is_cancel:
                 if not metered and self._context._get_thread_attempt_count() == before_thread_attempts:
                     self._scope.record_untracked_request()
-                self._scope.record_failure(exc)
+                if budget_exc is not None:
+                    self._scope.record_budget_exhausted(budget_exc)
+                else:
+                    self._scope.record_failure(exc)
             raise
 
         if not metered and self._context._get_thread_attempt_count() == before_thread_attempts:
@@ -632,6 +666,8 @@ class ExecutionContext:
         self._untracked_task_requests: int = 0
         self._untracked_reflection_requests: int = 0
         self._interceptions: set[str] = set()
+        self._budget_interceptions: set[str] = set()
+        self._search_budget_exhausted: Exception | None = None
         self._fatal_error: Exception | None = None
         self._fatal_code: str | None = None
         self._fatal_candidate_id: str | None = None
@@ -956,6 +992,7 @@ class ExecutionContext:
                 "on_cancel": scope.record_interception,
                 "on_attempt": scope.record_attempt,
                 "on_failure": scope.record_failure,
+                "on_budget_exhausted": scope.record_budget_exhausted,
             }
             profiled = isinstance(engine, _HostGatewayEngine)
             bound_backend = engine.bind(**bind_kwargs)
@@ -1328,7 +1365,7 @@ class ExecutionContext:
                 explicit_cid = self._fatal_candidate_id
                 explicit_req_id = self._fatal_request_id
             else:
-                is_cancel = self._is_cancellation_exception(exc)
+                is_cancel = self._is_cancellation_exception_locked(exc)
                 source_exc = exc
                 explicit_code = None
                 explicit_cid = self._active_candidate_id
@@ -1495,14 +1532,55 @@ class ExecutionContext:
             raise interrupt_exc
         return
 
+    @property
+    def budget_exhausted_error(self) -> Exception | None:
+        """Return the active SEARCHING-phase gateway budget error, if latched."""
+        with self._lock:
+            if self._state != "SEARCHING":
+                return None
+            return self._search_budget_exhausted
+
+    def is_budget_exhausted_error(self, exc: BaseException) -> bool:
+        """Return True when ``exc`` is or wraps an explicit ``ModelBudgetExhaustedError``."""
+        return any(
+            isinstance(item, ModelBudgetExhaustedError) for item in _iter_exception_chain(exc)
+        )
+
+    def _is_budget_interception(self, exc: BaseException) -> bool:
+        """Return True for a ``ModelRequestCancelled`` caused purely by search budget abort."""
+        with self._lock:
+            if (
+                self._search_budget_exhausted is None
+                or self._control.cancel_requested
+                or self._fatal_error is not None
+            ):
+                return False
+            return any(
+                isinstance(item, ModelRequestCancelled)
+                and item.request_id is not None
+                and item.request_id in self._budget_interceptions
+                for item in _iter_exception_chain(exc)
+            )
+
     def _is_cancellation_exception(self, exc: BaseException) -> bool:
+        with self._lock:
+            return self._is_cancellation_exception_locked(exc)
+
+    def _is_cancellation_exception_locked(self, exc: BaseException) -> bool:
+        cancel_requested = self._control.cancel_requested
+        interceptions = self._interceptions
+        budget_interceptions = self._budget_interceptions
         for item in _iter_exception_chain(exc):
             if isinstance(item, ExecutionCancelled):
                 return True
             if isinstance(item, ModelRequestCancelled):
-                if item.request_id is not None and item.request_id in self._interceptions:
+                if cancel_requested:
                     return True
-                if self._control.cancel_requested:
+                if (
+                    item.request_id is not None
+                    and item.request_id in interceptions
+                    and item.request_id not in budget_interceptions
+                ):
                     return True
         return False
 
