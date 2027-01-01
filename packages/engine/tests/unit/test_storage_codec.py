@@ -985,3 +985,33 @@ def test_removed_replay_plan_wire_envelope_fails_closed_and_stateless_eval_prese
     )
     assert report.mean_score == 1.0
     assert report.runtime_statistics.task_requests == 0
+
+
+def test_partial_run_state_legacy_inline_and_ref_backed_roundtrip() -> None:
+    from sprint.engine._managed import PartialRunState
+
+    search = SearchResult(
+        run_id="run-1",
+        candidates=(),
+        baseline_id="0",
+        optimizer_best_id=None,
+        seed=0,
+        iterations=(),
+        statistics=None,
+        runtime_statistics=RuntimeStatistics(),
+    )
+    codec = Codec()
+
+    # Ref-backed PartialRunState encodes and decodes with search_ref preserved.
+    ref_state = PartialRunState(search=None, search_ref=f"{OBJECT_REF_PREFIX}{'a' * 64}")
+    assert codec.decode(codec.encode(ref_state)) == ref_state
+
+    # Legacy inline PartialRunState payload omitting search_ref still decodes cleanly.
+    inline_state = PartialRunState(search=search, runtime_statistics=search.runtime_statistics)
+    legacy_encoded = codec.encode(inline_state)
+    legacy_encoded["fields"].pop("search_ref", None)
+    assert "search_ref" not in legacy_encoded["fields"]
+    decoded_legacy = codec.decode(legacy_encoded)
+    assert decoded_legacy == inline_state
+    assert decoded_legacy.search == search
+    assert decoded_legacy.search_ref is None

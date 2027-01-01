@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from typing import Any
 
 import dspy
@@ -829,6 +829,43 @@ class TaskRuns:
             raise StorageCorruptionError(
                 f"Run entry {run_id!r} has mismatched run_id={obj.run_id!r}"
             )
+        partial = obj.partial
+        if (
+            partial is not None
+            and is_dataclass(partial)
+            and not isinstance(partial, type)
+            and getattr(partial, "search", None) is None
+        ):
+            search_ref = getattr(partial, "search_ref", None)
+            if search_ref is not None:
+                if type(search_ref) is not str or not search_ref.strip():
+                    raise StorageCorruptionError(
+                        f"Run entry {run_id!r} has invalid partial.search_ref={search_ref!r}"
+                    )
+                sealed_ref = self._view._root.get("sealed_searches", {}).get(run_id)
+                if sealed_ref is None or sealed_ref != search_ref:
+                    raise StorageCorruptionError(
+                        f"Run entry {run_id!r} partial.search_ref does not match "
+                        f"sealed_searches[{run_id!r}]"
+                    )
+                search = self._view._read_reachable("sealed_searches", run_id, sealed_ref)
+                if not isinstance(search, SearchResult) or search.run_id != run_id:
+                    raise StorageCorruptionError(
+                        f"Sealed search entry {run_id!r} decoded to {type(search).__name__} "
+                        f"with run_id={getattr(search, 'run_id', None)!r}, "
+                        f"expected SearchResult({run_id!r})"
+                    )
+                existing_stats = getattr(partial, "runtime_statistics", None)
+                hydrated_partial = replace(
+                    partial,
+                    search=search,
+                    runtime_statistics=(
+                        existing_stats
+                        if existing_stats is not None
+                        else search.runtime_statistics
+                    ),
+                )
+                return replace(obj, partial=hydrated_partial)
         return obj
 
 

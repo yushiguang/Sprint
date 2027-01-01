@@ -34,6 +34,39 @@ def _unchanged(repo: Repository, original: Repository, section: str, key: str) -
         raise ValueError(f"Historical {section} binding changed for {key!r}")
 
 
+def _load_sealed_search(
+    repo: Repository,
+    run_id: str,
+    run: RunRecord,
+    *,
+    sealed: Repository | None = None,
+) -> SearchResult | None:
+    partial = run.partial
+    if partial is None:
+        return None
+    inline = getattr(partial, "search", None)
+    search_ref = getattr(partial, "search_ref", None)
+    if inline is not None:
+        if search_ref is not None:
+            return None
+        if sealed is not None and run_id in sealed.root.get("sealed_searches", {}):
+            return None
+        if not isinstance(inline, SearchResult) or inline.run_id != run_id:
+            return None
+        return inline
+    if search_ref is None or type(search_ref) is not str or not search_ref.strip():
+        return None
+    bound_ref = repo.root.get("sealed_searches", {}).get(run_id)
+    if bound_ref is None or bound_ref != search_ref:
+        return None
+    if sealed is not None and sealed.root.get("sealed_searches", {}).get(run_id) != bound_ref:
+        return None
+    search = repo.get(bound_ref)
+    if not isinstance(search, SearchResult) or search.run_id != run_id:
+        return None
+    return search
+
+
 def load_program_bundle(
     repo: Repository, program_id: str, *, original: Repository | None = None
 ) -> tuple[Program, ClassificationSpec]:
@@ -94,12 +127,18 @@ def _history(
         or sealed_run.dataset_version != version or sealed_run.request_key != run.request_key
     ):
         raise ValueError("Mismatched historical run binding")
-    if search and (
-        sealed.root["active"] != run_id or sealed_run.status != "RUNNING"
-        or not isinstance(getattr(sealed_run.partial, "search", None), SearchResult)
-        or sealed_run.partial.search.run_id != run_id
-    ):
-        raise ValueError("Invalid historical search seal")
+    if search:
+        if (
+            sealed.root["active"] != run_id
+            or sealed_run.status != "RUNNING"
+            or _load_sealed_search(sealed, run_id, sealed_run) is None
+        ):
+            raise ValueError("Invalid historical search seal")
+        if getattr(sealed_run.partial, "search_ref", None) is not None and (
+            repo.root.get("sealed_searches", {}).get(run_id)
+            != sealed.root.get("sealed_searches", {}).get(run_id)
+        ):
+            raise ValueError(f"Historical sealed_searches binding changed for {run_id!r}")
 
     if not run.program_id:
         raise ValueError("Missing historical program_id")
@@ -377,7 +416,7 @@ def _sealed_search(
         raise ValueError("Baseline requires a successful search")
     else:
         # A later test failure does not revoke an already committed diagnostic source.
-        search = getattr(run.partial, "search", None)
+        search = _load_sealed_search(repo, run_id, run, sealed=sealed)
     if not isinstance(search, SearchResult) or search.run_id != run_id:
         raise ObjectNotFoundError(repo.task_id, run_id, "Sealed search unavailable")
     if capture and search.validation_dataset_version is None:

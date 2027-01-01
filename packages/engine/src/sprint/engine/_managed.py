@@ -170,6 +170,7 @@ class PartialRunState:
     completed_samples: int = 0
     expected_samples: int | None = None
     runtime_statistics: RuntimeStatistics | None = None
+    search_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -939,6 +940,7 @@ class ManagedTasks(ABC):
         sealed_reports: Sequence[EvaluationReport],
         wrapped_exc: Exception,
         context: Any,
+        sealed_search_ref: str | None = None,
     ) -> None:
         is_cancel = _is_cancellation_exception(wrapped_exc)
         status = "CANCELLED" if is_cancel else "FAILED"
@@ -957,7 +959,8 @@ class ManagedTasks(ABC):
                     stats = raw_stats
 
         partial_state = PartialRunState(
-            search=sealed_search,
+            search=None if sealed_search_ref is not None else sealed_search,
+            search_ref=sealed_search_ref,
             completed_reports=tuple(sealed_reports),
             active_candidate_id=(
                 getattr(exc_partial, "active_candidate_id", None)

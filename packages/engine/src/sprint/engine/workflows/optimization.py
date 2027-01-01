@@ -323,7 +323,7 @@ def optimize(
         run_id = _require_nonblank("context.run_id", context.run_id)
         context.profile_id = prog.model_id
         _check_search_keys(repo, run_id)
-        for section in ("results", "run_metadata"):
+        for section in ("results", "run_metadata", "sealed_searches"):
             validation.require_unbound(repo, section, run_id)
         baseline_program = engine._restore_and_verify(baseline_spec, task_def)
         validate_program_options(baseline_program)
@@ -454,6 +454,7 @@ def optimize(
     last_phase = "VALIDATING"
     sample_sets_committed = False
     sealed_search: SearchResult | None = None
+    sealed_search_ref: str | None = None
     sealed_reports: list[EvaluationReport] = []
 
     try:
@@ -483,10 +484,11 @@ def optimize(
         last_phase = "SEARCHING"
 
         def _seal_search(search_res: SearchResult) -> SearchResult:
-            nonlocal cur_rev, sealed_search, last_phase
+            nonlocal cur_rev, sealed_search, sealed_search_ref, last_phase
             if search_res.run_id != run_id or search_res.baseline_id != "0":
                 raise ValueError("Search result does not match the reserved run or seed")
             _check_search_keys(repo, run_id)
+            validation.require_unbound(repo, "sealed_searches", run_id)
             if capture:
                 digests = validation.stage_validation(repo, search_res, dataset, run_id)
                 context.check()
@@ -532,10 +534,12 @@ def optimize(
                 sample_sets=summary_sample_set,
             )
             next_phase = "EVALUATING" if mode == "run" else "SEALING"
+            search_ref = repo.put(stripped_search)
+            repo.root.setdefault("sealed_searches", {})[run_id] = search_ref
             partial_state = PartialRunState(
-                search=stripped_search,
+                search=None,
+                search_ref=search_ref,
                 completed_reports=(),
-                runtime_statistics=stripped_search.runtime_statistics,
             )
             sealed_run = RunRecord(
                 run_id=run_id,
@@ -560,6 +564,7 @@ def optimize(
             context.check()
             cur_rev = repo.commit(cur_rev, commit_id=f"seal-search:{run_id}", run_id=run_id)
             sealed_search = stripped_search
+            sealed_search_ref = search_ref
             last_phase = next_phase
             return live_search
 
@@ -574,7 +579,8 @@ def optimize(
             stripped_report = dataclasses.replace(report, records=None)
             updated_reports = (*sealed_reports, stripped_report)
             partial_state = PartialRunState(
-                search=sealed_search,
+                search=None,
+                search_ref=sealed_search_ref,
                 completed_reports=updated_reports,
                 runtime_statistics=report.runtime_statistics,
             )
@@ -730,6 +736,7 @@ def optimize(
             diagnostic_ref=diagnostic_ref if sample_sets_committed else None,
             last_phase=last_phase,
             sealed_search=sealed_search,
+            sealed_search_ref=sealed_search_ref,
             sealed_reports=sealed_reports,
             wrapped_exc=wrapped,
             context=context,
