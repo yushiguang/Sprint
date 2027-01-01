@@ -79,7 +79,13 @@ ROOT_MAP_KEYS = (
     "samples",
     "diagnostics",
 )
-OPTIONAL_ROOT_MAP_KEYS = ("comparisons", "records", "validation_records", "run_metadata")
+OPTIONAL_ROOT_MAP_KEYS = (
+    "comparisons",
+    "records",
+    "validation_records",
+    "run_metadata",
+    "sealed_searches",
+)
 
 _WIRE_PACKAGE = "sprint.engine"
 _PACKAGE = "sprint.engine"

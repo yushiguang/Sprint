@@ -156,7 +156,10 @@ def test_redelivery_rejects_forged_finish_after_failed_post_test() -> None:
         plan.execute(control=ExecutionControl("s"))
     repo = Repository(storage, task.task_id)
     failed = repo.get(repo.root["runs"]["s"])
-    assert failed.status == "FAILED" and failed.partial.search is not None
+    hydrated = task.refresh().runs.get("s")
+    assert failed.status == "FAILED"
+    assert failed.partial.search is None and failed.partial.search_ref is not None
+    assert hydrated.partial.search is not None
     assert storage.find_commit(task.task_id, "seal-search:s") is not None
     assert storage.find_commit(task.task_id, "finish:s") is None
     repo.root["runs"]["s"] = repo.put(
@@ -166,7 +169,7 @@ def test_redelivery_rejects_forged_finish_after_failed_post_test() -> None:
     )
     repo.root["results"]["s"] = repo.put(
         OptimizationResult(
-            failed.partial.search, EvaluationResult({}, {}), failed.partial.runtime_statistics
+            hydrated.partial.search, EvaluationResult({}, {}), hydrated.partial.runtime_statistics
         )
     )
     repo.commit(repo.revision, commit_id="finish:s")

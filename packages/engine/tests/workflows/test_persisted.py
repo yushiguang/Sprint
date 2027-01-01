@@ -675,7 +675,325 @@ def test_cancel_during_capture_staging_does_not_publish_rows(monkeypatch: Any) -
             reflection_inference=REFL_INFERENCE,
         ).execute(control=control)
     assert not Repository(storage, task.task_id).root.get("validation_records")
+    assert "cancel-seal" not in Repository(storage, task.task_id).root.get("sealed_searches", {})
     assert engine.tasks.get(task.task_id).runs.get("cancel-seal").partial.search is None
+
+
+def test_sealed_search_dedup_in_search_and_run_modes_and_recovery(monkeypatch: Any) -> None:
+    import pytest
+
+    from sprint.engine._persistence import Repository
+    from sprint.engine.storage import (
+        CommitConflictError,
+        CommitUnconfirmed,
+        MemoryTaskStorage,
+        StorageCorruptionError,
+    )
+    from sprint.engine.workflows import validation
+
+    # (a) mode="search": sealed_searches[run_id] == results[run_id], zero duplicate SearchResult blobs,
+    #     SEALING RunRecord does not inline SearchResult or duplicate runtime_statistics.
+    storage = MemoryTaskStorage()
+    engine = SprintEngine(
+        storage=storage,
+        gateway=_make_gateway("AACA", [PROPOSED_V1]),
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    task = engine.tasks.create(_build_task())
+    prog = task.programs.create(
+        task.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    task = task.refresh()
+
+    search_res = task.optimize(
+        prog.program_id,
+        mode="search",
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        baseline_evaluation=None,
+    ).execute(control=ExecutionControl(run_id="s-dedup"))
+    assert search_res.run_id == "s-dedup"
+
+    seal_rev = storage.find_commit(task.task_id, "seal-search:s-dedup")
+    finish_rev = storage.find_commit(task.task_id, "finish:s-dedup")
+    assert seal_rev is not None and finish_rev is not None
+    sealed_repo = Repository(storage, task.task_id, seal_rev)
+    final_repo = Repository(storage, task.task_id, finish_rev)
+
+    sealed_ref = sealed_repo.root["sealed_searches"]["s-dedup"]
+    assert final_repo.root["sealed_searches"]["s-dedup"] == sealed_ref
+    assert final_repo.root["results"]["s-dedup"] == sealed_ref
+
+    raw_sealed_run = sealed_repo.get(sealed_repo.root["runs"]["s-dedup"])
+    assert raw_sealed_run.phase == "SEALING"
+    assert raw_sealed_run.partial.search is None
+    assert raw_sealed_run.partial.search_ref == sealed_ref
+    assert raw_sealed_run.partial.runtime_statistics is None
+
+    sealed_run_bytes = storage.read_object(task.task_id, sealed_repo.root["runs"]["s-dedup"])
+    sealed_search_bytes = storage.read_object(task.task_id, sealed_ref)
+    assert b"SearchResult" not in sealed_run_bytes
+    assert len(sealed_run_bytes) < len(sealed_search_bytes)
+
+    # Hydrated view at seal_rev transparently restores partial.search and partial.runtime_statistics.
+    hydrated_at_seal = Task.load(storage, task.task_id, revision=seal_rev).runs.get("s-dedup")
+    assert hydrated_at_seal.partial.search is not None
+    assert hydrated_at_seal.partial.search.run_id == "s-dedup"
+    assert hydrated_at_seal.partial.runtime_statistics is not None
+    assert (
+        hydrated_at_seal.partial.runtime_statistics
+        == hydrated_at_seal.partial.search.runtime_statistics
+    )
+
+    # (e) Pre-reservation collision on sealed_searches is rejected with zero writes or model calls.
+    collide_storage = MemoryTaskStorage()
+    collide_gateway = _make_gateway("AACA", [PROPOSED_V1])
+    collide_engine = SprintEngine(
+        storage=collide_storage,
+        gateway=collide_gateway,
+        runtime=RuntimeConfig(num_threads=1),
+    )
+    ctask = collide_engine.tasks.create(_build_task())
+    cprog = ctask.programs.create(
+        ctask.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    crepo = Repository(collide_storage, ctask.task_id)
+    sentinel_ref = crepo.put(())
+    crepo.root.setdefault("sealed_searches", {})["collide"] = sentinel_ref
+    crepo.commit(crepo.revision, commit_id="preexisting-seal")
+    ctask = ctask.refresh()
+    calls_before = collide_gateway._task_count
+    rev_before = ctask.revision
+    with pytest.raises(CommitConflictError) as exc_info:
+        ctask.optimize(
+            cprog.program_id,
+            mode="search",
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+            baseline_evaluation=None,
+        ).execute(control=ExecutionControl(run_id="collide"))
+    assert exc_info.value.identifier == "collide"
+    assert collide_gateway._task_count == calls_before
+    assert ctask.refresh().revision == rev_before
+    assert Repository(collide_storage, ctask.task_id).root["sealed_searches"]["collide"] == sentinel_ref
+
+    # (b) mode="run": seal-report does not re-inline SearchResult.
+    run_storage = MemoryTaskStorage()
+    run_engine = SprintEngine(
+        storage=run_storage,
+        gateway=_make_gateway("AACA" + "AAC" + "ABC", [PROPOSED_V1]),
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    rtask = run_engine.tasks.create(_build_task())
+    rprog = rtask.programs.create(
+        rtask.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    rtask = rtask.refresh()
+    rtask.optimize(
+        rprog.program_id,
+        mode="run",
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        baseline_evaluation=None,
+    ).execute(control=ExecutionControl(run_id="r-dedup"))
+
+    r_seal_ref = Repository(run_storage, rtask.task_id).root["sealed_searches"]["r-dedup"]
+    for cid in ("0", "1"):
+        rep_rev = run_storage.find_commit(rtask.task_id, f"seal-report:r-dedup:{cid}")
+        assert rep_rev is not None
+        rep_repo = Repository(run_storage, rtask.task_id, rep_rev)
+        raw_rep_run = rep_repo.get(rep_repo.root["runs"]["r-dedup"])
+        assert raw_rep_run.partial.search is None
+        assert raw_rep_run.partial.search_ref == r_seal_ref
+        rep_run_bytes = run_storage.read_object(rtask.task_id, rep_repo.root["runs"]["r-dedup"])
+        assert b"SearchResult" not in rep_run_bytes
+
+    # (c) CommitUnconfirmed on seal-search reconciles cleanly and preserves hydrated partial.search.
+    from sprint.engine._persistence import resolve_commit
+
+    uc_storage = MemoryTaskStorage()
+    orig_commit = uc_storage.commit_root
+    orig_find = uc_storage.find_commit
+    lost_commits: set[str] = set()
+    hide_find = False
+
+    def _lose_seal_ack(
+        task_id: str,
+        *,
+        expected_revision: int,
+        commit_id: str,
+        data: bytes,
+    ) -> int:
+        nonlocal hide_find
+        if commit_id == "seal-search:s-uc":
+            if commit_id not in lost_commits:
+                lost_commits.add(commit_id)
+                hide_find = True
+                orig_commit(
+                    task_id,
+                    expected_revision=expected_revision,
+                    commit_id=commit_id,
+                    data=data,
+                )
+            if hide_find:
+                raise RuntimeError("simulated lost ack")
+        return orig_commit(
+            task_id,
+            expected_revision=expected_revision,
+            commit_id=commit_id,
+            data=data,
+        )
+
+    def _hide_until_recovered(task_id: str, commit_id: str) -> int | None:
+        if hide_find and commit_id == "seal-search:s-uc":
+            return None
+        return orig_find(task_id, commit_id)
+
+    uc_storage.commit_root = _lose_seal_ack  # type: ignore[method-assign]
+    uc_storage.find_commit = _hide_until_recovered  # type: ignore[method-assign]
+    uc_engine = SprintEngine(
+        storage=uc_storage,
+        gateway=_make_gateway("AACA", [PROPOSED_V1]),
+        runtime=RuntimeConfig(num_threads=1),
+    )
+    utask = uc_engine.tasks.create(_build_task())
+    uprog = utask.programs.create(
+        utask.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    utask = utask.refresh()
+    with pytest.raises(CommitUnconfirmed):
+        utask.optimize(
+            uprog.program_id,
+            mode="search",
+            reflection_model_id=REFL_MODEL_ID,
+            reflection_inference=REFL_INFERENCE,
+            baseline_evaluation=None,
+        ).execute(control=ExecutionControl(run_id="s-uc"))
+    hide_find = False
+    confirmed_rev = resolve_commit(uc_storage, utask.task_id, "seal-search:s-uc")
+    assert confirmed_rev is not None
+    uc_hydrated = Task.load(uc_storage, utask.task_id, revision=confirmed_rev).runs.get("s-uc")
+    assert uc_hydrated.status == "RUNNING"
+    assert uc_hydrated.partial.search is not None
+    assert uc_hydrated.partial.search.run_id == "s-uc"
+    assert uc_hydrated.partial.runtime_statistics is not None
+
+    # Tampered sealed_searches entry fails closed on Task.runs.get.
+    tamper_repo = Repository(uc_storage, utask.task_id)
+    tamper_repo.root["sealed_searches"]["s-uc"] = tamper_repo.put(())
+    tamper_repo.commit(tamper_repo.revision, commit_id="tamper-seal")
+    with pytest.raises(StorageCorruptionError, match="does not match"):
+        Task.load(uc_storage, utask.task_id).runs.get("s-uc")
+
+    # (d) Legacy inline PartialRunState (search set, search_ref=None, no sealed_searches key)
+    #     still passes _history and _sealed_search.
+    from sprint.engine._managed import PartialRunState
+
+    l_hist_storage = MemoryTaskStorage()
+    l_hist_engine = SprintEngine(
+        storage=l_hist_storage,
+        gateway=_make_gateway("AACA", [PROPOSED_V1]),
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    htask = l_hist_engine.tasks.create(_build_task())
+    hprog = htask.programs.create(
+        htask.definition.seed_spec_id, TASK_MODEL_ID, inference=TASK_INFERENCE
+    )
+    htask = htask.refresh()
+    h_search = htask.optimize(
+        hprog.program_id,
+        mode="search",
+        reflection_model_id=REFL_MODEL_ID,
+        reflection_inference=REFL_INFERENCE,
+        baseline_evaluation=None,
+    ).execute(control=ExecutionControl(run_id="s-hist-src"))
+    h_src_repo = Repository(l_hist_storage, htask.task_id)
+    h_src_run = h_src_repo.get(h_src_repo.root["runs"]["s-hist-src"])
+    h_src_meta = h_src_repo.get(h_src_repo.root["run_metadata"]["s-hist-src"])
+    h_src_search = h_src_repo.get(h_src_repo.root["sealed_searches"]["s-hist-src"])
+    # Write a fresh inline seal-search:s-hist-legacy -> fail:s-hist-legacy history.
+    inline_repo = Repository(l_hist_storage, htask.task_id)
+    inline_base_rev = inline_repo.revision
+    inline_base_run = h_src_run.__class__(
+        run_id="s-hist-legacy",
+        mode="search",
+        status="RUNNING",
+        dataset_version=h_src_run.dataset_version,
+        program_id=h_src_run.program_id,
+        request_key="req-legacy",
+        revision=inline_base_rev,
+        phase="SEARCHING",
+    )
+    inline_meta = h_src_meta.__class__(
+        run_id="s-hist-legacy",
+        family_id=h_src_meta.family_id,
+        dataset_version=h_src_meta.dataset_version,
+        split="validation",
+        program_id=h_src_meta.program_id,
+        spec_id=h_src_meta.spec_id,
+        spec_digest=h_src_meta.spec_digest,
+        model_id=h_src_meta.model_id,
+        model_fingerprint=h_src_meta.model_fingerprint,
+        reflection_model_id=h_src_meta.reflection_model_id,
+        reflection_model_fingerprint=h_src_meta.reflection_model_fingerprint,
+    )
+    inline_repo.root["runs"]["s-hist-legacy"] = inline_repo.put(inline_base_run)
+    inline_repo.root["run_metadata"]["s-hist-legacy"] = inline_repo.put(inline_meta)
+    inline_repo.root["active"] = "s-hist-legacy"
+    rev_r = inline_repo.commit(inline_repo.revision, commit_id="reserve:s-hist-legacy")
+    inline_repo = Repository(l_hist_storage, htask.task_id, rev_r)
+    inline_search_obj = h_src_search.__class__(
+        run_id="s-hist-legacy",
+        candidates=h_src_search.candidates,
+        baseline_id=h_src_search.baseline_id,
+        optimizer_best_id=h_src_search.optimizer_best_id,
+        seed=h_src_search.seed,
+        iterations=h_src_search.iterations,
+        statistics=h_src_search.statistics,
+        runtime_statistics=h_search.runtime_statistics,
+        validation_dataset_version=h_src_search.validation_dataset_version,
+    )
+    inline_sealed = inline_base_run.__class__(
+        run_id="s-hist-legacy",
+        mode="search",
+        status="RUNNING",
+        dataset_version=h_src_run.dataset_version,
+        program_id=h_src_run.program_id,
+        partial=PartialRunState(search=inline_search_obj, runtime_statistics=h_search.runtime_statistics),
+        request_key="req-legacy",
+        revision=inline_base_rev,
+        phase="SEALING",
+    )
+    inline_repo.root["runs"]["s-hist-legacy"] = inline_repo.put(inline_sealed)
+    rev_s = inline_repo.commit(rev_r, commit_id="seal-search:s-hist-legacy")
+    inline_repo = Repository(l_hist_storage, htask.task_id, rev_s)
+    inline_failed = inline_sealed.__class__(
+        run_id="s-hist-legacy",
+        mode="search",
+        status="FAILED",
+        dataset_version=h_src_run.dataset_version,
+        program_id=h_src_run.program_id,
+        partial=PartialRunState(search=inline_search_obj, runtime_statistics=h_search.runtime_statistics),
+        request_key="req-legacy",
+        revision=inline_base_rev,
+        phase="SEALING",
+    )
+    inline_repo.root["runs"]["s-hist-legacy"] = inline_repo.put(inline_failed)
+    inline_repo.root["active"] = None
+    rev_f = inline_repo.commit(rev_s, commit_id="fail:s-hist-legacy")
+    final_inline_repo = Repository(l_hist_storage, htask.task_id, rev_f)
+    assert "s-hist-legacy" not in final_inline_repo.root.get("sealed_searches", {})
+    found_search, _, _ = validation._sealed_search(
+        final_inline_repo, "s-hist-legacy", h_src_run.dataset_version, require_success=False
+    )
+    assert found_search == inline_search_obj
+    # Public read view also returns inline partial.search unchanged.
+    assert (
+        Task.load(l_hist_storage, htask.task_id, revision=rev_f)
+        .runs.get("s-hist-legacy")
+        .partial.search
+        == inline_search_obj
+    )
 
 
 if __name__ == "__main__":

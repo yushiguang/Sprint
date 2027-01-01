@@ -22,6 +22,7 @@
     "comparisons",
     "records",
     "run_metadata",
+    "sealed_searches",
     "validation_records"
   ],
   "package": "sprint.engine",
@@ -277,7 +278,8 @@
         "completed_samples",
         "expected_samples",
         "runtime_statistics",
-        "search"
+        "search",
+        "search_ref"
       ],
       "kind": "dataclass",
       "module": "sprint.engine._managed",

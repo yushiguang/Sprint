@@ -308,7 +308,10 @@ def test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success(
         ).execute(control=ExecutionControl("s"))
     repo = Repository(storage, task.task_id)
     failed = repo.get(repo.root["runs"]["s"])
-    assert failed.status == "FAILED" and failed.partial.search is not None
+    hydrated = task.refresh().runs.get("s")
+    assert failed.status == "FAILED"
+    assert failed.partial.search is None and failed.partial.search_ref is not None
+    assert hydrated.partial.search is not None
     assert storage.find_commit(task.task_id, "seal-search:s") is not None
     assert storage.find_commit(task.task_id, "finish:s") is None
     assert _diagnose(task.refresh(), "search:s:0").ok
@@ -320,7 +323,7 @@ def test_failed_post_test_seal_is_diagnostic_only_even_after_forged_success(
         failed, status="SUCCEEDED", phase="SUCCEEDED", result_ref="s", partial=None, error=None,
     ))
     repo.root["results"]["s"] = repo.put(OptimizationResult(
-        failed.partial.search, EvaluationResult({}, {}), failed.partial.runtime_statistics,
+        hydrated.partial.search, EvaluationResult({}, {}), hydrated.partial.runtime_statistics,
     ))
     repo.commit(repo.revision, commit_id=commit)
     task = task.refresh()
