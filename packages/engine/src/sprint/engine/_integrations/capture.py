@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from threading import Lock
 from typing import Any
@@ -23,10 +23,12 @@ class ValidationCapture(BaseCallback):
         errors: ExecutionErrorTracker,
         *,
         precomputed_seed_records: Sequence[PredictionRecord] | None = None,
+        budget_exhausted: Callable[[], bool] | None = None,
     ) -> None:
         self._validation = tuple(validation)
         self._ids = sample_ids
         self._errors = errors
+        self._budget_exhausted = budget_exhausted
         # GEPA lifecycle events and Evaluate start/end run on the compile
         # thread. Only the active batch and metric map cross into workers.
         self._lock = Lock()
@@ -65,6 +67,13 @@ class ValidationCapture(BaseCallback):
             raise ValueError("Validation capture: precomputed seed sample coverage mismatch")
         return tuple(by_id[sid] for sid in self._ids)
 
+    def _aborted(self) -> bool:
+        return (
+            self._errors.has_error
+            or self._errors.is_cancelled
+            or (self._budget_exhausted is not None and self._budget_exhausted())
+        )
+
     def _fail(self, reason: str) -> None:
         # Both upstream callback dispatchers can swallow exceptions.
         self._errors.record(
@@ -101,7 +110,7 @@ class ValidationCapture(BaseCallback):
         record: PredictionRecord,
     ) -> None:
         with self._lock:
-            if self._active is None or self._errors.has_error or self._errors.is_cancelled:
+            if self._active is None or self._aborted():
                 return
             # A retry may score the same sample twice. Only Evaluate's adopted
             # result is authoritative, never the first or last metric call.
@@ -115,7 +124,8 @@ class ValidationCapture(BaseCallback):
                 return
             self._active = None
             metrics, self._metrics = self._metrics, {}
-        if self._errors.has_error or self._errors.is_cancelled:
+        if self._aborted():
+            self._pending.clear()
             return
         pending = []
         try:
@@ -144,7 +154,8 @@ class ValidationCapture(BaseCallback):
             self._fail("missing or malformed DSPy adopted result")
 
     def on_valset_evaluated(self, event: Mapping[str, Any]) -> None:
-        if self._errors.has_error or self._errors.is_cancelled:
+        if self._aborted():
+            self._pending.clear()
             return
         try:
             idx = event["candidate_idx"]

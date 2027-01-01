@@ -156,6 +156,12 @@
       "module_id": "storage",
       "source_path": "packages/engine/src/sprint/engine/storage.py"
     },
+    "ModelBudgetExhaustedError": {
+      "canonical_path": "sprint.engine.gateway.ModelBudgetExhaustedError",
+      "kind": "class",
+      "module_id": "runtime",
+      "source_path": "packages/engine/src/sprint/engine/gateway.py"
+    },
     "ModelCapabilities": {
       "canonical_path": "sprint.engine.gateway.ModelCapabilities",
       "kind": "class",
@@ -3538,6 +3544,7 @@
         "AttemptRecord",
         "ChatMessage",
         "ImageContent",
+        "ModelBudgetExhaustedError",
         "ModelCapabilities",
         "ModelGateway",
         "ModelGatewayError",
@@ -7886,6 +7893,6 @@
     "file_count": 40,
     "invariant_count": 15,
     "module_count": 7,
-    "top_level_export_count": 52
+    "top_level_export_count": 53
   }
 }

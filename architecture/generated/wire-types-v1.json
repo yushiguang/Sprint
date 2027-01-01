@@ -187,6 +187,7 @@
     "sprint.engine._integrations.callbacks.SearchStatistics": {
       "fields": [
         "accepted_proposals",
+        "budget_exhausted_iterations",
         "budget_limit",
         "candidates",
         "failed_iterations",

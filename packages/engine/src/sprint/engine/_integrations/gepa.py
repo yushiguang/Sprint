@@ -603,7 +603,7 @@ class _SearchAdapter(DspyAdapter):
         self,
         *,
         budget: SearchBudget,
-        check_batch: Callable[[], None],
+        check_batch: Callable[..., None],
         expected_batch: Sequence[dspy.Example],
         seed_candidate: Mapping[str, str],
         seed_eval_batch: EvaluationBatch[Any, Any] | None,
@@ -639,12 +639,16 @@ class _SearchAdapter(DspyAdapter):
                 return self._seed_eval_batch
             if not self._budget.admit(len(batch), "SEED"):
                 raise RuntimeError("GEPA seed validation exceeds its preflight budget")
-        result = super().evaluate(
-            batch,
-            candidate,
-            capture_traces=capture_traces,
-            num_threads=num_threads,
-        )
+        try:
+            result = super().evaluate(
+                batch,
+                candidate,
+                capture_traces=capture_traces,
+                num_threads=num_threads,
+            )
+        except Exception as exc:
+            self._check_batch(cause=exc)
+            raise
         # DSPy can pad an interrupted batch with failure scores. Never let
         # GEPA count or publish those rows as a complete validation.
         self._check_batch()
@@ -652,7 +656,9 @@ class _SearchAdapter(DspyAdapter):
 
     def propose_new_texts(self, *args: Any, **kwargs: Any) -> Any:
         # GEPA reuses the exact parent minibatch for the child. Don't spend a
-        # reflection request if the child couldn't be scored.
+        # reflection request if the child couldn't be scored or gateway budget ran out.
+        if self._budget.gateway_exhausted is not None:
+            return {}
         size = self.reflection_minibatch_size
         if not self._budget.admit(size, "REFLECTION", check_only=True):
             return {}
@@ -782,6 +788,8 @@ def extract_gepa_result(
 
     if stopper.stop_reason is not None:
         stop_reason = stopper.stop_reason
+    elif budget.gateway_exhausted is not None:
+        stop_reason = "GATEWAY_BUDGET"
     elif total_metric_calls >= config.max_metric_calls:
         stop_reason = "BUDGET"
     else:
@@ -809,6 +817,7 @@ def extract_gepa_result(
         merge_rejected=observer.merge_rejected,
         failed_iterations=observer.failed_iterations,
         unknown_iterations=observer.unknown_iterations,
+        budget_exhausted_iterations=observer.budget_exhausted_iterations,
     )
 
     result_seed = config.seed if details.seed is None else int(details.seed)
@@ -908,7 +917,7 @@ def search(
         is_cancellation=getattr(context, "_is_cancellation_exception", None),
     )
 
-    def check_batch() -> None:
+    def check_batch(*, cause: Exception | None = None) -> None:
         error_tracker.raise_if_failed()
         if callable(check_fn):
             try:
@@ -916,6 +925,14 @@ def search(
             except Exception as exc:
                 error_tracker.record_cancellation(exc)
                 raise
+        gw_err = getattr(context, "budget_exhausted_error", None)
+        if isinstance(gw_err, Exception):
+            budget.trip_gateway_budget(gw_err)
+        if budget.gateway_exhausted is not None:
+            root = budget.gateway_exhausted
+            if cause is None or root is cause or root.__cause__ is not None:
+                raise root
+            raise root from cause
 
     start_monotonic = time.monotonic()
 
@@ -923,6 +940,8 @@ def search(
         error_tracker,
         check_cancelled=check_fn if callable(check_fn) else None,
         prediction_scope=getattr(context, "prediction_scope", None),
+        is_budget_exhausted=getattr(context, "is_budget_exhausted_error", None),
+        is_budget_interception=getattr(context, "_is_budget_interception", None),
     )
     capture_enabled = getattr(context.runtime, "capture_search_predictions", False)
     if capture_enabled and {id(ex) for ex in task.dataset.train}.intersection(
@@ -956,6 +975,10 @@ def search(
             val_sample_ids,
             error_tracker,
             precomputed_seed_records=ordered_seed_records,
+            budget_exhausted=lambda: (
+                budget.gateway_exhausted is not None
+                or isinstance(getattr(context, "budget_exhausted_error", None), Exception)
+            ),
         )
     student = copy.deepcopy(task.program)
 
@@ -967,6 +990,10 @@ def search(
         error_tracker=error_tracker,
         check_cancelled=check_fn if callable(check_fn) else None,
         module_monitor=monitor,
+        is_budget_exhausted=getattr(context, "is_budget_exhausted_error", None),
+        on_budget_exhausted=lambda exc: budget.trip_gateway_budget(
+            getattr(context, "budget_exhausted_error", None) or exc
+        ),
     )
 
     raw_metric = GEPAMetricAdapter(

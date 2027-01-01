@@ -61,6 +61,7 @@ class SearchStatistics:
     merge_rejected: int
     failed_iterations: int
     unknown_iterations: int
+    budget_exhausted_iterations: int = 0
 
 
 class ExecutionErrorTracker:
@@ -157,11 +158,15 @@ class ModuleExecutionMonitor(BaseCallback):
         error_tracker: ExecutionErrorTracker,
         check_cancelled: Callable[[], None] | None = None,
         prediction_scope: Callable[..., Any] | None = None,
+        is_budget_exhausted: Callable[[BaseException], bool] | None = None,
+        is_budget_interception: Callable[[BaseException], bool] | None = None,
     ) -> None:
         self._errors = error_tracker
         self._check_cancelled = check_cancelled
         self._local = threading.local()
         self._prediction_scope = prediction_scope
+        self._is_budget_exhausted = is_budget_exhausted
+        self._is_budget_interception = is_budget_interception
         self._candidate_id: str | None = "0"
         self._pending_validation: int | None = 0
 
@@ -285,6 +290,15 @@ class ModuleExecutionMonitor(BaseCallback):
             self._errors.record_cancellation(exception)
             return
 
+        if (
+            (self._is_budget_exhausted is not None and self._is_budget_exhausted(exception))
+            or (
+                self._is_budget_interception is not None
+                and self._is_budget_interception(exception)
+            )
+        ):
+            return
+
         self._errors.record(exception, code="PROGRAM", source="module")
 
     def _is_cancellation_exception(self, exc: Exception) -> bool:
@@ -358,6 +372,25 @@ class GEPACallbackAdapter:
         self.merge_rejected: int = 0
         self.failed_iterations: int = 0
         self.unknown_iterations: int = 0
+        self.budget_exhausted_iterations: int = 0
+
+    def _context_budget_error(self) -> Exception | None:
+        err = getattr(self._context, "budget_exhausted_error", None)
+        return err if isinstance(err, Exception) else None
+
+    def _sync_gateway_budget(self) -> None:
+        if self._errors.has_error or self._errors.is_cancelled:
+            return
+        err = self._context_budget_error()
+        if err is not None:
+            self._budget.trip_gateway_budget(err)
+
+    def _has_gateway_budget_exhausted(self) -> bool:
+        return self._budget.gateway_exhausted is not None or self._context_budget_error() is not None
+
+    def _is_gateway_budget_error(self, exc: BaseException) -> bool:
+        predicate = getattr(self._context, "is_budget_exhausted_error", None)
+        return bool(callable(predicate) and predicate(exc))
 
     def _emit_safe(self, stage: str, **details: Any) -> None:
         emit = getattr(self._context, "emit", None)
@@ -467,8 +500,8 @@ class GEPACallbackAdapter:
         buf.proposal_ended = True
 
     def on_valset_evaluated(self, event: Mapping[str, Any]) -> None:
-        # Never publish or register a fake validation when a fatal error or cancellation occurred.
-        if self._errors.has_error or self._errors.is_cancelled:
+        # Never publish or register a fake validation when a fatal error, cancel, or budget stop occurred.
+        if self._errors.has_error or self._errors.is_cancelled or self._has_gateway_budget_exhausted():
             return
         candidate_id = str(event["candidate_idx"])
         evaluated = int(event.get("num_examples_evaluated", 0))
@@ -563,16 +596,28 @@ class GEPACallbackAdapter:
         # Don't replace a worker's cancellation with DSPy's generic batch error.
         if self._errors.is_cancelled:
             return
+        exc = event.get("exception")
+        if (
+            not self._errors.has_error
+            and isinstance(exc, Exception)
+            and self._is_gateway_budget_error(exc)
+        ):
+            self._budget.trip_gateway_budget(self._context_budget_error() or exc)
+            return
         iteration = int(event.get("iteration", 0))
         if iteration > 0 and self._current is not None and self._current.iteration == iteration:
             self._current.error_seen = True
-        exc = event.get("exception")
         if isinstance(exc, Exception):
             self._errors.record(exc, code="INTEGRATION", source="gepa_on_error")
 
     def on_iteration_end(self, event: Mapping[str, Any]) -> None:
         iteration = int(event["iteration"])
-        if self._errors.has_error or self._errors.is_cancelled:
+        self._sync_gateway_budget()
+        if (
+            self._errors.has_error
+            or self._errors.is_cancelled
+            or self._budget.gateway_exhausted is not None
+        ):
             self.settle_interruption()
         buf = self._current if self._current is not None and self._current.iteration == iteration else _IterationBuffer(iteration=iteration)
         self._current = None
@@ -613,10 +658,14 @@ class GEPACallbackAdapter:
             self.failed_iterations += 1
             return "INTERRUPTED" if self._errors.is_cancelled and not self._errors.has_error else "FAILED"
 
+        if self._budget.gateway_exhausted is not None:
+            self.budget_exhausted_iterations += 1
+            return "BUDGET_EXHAUSTED"
+
         if self._budget.blocked:
             buf.branch = self._budget.blocked
-            self.skipped_iterations += 1
-            return "SKIPPED"
+            self.budget_exhausted_iterations += 1
+            return "BUDGET_EXHAUSTED"
 
         # 2. Merge outcomes (note: merge acceptance also emits on_candidate_accepted; count once).
         if buf.merge_attempted:
@@ -724,8 +773,17 @@ class GEPAStopAdapter:
                 self._errors.record_cancellation(exc)
                 return True
 
+        # 3. Host gateway budget exhaustion stops immediately without consulting stop_condition.
+        gw_err = getattr(self._context, "budget_exhausted_error", None)
+        if isinstance(gw_err, Exception):
+            self._budget.trip_gateway_budget(gw_err)
+        if self._budget.gateway_exhausted is not None:
+            self._budget.reconcile(state.total_num_evals)
+            self.stop_reason = "GATEWAY_BUDGET"
+            return True
+
         used = self._budget.reconcile(state.total_num_evals)
-        # 3. A denied batch has already latched the stop reason. Still deliver
+        # 4. A denied batch has already latched the stop reason. Still deliver
         # the final snapshot, and propagate any error from the policy.
         control = getattr(self._context, "control", None)
         if self._budget.blocked:

@@ -33,7 +33,7 @@ The engine SHALL own an immutable pure-JSON `InferenceSpec` value object. Plan p
 - **Then** execution fails closed before reservation and inference, requiring replanning, and the resulting `model_fingerprint` differs so baseline reuse never mixes incompatible runs.
 
 ### Requirement: Controlled response format contract and failure isolation
-`ModelRequest` SHALL declare `response_format: Literal["text", "json"]` and optional `response_schema` (strict, without parser defaults, only when `role="task"` and `supports_response_schema=True`). `ModelResponse.text` MUST remain plain `str` so invalid JSON scores `FORMAT_ERROR`, while `ModelGatewayError` aborts and `ModelRequestCancelled` cancels (`tests/unit/test_model_gateway.py`, `tests/unit/test_program.py`, INV-005, INV-007).
+`ModelRequest` SHALL declare `response_format: Literal["text", "json"]` and optional strict `response_schema` (only when `role="task"` and `supports_response_schema=True`). `ModelResponse.text` MUST remain plain `str` so invalid JSON scores `FORMAT_ERROR`, while `ModelGatewayError` aborts, `ModelRequestCancelled` cancels, and `ModelBudgetExhaustedError(ModelGatewayError)` explicitly signals host budget exhaustion while recording `AttemptRecord(outcome="error")` (`tests/unit/test_model_gateway.py`, `tests/workflows/test_gepa_budget_interruption.py`, INV-005, INV-007, INV-015).
 
 #### Scenario: Respecting supports_response_schema=False without failing classification
 - **Given** a `ModelGateway.describe("m-no-schema")` returning `supports_response_schema=False`
@@ -43,7 +43,12 @@ The engine SHALL own an immutable pure-JSON `InferenceSpec` value object. Plan p
 #### Scenario: Reflection requests text and infrastructure errors abort cleanly
 - **Given** an optimization run whose reflection call runs via `ModelGateway.complete`
 - **When** the reflection request is dispatched, or a task call raises `ModelGatewayError` or `ModelRequestCancelled`
-- **Then** the reflection `ModelRequest` carries `response_format="text"` and `response_schema=None`, `ModelGatewayError` aborts execution instead of becoming `FORMAT_ERROR`, and `ModelRequestCancelled` transitions the run to `CANCELLED`.
+- **Then** the reflection `ModelRequest` carries `response_format="text"` and `response_schema=None`, non-budget `ModelGatewayError` aborts execution instead of becoming `FORMAT_ERROR`, and `ModelRequestCancelled` transitions the run to `CANCELLED`.
+
+#### Scenario: Host gateway signals explicit budget exhaustion distinctly from transient faults
+- **Given** a host `ModelGateway.complete` implementation that enforces token or cost quotas
+- **When** the gateway raises `ModelBudgetExhaustedError("quota reached", error_code="QUOTA_EXCEEDED", http_status=429, usage=TokenUsage(input_tokens=10, output_tokens=0))`
+- **Then** the bridge records an `AttemptRecord(outcome="error", error_code="QUOTA_EXCEEDED", http_status=429)` with the reported usage, routes the signal to the search-phase budget exhaustion latch during `phase="SEARCHING"`, fails closed during `phase="EVALUATING"`, and never treats arbitrary non-budget `ModelGatewayError(http_status=429)` as budget exhaustion.
 
 ### Requirement: Logical request metering without engine retry loops
 The host `ModelGateway` SHALL own retries, rate-limiting, timeouts, and raw HTTP logs. The engine SHALL record logical requests, cumulative `TokenUsage`, `attempt_count`, `elapsed_seconds`, `provider_request_id`, `response_model`, and `http_status` from `ModelResponse`/`ModelGatewayError` into `RuntimeStatistics` without storing secrets or raw prompts (`tests/unit/test_runtime_gateway.py`, `tests/workflows/test_acceptance.py`, INV-012, INV-014, INV-015).

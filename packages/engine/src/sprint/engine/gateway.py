@@ -33,6 +33,7 @@ __all__ = [
     "AttemptRecord",
     "ChatMessage",
     "ImageContent",
+    "ModelBudgetExhaustedError",
     "ModelCapabilities",
     "ModelGateway",
     "ModelGatewayError",
@@ -448,6 +449,10 @@ class ModelGatewayError(Exception):
         super().__init__(message)
 
 
+class ModelBudgetExhaustedError(ModelGatewayError):
+    """Explicit fail-closed signal that a host gateway's token/cost/quota budget is exhausted."""
+
+
 class ModelRequestCancelled(Exception):
     """Raised when an outbound request is aborted due to cooperative cancellation."""
 
@@ -810,6 +815,7 @@ _BRIDGE_TYPES = _BridgeTypes(
     model_request=ModelRequest,
     model_response=ModelResponse,
     model_gateway_error=ModelGatewayError,
+    model_budget_exhausted_error=ModelBudgetExhaustedError,
     model_request_cancelled=ModelRequestCancelled,
     attempt_record=AttemptRecord,
 )

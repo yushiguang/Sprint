@@ -41,6 +41,7 @@ class SearchBudget:
         self._completed = 0
         self._interrupted = False
         self.blocked: str | None = None
+        self.gateway_exhausted: Exception | None = None
         self._lock = Lock()
 
     def admit(self, size: int, branch: str, *, check_only: bool = False) -> bool:
@@ -69,8 +70,19 @@ class SearchBudget:
             self._interrupted = True
             return self._completed
 
+    def trip_gateway_budget(self, exc: Exception) -> None:
+        """Latch host gateway budget exhaustion and freeze partial work."""
+        with self._lock:
+            if self.gateway_exhausted is None:
+                self.gateway_exhausted = exc
+            self._interrupted = True
+
     def reconcile(self, upstream_total: int) -> int:
         with self._lock:
+            if self.gateway_exhausted is not None:
+                if upstream_total > self._completed + self.offset:
+                    raise RuntimeError("GEPA metric count disagrees with completed sample batches")
+                return self._completed
             if self._completed != self.admitted or upstream_total != self._completed + self.offset:
                 raise RuntimeError("GEPA metric count disagrees with completed sample batches")
             return self._completed
@@ -208,9 +220,11 @@ def run_gepa(
         stop_callback=stopper,
         val_evaluation_policy=_FullValidation(begin_validation),
         selection_strategy=_Selection(budget),
+        raise_on_exception=False,
         # GEPA defaults to strict improvement and no cache.
     )
     with tracker:
         state = engine.run()
-    budget.reconcile(state.total_num_evals)
+    if not budget._interrupted or budget.gateway_exhausted is not None:
+        budget.reconcile(state.total_num_evals)
     return GEPAResult.from_state(state, seed=config.seed)

@@ -358,7 +358,9 @@ def test_merge_budget_stops_before_probe_or_full_validation(monkeypatch, budget,
     assert result.statistics.merge_attempts == int(used >= 8)
     assert result.statistics.failed_iterations == result.statistics.unknown_iterations == 0
     assert result.iterations[-1].branch == "MERGE"
-    assert result.iterations[-1].outcome == ("ACCEPTED" if candidates == 3 else "SKIPPED")
+    assert result.iterations[-1].outcome == ("ACCEPTED" if candidates == 3 else "BUDGET_EXHAUSTED")
+    assert result.statistics.budget_exhausted_iterations == int(candidates != 3)
+    assert result.statistics.skipped_iterations == 0
     assert set(result.validation_records) == {str(i) for i in range(candidates)}
     if candidates == 3:
         assert result.candidates[2].discovery_metric_calls == 8
@@ -664,3 +666,55 @@ def test_precomputed_seed_capture_init_rejects_invalid_records() -> None:
         ValidationCapture(
             [gold], ("v1",), errors, precomputed_seed_records=(replace(rec, score=1.5),)
         )
+
+
+def test_validation_capture_discards_aborted_batch_on_gateway_budget() -> None:
+    errors = ExecutionErrorTracker()
+    gold = _make_example("v1", "validation", "A")
+    evaluator = SampleEvaluator(_single_target(), EvaluationPolicy())
+    rec = evaluator.evaluate(gold, dspy.Prediction(label="A"), candidate_id="0")
+    exhausted = False
+    capture = ValidationCapture(
+        [gold], ("v1",), errors, budget_exhausted=lambda: exhausted
+    )
+
+    # Candidate 0 completes and is retained.
+    capture.on_evaluate_start("eval-0", SimpleNamespace(devset=[gold]), {})
+    pred0 = dspy.Prediction(label="A")
+    metric0 = dspy.Prediction(score=1.0)
+    capture.remember(gold, pred0, metric0, rec)
+    capture.on_evaluate_end("eval-0", SimpleNamespace(results=[(gold, pred0, metric0)]))
+    capture.on_valset_evaluated(
+        {
+            "candidate_idx": 0,
+            "num_examples_evaluated": 1,
+            "total_valset_size": 1,
+            "scores_by_val_id": {0: 1.0},
+            "outputs_by_val_id": {0: pred0},
+            "average_score": 1.0,
+        }
+    )
+
+    # Candidate 1 aborts mid-evaluation due to gateway budget exhaustion.
+    capture.on_evaluate_start("eval-1", SimpleNamespace(devset=[gold]), {})
+    exhausted = True
+    capture.on_evaluate_end("eval-1", None, exception=RuntimeError("budget aborted"))
+    capture.on_valset_evaluated(
+        {
+            "candidate_idx": 1,
+            "num_examples_evaluated": 1,
+            "total_valset_size": 1,
+            "scores_by_val_id": {0: 0.0},
+            "outputs_by_val_id": {0: dspy.Prediction(label="B")},
+            "average_score": 0.0,
+        }
+    )
+
+    assert not errors.has_error
+    candidate0 = SimpleNamespace(
+        candidate_id="0",
+        validation_score=1.0,
+        validation_sample_scores={"v1": 1.0},
+    )
+    records = capture.finish([candidate0])
+    assert set(records) == {"0"}
