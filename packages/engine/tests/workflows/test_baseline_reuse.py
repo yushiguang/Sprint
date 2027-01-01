@@ -773,3 +773,206 @@ def test_baseline_reuse_isolates_inference_revision_and_schema_capability(
             model_fingerprint=fp_b,
             baseline_evaluation=ev.run_id,
         )
+
+
+@pytest.mark.parametrize("mode", ["search", "run"])
+def test_seed_program_reuses_captured_search_baseline_auto_and_explicit(mode: str) -> None:
+    _storage, task, seed_program_id, transport = _fixture()
+    task.optimize(
+        seed_program_id,
+        mode=mode,
+        reflection_model_id="reflection-model",
+        baseline_evaluation=None,
+    ).execute(control=ExecutionControl(run_id="prev"))
+    task = task.refresh()
+
+    for baseline_eval in ("auto", "search:prev:0"):
+        plan = task.optimize(
+            seed_program_id,
+            mode="search",
+            optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, seed=0),
+            reflection_model_id="reflection-model",
+            baseline_evaluation=baseline_eval,
+        )
+        assert plan.ok is True
+        assert plan.baseline_reuse.reused is True
+        assert plan.baseline_reuse.source_kind == "search"
+        assert plan.baseline_reuse.source_ref == "search:prev:0"
+        assert plan.budget.seed_val_calls == 0
+
+    # Execute the auto-reused plan and verify zero seed validation task-LM calls.
+    before_calls = len(transport.task_requests)
+    auto_plan = task.optimize(
+        seed_program_id,
+        mode="search",
+        optimizer=GEPAConfig(max_metric_calls=4, reflection_minibatch_size=1, seed=0),
+        reflection_model_id="reflection-model",
+        baseline_evaluation="auto",
+    )
+    res = auto_plan.execute(control=ExecutionControl(run_id="next"))
+    assert len(transport.task_requests) - before_calls == 4
+    assert res.runtime_statistics.task_requests == 4
+    assert res.statistics.metric_calls == 4
+
+
+def test_seed_program_rejects_non_baseline_and_drifted_spec_inference_or_fingerprint() -> None:
+    _storage, task, seed_program_id, transport = _fixture()
+    prev = _capture(task, seed_program_id, run_id="s")
+    assert len(prev.candidates) >= 2 and prev.candidates[1].candidate_id == "1"
+    task = task.refresh()
+
+    # Non-baseline candidate "1" must fail closed for the original seed program_id.
+    bad_cand = task.optimize(
+        seed_program_id,
+        mode="search",
+        reflection_model_id="reflection-model",
+        baseline_evaluation="search:s:1",
+    )
+    assert bad_cand.ok is False
+    with pytest.raises(ValueError, match="program_id"):
+        bad_cand.execute()
+
+    # Changed spec (distinct program_id bound to candidate "1"'s spec) must not reuse search:s:0.
+    prog_other_spec = task.programs.create("spec:s:1", "task-model")
+    task = task.refresh()
+    auto_spec = task.optimize(
+        prog_other_spec.program_id,
+        mode="search",
+        reflection_model_id="reflection-model",
+    )
+    assert auto_spec.baseline_reuse.reused is False
+    assert auto_spec.baseline_reuse.reason == "no_matching_validation"
+    explicit_spec = task.optimize(
+        prog_other_spec.program_id,
+        mode="search",
+        reflection_model_id="reflection-model",
+        baseline_evaluation="search:s:0",
+    )
+    assert explicit_spec.ok is False
+    with pytest.raises(ValueError, match="program_id"):
+        explicit_spec.execute()
+
+    # Changed inference creates a distinct program_id and must not reuse.
+    prog_other_inf = task.programs.create(
+        task.definition.seed_spec_id,
+        "task-model",
+        inference=InferenceSpec(temperature=0.7),
+    )
+    task = task.refresh()
+    auto_inf = task.optimize(
+        prog_other_inf.program_id,
+        mode="search",
+        reflection_model_id="reflection-model",
+    )
+    assert auto_inf.baseline_reuse.reused is False
+    assert auto_inf.baseline_reuse.reason == "no_matching_validation"
+    explicit_inf = task.optimize(
+        prog_other_inf.program_id,
+        mode="search",
+        reflection_model_id="reflection-model",
+        baseline_evaluation="search:s:0",
+    )
+    assert explicit_inf.ok is False
+    with pytest.raises(ValueError, match="program_id"):
+        explicit_inf.execute()
+
+    # Changed gateway ModelCapabilities (revision / supports_response_schema) must fail closed.
+    for new_caps in (
+        ModelCapabilities("task-model", supports_response_schema=True, revision="r2"),
+        ModelCapabilities("task-model", supports_response_schema=False, revision="r1"),
+    ):
+        transport.capabilities["task-model"] = new_caps
+        auto_fp = task.optimize(
+            seed_program_id,
+            mode="search",
+            reflection_model_id="reflection-model",
+        )
+        assert auto_fp.baseline_reuse.reused is False
+        assert auto_fp.baseline_reuse.reason == "model_fingerprint_mismatch"
+        explicit_fp = task.optimize(
+            seed_program_id,
+            mode="search",
+            reflection_model_id="reflection-model",
+            baseline_evaluation="search:s:0",
+        )
+        assert explicit_fp.ok is False
+        with pytest.raises(ValueError, match="model_fingerprint"):
+            explicit_fp.execute()
+
+
+def test_auto_mode_silently_skips_uncaptured_prior_searches() -> None:
+    storage = MemoryTaskStorage()
+    gw, transport = _make_gateway(["B", "C", "A", "C", "A", "B"] * 4, ["change"] * 4)
+    uncaptured_engine = SprintEngine(
+        storage=storage,
+        gateway=gw,
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=False),
+    )
+    task = uncaptured_engine.tasks.create(_build_task(max_metric_calls=6))
+    seed_program = task.programs.create(task.definition.seed_spec_id, "task-model")
+    task = task.refresh()
+
+    # 1. Only an uncaptured search exists -> auto skips silently with no verification_failed warning.
+    _capture(task, seed_program.program_id, run_id="uncap-only")
+    task = task.refresh()
+    plan_only = task.optimize(
+        seed_program.program_id,
+        mode="search",
+        reflection_model_id="reflection-model",
+        baseline_evaluation="auto",
+    )
+    assert plan_only.baseline_reuse.reused is False
+    assert plan_only.baseline_reuse.reason == "no_matching_validation"
+    assert not any("verification_failed" in w for w in plan_only.warnings)
+
+    # Explicit reference to an uncaptured search still fails closed.
+    explicit_uncap = task.optimize(
+        seed_program.program_id,
+        mode="search",
+        reflection_model_id="reflection-model",
+        baseline_evaluation="search:uncap-only:0",
+    )
+    assert explicit_uncap.ok is False
+    with pytest.raises(ValueError, match="unavailable"):
+        explicit_uncap.execute()
+    repo = Repository(storage, task.task_id)
+    ds: Dataset = repo.get(repo.root["datasets"]["v1"])
+    task_def = uncaptured_engine._load_definition(repo)
+    caps = gw.describe("task-model")
+    fingerprint = compute_model_fingerprint("task-model", caps, InferenceSpec())
+    with pytest.raises(ObjectNotFoundError):
+        resolve_baseline_validation(
+            repo,
+            dataset=ds,
+            targets=task_def.targets,
+            evaluation_policy=task_def.evaluation,
+            program_id=seed_program.program_id,
+            model_id="task-model",
+            model_fingerprint=fingerprint,
+            baseline_evaluation="search:uncap-only:0",
+        )
+
+    # 2. Older captured search followed by newer uncaptured search -> auto selects older cleanly.
+    captured_engine = SprintEngine(
+        storage=storage,
+        gateway=gw,
+        runtime=RuntimeConfig(num_threads=1, capture_search_predictions=True),
+    )
+    cap_task = captured_engine.tasks.get(task.task_id)
+    _capture(cap_task, seed_program.program_id, run_id="cap-older")
+    uncap_task = uncaptured_engine.tasks.get(task.task_id)
+    _capture(uncap_task, seed_program.program_id, run_id="uncap-newer")
+    final_task = captured_engine.tasks.get(task.task_id)
+
+    plan_with_older = final_task.optimize(
+        seed_program.program_id,
+        mode="search",
+        reflection_model_id="reflection-model",
+        baseline_evaluation="auto",
+    )
+    assert plan_with_older.ok is True
+    assert plan_with_older.baseline_reuse.reused is True
+    assert plan_with_older.baseline_reuse.source_kind == "search"
+    assert plan_with_older.baseline_reuse.source_ref == "search:cap-older:0"
+    assert not any("verification_failed" in w for w in plan_with_older.warnings)
+    assert len(transport.task_requests) > 0
